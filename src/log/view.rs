@@ -1,0 +1,478 @@
+use std::ops::Range;
+use std::sync::Arc;
+
+use chrono::{DateTime, Local};
+use gpui::{
+    AnyElement, App, ClickEvent, Context, Entity, FocusHandle, Focusable, FontWeight, IntoElement,
+    KeyContext, MouseButton, MouseDownEvent, Pixels, Render, ScrollStrategy, SharedString,
+    Subscription, Task, UniformListScrollHandle, Window, canvas, div, prelude::*, px, uniform_list,
+};
+use rustc_hash::FxHashSet;
+use ui::{ActiveTheme, Icon, IconName, Pill, Theme};
+use vcs::ObjectId;
+
+use super::graph::{NodeStyle, graph_width, paint_row};
+use super::model::{LogData, LogOptions, LogSnapshot, RefKind, RefLabel};
+use crate::format::relative_time;
+use crate::i18n::{fill, t};
+use crate::project::{Project, ProjectEvent};
+
+pub const ROW_HEIGHT: Pixels = px(24.);
+const AUTHOR_WIDTH: Pixels = px(132.);
+const DATE_WIDTH: Pixels = px(156.);
+const MAX_LABELS: usize = 2;
+
+/// A commit by repository and id, which stays valid when the history is read again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct CommitKey {
+    pub repo: usize,
+    pub id: ObjectId,
+}
+
+/// The history of the project as a list of commits with their graph.
+pub struct LogView {
+    project: Entity<Project>,
+    data: Option<Arc<LogData>>,
+    snapshot: Option<Arc<LogSnapshot>>,
+    options: LogOptions,
+    selected: Vec<CommitKey>,
+    anchor: Option<CommitKey>,
+    cursor: Option<CommitKey>,
+    selected_rows: FxHashSet<usize>,
+    cursor_row: Option<usize>,
+    scroll: UniformListScrollHandle,
+    focus_handle: FocusHandle,
+    now: DateTime<Local>,
+    building: Option<Task<()>>,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl Focusable for LogView {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl LogView {
+    pub fn new(project: Entity<Project>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let subscriptions = vec![cx.subscribe_in(&project, window, |this, _, event, _, cx| {
+            if *event == ProjectEvent::HistoryChanged {
+                this.rebuild_data(cx);
+            }
+        })];
+        let mut view = Self {
+            project,
+            data: None,
+            snapshot: None,
+            options: LogOptions::default(),
+            selected: Vec::new(),
+            anchor: None,
+            cursor: None,
+            selected_rows: FxHashSet::default(),
+            cursor_row: None,
+            scroll: UniformListScrollHandle::new(),
+            focus_handle: cx.focus_handle(),
+            now: Local::now(),
+            building: None,
+            _subscriptions: subscriptions,
+        };
+        if view.project.read(cx).loading().is_none() {
+            view.rebuild_data(cx);
+        }
+        view
+    }
+
+    pub fn snapshot(&self) -> Option<&Arc<LogSnapshot>> {
+        self.snapshot.as_ref()
+    }
+
+    pub fn selected(&self) -> &[CommitKey] {
+        &self.selected
+    }
+
+    /// Reads the project's repositories into one graph, off the main thread.
+    fn rebuild_data(&mut self, cx: &mut Context<Self>) {
+        let repos = self.project.read(cx).repos().to_vec();
+        let options = self.options;
+        let build = cx.background_spawn(async move {
+            let data = Arc::new(LogData::build(&repos));
+            let snapshot = LogSnapshot::build(data.clone(), None, options);
+            (data, snapshot)
+        });
+        self.building = Some(cx.spawn(async move |this, cx| {
+            let (data, snapshot) = build.await;
+            this.update(cx, |this, cx| {
+                this.data = Some(data);
+                this.set_snapshot(Arc::new(snapshot), cx);
+            })
+            .ok();
+        }));
+    }
+
+    fn set_snapshot(&mut self, snapshot: Arc<LogSnapshot>, cx: &mut Context<Self>) {
+        let first_load = self.snapshot.is_none();
+        self.snapshot = Some(snapshot.clone());
+        self.now = Local::now();
+        if first_load && self.selected.is_empty() {
+            let head_row = snapshot
+                .data
+                .heads
+                .iter()
+                .flatten()
+                .filter_map(|node| snapshot.row_of_node(*node))
+                .min();
+            if let Some(row) = head_row.or((!snapshot.is_empty()).then_some(0)) {
+                let key = self.key_at(row);
+                self.selected = vec![key];
+                self.anchor = Some(key);
+                self.cursor = Some(key);
+            }
+        }
+        self.sync_rows();
+        cx.notify();
+    }
+
+    fn key_at(&self, row: usize) -> CommitKey {
+        let snapshot = self
+            .snapshot
+            .as_ref()
+            .expect("rows exist only with a snapshot");
+        let (repo, commit) = snapshot.commit(row);
+        CommitKey {
+            repo,
+            id: commit.id,
+        }
+    }
+
+    fn row_of(&self, key: &CommitKey) -> Option<usize> {
+        self.snapshot.as_ref()?.row_of_commit(key.repo, &key.id)
+    }
+
+    /// Maps the selected commits onto rows of the current snapshot.
+    fn sync_rows(&mut self) {
+        self.selected_rows = self
+            .selected
+            .iter()
+            .filter_map(|key| self.row_of(key))
+            .collect();
+        self.cursor_row = self.cursor.as_ref().and_then(|key| self.row_of(key));
+    }
+
+    fn select_row(&mut self, row: usize, extend: bool, toggle: bool, cx: &mut Context<Self>) {
+        let Some(snapshot) = self.snapshot.clone() else {
+            return;
+        };
+        if row >= snapshot.len() {
+            return;
+        }
+        let key = self.key_at(row);
+        if extend && let Some(anchor_row) = self.anchor.and_then(|anchor| self.row_of(&anchor)) {
+            let range = anchor_row.min(row)..=anchor_row.max(row);
+            self.selected = range.map(|row| self.key_at(row)).collect();
+        } else if toggle {
+            if let Some(position) = self.selected.iter().position(|selected| *selected == key) {
+                self.selected.remove(position);
+            } else {
+                self.selected.push(key);
+            }
+            self.anchor = Some(key);
+        } else {
+            self.selected = vec![key];
+            self.anchor = Some(key);
+        }
+        self.cursor = Some(key);
+        self.sync_rows();
+        self.scroll.scroll_to_item(row, ScrollStrategy::Nearest);
+        cx.notify();
+    }
+
+    /// Selects `row` and scrolls it to the middle of the list.
+    pub fn reveal_row(&mut self, row: usize, cx: &mut Context<Self>) {
+        self.select_row(row, false, false, cx);
+        self.scroll.scroll_to_item(row, ScrollStrategy::Center);
+    }
+
+    fn move_cursor(&mut self, delta: isize, extend: bool, cx: &mut Context<Self>) {
+        let Some(snapshot) = &self.snapshot else {
+            return;
+        };
+        if snapshot.is_empty() {
+            return;
+        }
+        let last = snapshot.len() as isize - 1;
+        let row = match self.cursor_row {
+            Some(row) => (row as isize + delta).clamp(0, last) as usize,
+            None => 0,
+        };
+        self.select_row(row, extend, false, cx);
+    }
+
+    fn page_rows(&self) -> isize {
+        let height = self.scroll.0.borrow().base_handle.bounds().size.height;
+        ((height / ROW_HEIGHT).floor() as isize - 1).max(1)
+    }
+
+    fn on_row_click(
+        &mut self,
+        row: usize,
+        event: &ClickEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        window.focus(&self.focus_handle, cx);
+        let modifiers = event.modifiers();
+        self.select_row(row, modifiers.shift, modifiers.platform, cx);
+    }
+
+    fn render_rows(
+        &mut self,
+        range: Range<usize>,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let Some(snapshot) = self.snapshot.clone() else {
+            return Vec::new();
+        };
+        let theme = cx.theme().clone();
+        let lanes = snapshot.layout.width(range.clone());
+        let graph = graph_width(lanes);
+        range
+            .map(|row| self.render_row(row, &snapshot, graph, &theme, cx))
+            .collect()
+    }
+
+    fn render_row(
+        &self,
+        row: usize,
+        snapshot: &Arc<LogSnapshot>,
+        graph: Pixels,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let (repo, commit) = snapshot.commit(row);
+        let node = snapshot.node(row);
+        let is_head = snapshot.data.heads.get(repo).copied().flatten() == Some(node);
+        let selected = self.selected_rows.contains(&row);
+        let labels = snapshot.labels(row);
+        let subject: SharedString = commit.subject.to_owned().into();
+        let author: SharedString = commit.author.name.clone().into();
+        let date: SharedString = relative_time(commit.author_time, self.now).into();
+
+        let graph_row = snapshot.layout.row(row);
+        let snapshot_for_paint = snapshot.clone();
+        let lanes = theme.lanes;
+        let background = theme.panel;
+        let row_background = if selected {
+            theme.selected
+        } else {
+            gpui::transparent_black()
+        };
+        let paint_background = background.blend(row_background);
+
+        div()
+            .id(("log-row", row))
+            .debug_selector(|| format!("log-row-{row}"))
+            .h(ROW_HEIGHT)
+            .w_full()
+            .flex()
+            .items_center()
+            .bg(row_background)
+            .when(!selected, |this| this.hover(|style| style.bg(theme.hover)))
+            .child(
+                canvas(
+                    |_, _, _| {},
+                    move |bounds, _, window, _| {
+                        let elements = snapshot_for_paint.layout.elements(row);
+                        paint_row(
+                            bounds,
+                            graph_row,
+                            elements,
+                            if is_head {
+                                NodeStyle::Head
+                            } else {
+                                NodeStyle::Plain
+                            },
+                            |color| lanes[color as usize % lanes.len()],
+                            paint_background,
+                            window,
+                        );
+                    },
+                )
+                .flex_none()
+                .w(graph)
+                .h_full(),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .pr(px(12.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_color(theme.text)
+                            .when(is_head, |this| this.font_weight(FontWeight::MEDIUM))
+                            .child(subject),
+                    )
+                    .children(render_labels(labels, theme)),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .w(AUTHOR_WIDTH)
+                    .pr(px(12.))
+                    .truncate()
+                    .text_color(theme.text_secondary)
+                    .child(author),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .w(DATE_WIDTH)
+                    .pr(px(12.))
+                    .truncate()
+                    .text_color(theme.text_muted)
+                    .child(date),
+            )
+            .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                this.on_row_click(row, event, window, cx)
+            }))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, _: &MouseDownEvent, window, cx| {
+                    window.focus(&this.focus_handle, cx);
+                    if !this.selected_rows.contains(&row) {
+                        this.select_row(row, false, false, cx);
+                    }
+                }),
+            )
+            .into_any_element()
+    }
+
+    fn render_status(&self, cx: &App) -> Option<AnyElement> {
+        let theme = cx.theme();
+        let project = self.project.read(cx);
+        let message: SharedString = if let Some(error) = project.load_error() {
+            format!("{}：{error}", t().load_failed).into()
+        } else if self.snapshot.is_none() {
+            match project.loading() {
+                Some(count) if count > 0 => fill(t().loading_history, &[("count", &count)]).into(),
+                _ => t().loading.into(),
+            }
+        } else if self
+            .snapshot
+            .as_ref()
+            .is_some_and(|snapshot| snapshot.is_empty())
+        {
+            t().no_commits.into()
+        } else {
+            return None;
+        };
+        Some(
+            div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap(px(6.))
+                .text_color(theme.text_muted)
+                .child(Icon::new(IconName::GitCommitHorizontal).size(px(20.)))
+                .child(message)
+                .into_any_element(),
+        )
+    }
+}
+
+fn render_labels(labels: &[RefLabel], theme: &Theme) -> Vec<AnyElement> {
+    let mut elements: Vec<AnyElement> = labels
+        .iter()
+        .take(MAX_LABELS)
+        .map(|label| {
+            let (colors, icon) = match label.kind {
+                RefKind::Head => (theme.label_head, IconName::Crosshair),
+                RefKind::Local if label.current => (theme.label_head, IconName::GitBranch),
+                RefKind::Local => (theme.label_branch, IconName::GitBranch),
+                RefKind::Remote => (theme.label_remote, IconName::Cloud),
+                RefKind::Tag => (theme.label_tag, IconName::Tag),
+            };
+            Pill::new(label.name.clone(), colors)
+                .icon(icon)
+                .strong(label.current)
+                .into_any_element()
+        })
+        .collect();
+    if labels.len() > MAX_LABELS {
+        elements.push(
+            Pill::new(
+                format!("+{}", labels.len() - MAX_LABELS),
+                theme.label_remote,
+            )
+            .into_any_element(),
+        );
+    }
+    elements
+}
+
+impl Render for LogView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        let count = self.snapshot.as_ref().map_or(0, |snapshot| snapshot.len());
+        let mut context = KeyContext::default();
+        context.add("List");
+        let status = self.render_status(cx);
+        let scroll_handle = self.scroll.0.borrow().base_handle.clone();
+        let scrollbar = ui::vertical_scrollbar("log-scrollbar", &scroll_handle, window, cx);
+        div()
+            .key_context(context)
+            .track_focus(&self.focus_handle)
+            .on_action(
+                cx.listener(|this, _: &ui::SelectNext, _, cx| this.move_cursor(1, false, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &ui::SelectPrevious, _, cx| this.move_cursor(-1, false, cx)),
+            )
+            .on_action(cx.listener(|this, _: &ui::ExtendNext, _, cx| this.move_cursor(1, true, cx)))
+            .on_action(
+                cx.listener(|this, _: &ui::ExtendPrevious, _, cx| this.move_cursor(-1, true, cx)),
+            )
+            .on_action(cx.listener(|this, _: &ui::SelectFirst, _, cx| {
+                this.move_cursor(isize::MIN / 2, false, cx)
+            }))
+            .on_action(cx.listener(|this, _: &ui::SelectLast, _, cx| {
+                this.move_cursor(isize::MAX / 2, false, cx)
+            }))
+            .on_action(cx.listener(|this, _: &ui::SelectPageDown, _, cx| {
+                let page = this.page_rows();
+                this.move_cursor(page, false, cx)
+            }))
+            .on_action(cx.listener(|this, _: &ui::SelectPageUp, _, cx| {
+                let page = this.page_rows();
+                this.move_cursor(-page, false, cx)
+            }))
+            .size_full()
+            .flex()
+            .flex_col()
+            .text_size(px(13.))
+            .bg(theme.panel)
+            .child(match status {
+                Some(status) => status,
+                None => div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .child(
+                        uniform_list("log-rows", count, cx.processor(Self::render_rows))
+                            .track_scroll(&self.scroll)
+                            .size_full(),
+                    )
+                    .child(scrollbar)
+                    .into_any_element(),
+            })
+    }
+}

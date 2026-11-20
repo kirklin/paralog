@@ -334,8 +334,8 @@ struct Lane {
 }
 
 /// Assigns columns to the commits of `order` and the edges between them.
-/// `mainline` marks commits whose first parent edge is never cut; `palette` is the number
-/// of lane colors.
+/// `mainline` marks commits whose first parent edge is never cut and whose lanes take the
+/// first color; other lanes take one of the remaining `palette - 1` colors by their seed.
 pub fn layout(
     dag: &Dag,
     order: Vec<u32>,
@@ -352,7 +352,13 @@ pub fn layout(
     for (row, &node) in order.iter().enumerate() {
         row_of[node as usize] = row as u32;
     }
-    let color_of = |seed: u32| (seed % palette as u32) as u16;
+    let color_of = |node: u32| {
+        if palette == 1 || mainline.get(node as usize).copied().unwrap_or(false) {
+            0
+        } else {
+            1 + (dag.seed(node) % (palette as u32 - 1)) as u16
+        }
+    };
     let cut_threshold = if options.long_edge == 0 {
         u32::MAX
     } else {
@@ -373,7 +379,7 @@ pub fn layout(
         let incoming = lanes.iter().position(|lane| lane.target == row);
         let node_color = match incoming {
             Some(position) => lanes[position].color,
-            None => color_of(dag.seed(node)),
+            None => color_of(node),
         };
 
         // Outgoing edges of the commit, in parent order.
@@ -390,7 +396,7 @@ pub fn layout(
             let color = if index == 0 {
                 node_color
             } else {
-                color_of(dag.seed(parent))
+                color_of(parent)
             };
             let length = parent_row - row;
             let keep_whole = index == 0 && mainline.get(node as usize).copied().unwrap_or(false);
@@ -682,6 +688,23 @@ mod tests {
         assert_eq!(layout.row(0).width, 3);
         assert_eq!(layout.width(0..layout.len()), 3);
         assert_eq!(layout.row(4).lane, 0);
+    }
+
+    #[test]
+    fn mainline_lanes_take_the_first_color_and_others_never_do() {
+        let dag = dag(&[(50, &[1, 2]), (49, &[4]), (30, &[3]), (20, &[4]), (10, &[])]);
+        let mainline = dag.first_parent_chains(&[0]);
+        let order = sort(&dag, SortMode::Standard);
+        let layout = layout(&dag, order, &mainline, LayoutOptions::default(), 8);
+        for row in 0..layout.len() {
+            let node = layout.node(row);
+            let color = layout.row(row).color;
+            if mainline[node as usize] {
+                assert_eq!(color, 0, "mainline commit {node}");
+            } else {
+                assert_ne!(color, 0, "side commit {node}");
+            }
+        }
     }
 
     #[test]

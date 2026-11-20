@@ -1,0 +1,13 @@
+pub mod format;
+pub mod i18n;
+pub mod log;
+pub mod project;
+pub mod workspace;
+
+use gpui::App;
+
+/// Sets up fonts, colors, keys and the interface language. Call once before opening windows.
+pub fn init(cx: &mut App) {
+    ui::init(cx);
+    i18n::set_locale(i18n::system_locale());
+}

@@ -1,0 +1,189 @@
+mod support;
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use gpui::{AppContext as _, HeadlessAppContext, WindowHandle, px, size};
+use paralog::i18n::{Locale, set_locale};
+use paralog::project::Project;
+use paralog::workspace::Workspace;
+use support::Fixture;
+use ui::ThemeMode;
+
+struct Variant {
+    suffix: &'static str,
+    locale: Locale,
+    mode: ThemeMode,
+}
+
+const VARIANTS: [Variant; 3] = [
+    Variant {
+        suffix: "light",
+        locale: Locale::ZhCn,
+        mode: ThemeMode::Light,
+    },
+    Variant {
+        suffix: "dark",
+        locale: Locale::ZhCn,
+        mode: ThemeMode::Dark,
+    },
+    Variant {
+        suffix: "en",
+        locale: Locale::En,
+        mode: ThemeMode::Light,
+    },
+];
+
+struct Harness {
+    cx: HeadlessAppContext,
+    output: PathBuf,
+    written: usize,
+}
+
+impl Harness {
+    fn open(&mut self, path: &Path, variant: &Variant) -> WindowHandle<Workspace> {
+        set_locale(variant.locale);
+        let project = self
+            .cx
+            .update(|cx| Project::open(path, cx))
+            .expect("the repository opens");
+        let mode = variant.mode;
+        let window = self
+            .cx
+            .open_window(size(px(1280.), px(760.)), |window, cx| {
+                cx.new(|cx| {
+                    let mut workspace = Workspace::new(project.clone(), window, cx);
+                    workspace.set_theme_mode(mode, window, cx);
+                    workspace
+                })
+            })
+            .expect("a headless window opens");
+        self.settle(Duration::from_secs(60), |cx| {
+            window
+                .read(cx)
+                .is_ok_and(|workspace| workspace.log().read(cx).snapshot().is_some())
+        });
+        window
+    }
+
+    /// Runs tasks until `ready` holds.
+    fn settle(&mut self, limit: Duration, ready: impl Fn(&gpui::App) -> bool) {
+        let started = Instant::now();
+        loop {
+            self.cx.run_until_parked();
+            if self.cx.update(|cx| ready(cx)) {
+                self.cx.run_until_parked();
+                return;
+            }
+            assert!(started.elapsed() < limit, "the window never became ready");
+            self.cx.advance_clock(Duration::from_millis(50));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn capture(&mut self, window: WindowHandle<Workspace>, name: &str) {
+        let image = self
+            .cx
+            .capture_screenshot(window.into())
+            .expect("the window renders to an image");
+        image
+            .save(self.output.join(format!("{name}.png")))
+            .expect("the screenshot can be written");
+        self.written += 1;
+    }
+
+    fn close(&mut self, window: WindowHandle<Workspace>) {
+        self.cx
+            .update_window(window.into(), |_, window, _| window.remove_window())
+            .expect("the window is still open");
+        self.cx.run_until_parked();
+    }
+}
+
+fn main() {
+    let filters: Vec<String> = std::env::args()
+        .skip(1)
+        .filter(|argument| !argument.starts_with('-'))
+        .collect();
+    let wanted = |name: &str| {
+        filters.is_empty()
+            || filters
+                .iter()
+                .any(|filter| name.starts_with(filter.as_str()))
+    };
+    let output = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("screenshots");
+    std::fs::create_dir_all(&output).expect("the screenshot folder can be created");
+
+    let text_system = gpui_platform::current_platform(true).text_system();
+    let cx = HeadlessAppContext::with_platform(text_system, Arc::new(()), || {
+        gpui_platform::current_headless_renderer()
+    });
+    let mut harness = Harness {
+        cx,
+        output,
+        written: 0,
+    };
+    harness.cx.update(paralog::init);
+
+    let fixture = Fixture::project();
+    if wanted("log") {
+        for variant in &VARIANTS {
+            let window = harness.open(fixture.path(), variant);
+            harness.capture(window, &format!("log-{}", variant.suffix));
+            harness.close(window);
+        }
+    }
+
+    // A large repository given from outside, to see the log at scale and time it.
+    if let Some(big) = std::env::var_os("PARALOG_SCREENSHOT_REPO")
+        && wanted("big")
+    {
+        let started = Instant::now();
+        let window = harness.open(Path::new(&big), &VARIANTS[1]);
+        println!(
+            "first screen of {} after {:?}",
+            PathBuf::from(&big).display(),
+            started.elapsed()
+        );
+        harness.capture(window, "big-top");
+        let rows = harness.cx.update(|cx| {
+            window
+                .read(cx)
+                .map(|workspace| {
+                    workspace
+                        .log()
+                        .read(cx)
+                        .snapshot()
+                        .map_or(0, |snapshot| snapshot.len())
+                })
+                .unwrap()
+        });
+        let middle = rows / 2;
+        harness
+            .cx
+            .update(|cx| {
+                window.update(cx, |workspace, _, cx| {
+                    workspace
+                        .log()
+                        .update(cx, |log, cx| log.reveal_row(middle, cx));
+                })
+            })
+            .expect("the window is open");
+        harness.cx.run_until_parked();
+        let frame = Instant::now();
+        harness.capture(window, "big-middle");
+        println!(
+            "{rows} rows; frame at row {middle} rendered in {:?}",
+            frame.elapsed()
+        );
+        harness.close(window);
+    }
+
+    assert!(harness.written > 0, "nothing matched {filters:?}");
+    println!(
+        "wrote {} screenshots to {}",
+        harness.written,
+        harness.output.display()
+    );
+}

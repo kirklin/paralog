@@ -1,0 +1,185 @@
+#![allow(dead_code)]
+
+use std::cell::Cell;
+use std::path::Path;
+use std::process::Command;
+
+use tempfile::TempDir;
+
+/// A repository with a realistic history, made with the real `git` executable.
+pub struct Fixture {
+    pub dir: TempDir,
+    clock: Cell<i64>,
+    author: Cell<usize>,
+}
+
+const AUTHORS: [(&str, &str); 3] = [
+    ("Kirk Lin", "kirk@example.com"),
+    ("张三", "zhangsan@example.com"),
+    ("李四", "lisi@example.com"),
+];
+
+impl Fixture {
+    pub fn empty() -> Self {
+        let fixture = Self {
+            dir: tempfile::tempdir().expect("a temporary folder can be created"),
+            clock: Cell::new(chrono::Utc::now().timestamp() - 86_400 * 9),
+            author: Cell::new(0),
+        };
+        fixture.git(&["init", "-q", "-b", "main"]);
+        fixture.git(&["config", "commit.gpgsign", "false"]);
+        fixture.git(&["config", "core.autocrlf", "false"]);
+        fixture
+    }
+
+    pub fn path(&self) -> &Path {
+        self.dir.path()
+    }
+
+    pub fn git(&self, args: &[&str]) -> String {
+        let (name, email) = AUTHORS[self.author.get()];
+        let date = format!("{} +0800", self.clock.get());
+        let output = Command::new("git")
+            .args(args)
+            .current_dir(self.dir.path())
+            .env("GIT_AUTHOR_NAME", name)
+            .env("GIT_AUTHOR_EMAIL", email)
+            .env("GIT_COMMITTER_NAME", name)
+            .env("GIT_COMMITTER_EMAIL", email)
+            .env("GIT_AUTHOR_DATE", &date)
+            .env("GIT_COMMITTER_DATE", &date)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("HOME", self.dir.path())
+            .output()
+            .expect("git can be started");
+        assert!(
+            output.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout)
+            .unwrap()
+            .trim_end()
+            .to_owned()
+    }
+
+    pub fn write(&self, relative: &str, content: &str) {
+        let path = self.dir.path().join(relative);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, content).unwrap();
+    }
+
+    pub fn advance(&self, seconds: i64) {
+        self.clock.set(self.clock.get() + seconds);
+    }
+
+    pub fn by(&self, author: usize) {
+        self.author.set(author % AUTHORS.len());
+    }
+
+    pub fn commit(&self, file: &str, line: &str, message: &str) -> String {
+        self.advance(2_400 + (message.len() as i64 * 97) % 3_600);
+        let path = self.dir.path().join(file);
+        let mut content = std::fs::read_to_string(&path).unwrap_or_default();
+        content.push_str(line);
+        content.push('\n');
+        self.write(file, &content);
+        self.git(&["add", "-A"]);
+        self.git(&["commit", "-q", "-m", message]);
+        self.git(&["rev-parse", "HEAD"])
+    }
+
+    /// A project history with feature branches merged into main, an unmerged branch,
+    /// release tags and a remote branch the local main is ahead of.
+    pub fn project() -> Self {
+        let repo = Self::empty();
+        let mut step = 0usize;
+        let mut next = |repo: &Fixture, file: &str, message: &str| {
+            repo.by(step);
+            step += 1;
+            repo.commit(file, &format!("line {step}"), message)
+        };
+        next(&repo, "README.md", "chore: initialize the project");
+        next(&repo, "src/main.rs", "feat: add the command line entry");
+        next(
+            &repo,
+            "src/config.rs",
+            "feat(config): read settings from the home folder",
+        );
+        next(
+            &repo,
+            "src/main.rs",
+            "fix: exit with an error code when the config is broken",
+        );
+        repo.git(&["tag", "-a", "v0.1.0", "-m", "first release"]);
+        for (branch, messages) in [
+            (
+                "feat/login",
+                &[
+                    "feat(auth): 添加飞书登录",
+                    "feat(auth): 记住上次登录的账号",
+                    "test(auth): cover the expired token case",
+                ][..],
+            ),
+            (
+                "feat/search",
+                &[
+                    "feat(search): index commit subjects",
+                    "perf(search): reuse the parsed query",
+                ][..],
+            ),
+        ] {
+            repo.git(&["switch", "-q", "-c", branch]);
+            for message in messages {
+                next(
+                    &repo,
+                    &format!("src/{}.rs", branch.trim_start_matches("feat/")),
+                    message,
+                );
+            }
+            repo.git(&["switch", "-q", "main"]);
+            next(&repo, "src/main.rs", "fix(ui): 修复窄窗口下按钮换行");
+            repo.advance(600);
+            repo.git(&[
+                "merge",
+                "-q",
+                "--no-ff",
+                branch,
+                "-m",
+                &format!("Merge branch '{branch}'"),
+            ]);
+        }
+        repo.git(&["branch", "-D", "feat/search"]);
+        for message in [
+            "refactor(stripe): move payments into one service",
+            "chore(deps): upgrade dependencies and adapt to stripe 23",
+            "feat(ui): adopt the new palette and add the trace view",
+            "fix(styles): define global shortcuts as utilities",
+        ] {
+            next(&repo, "src/payments.rs", message);
+        }
+        repo.git(&["tag", "v0.2.0"]);
+        let remote_point = repo.git(&["rev-parse", "HEAD"]);
+        repo.git(&["switch", "-q", "-c", "feat/wechat"]);
+        next(&repo, "src/wechat.rs", "feat(wechat): 接入微信支付回调");
+        next(
+            &repo,
+            "src/wechat.rs",
+            "fix(wechat): 签名校验失败时返回明确的错误",
+        );
+        repo.git(&["switch", "-q", "main"]);
+        for message in [
+            "refactor(ai-elements): migrate to the shared elements",
+            "feat(trim): redesign as a friendly feature picker",
+            "fix(trim): drop the blank line left by the readme cleanup",
+        ] {
+            next(&repo, "scripts/trim.ts", message);
+        }
+        repo.git(&["update-ref", "refs/remotes/origin/main", &remote_point]);
+        repo.git(&["remote", "add", "origin", "https://example.com/project.git"]);
+        repo.git(&["update-ref", "refs/remotes/origin/main", &remote_point]);
+        repo.git(&["update-ref", "refs/remotes/origin/feat/login", "feat/login"]);
+        repo.git(&["branch", "--set-upstream-to=origin/main", "main"]);
+        repo
+    }
+}
