@@ -235,17 +235,20 @@ impl Menu {
         })
     }
 
-    /// Picks the entry labeled `label`, as clicking it would.
+    /// Picks the entry labeled `label`, as clicking it would. Panics when no entry has that
+    /// label.
     pub fn pick(&mut self, label: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let index = self.items.iter().position(|item| match item {
-            MenuItem::Entry { label: text, .. } | MenuItem::Submenu { label: text, .. } => {
-                text.as_ref() == label
-            }
-            MenuItem::Header(_) | MenuItem::Separator => false,
-        });
-        if let Some(index) = index {
-            self.activate(index, window, cx);
-        }
+        let index = self
+            .items
+            .iter()
+            .position(|item| match item {
+                MenuItem::Entry { label: text, .. } | MenuItem::Submenu { label: text, .. } => {
+                    text.as_ref() == label
+                }
+                MenuItem::Header(_) | MenuItem::Separator => false,
+            })
+            .unwrap_or_else(|| panic!("the menu has no entry labeled {label}"));
+        self.activate(index, window, cx);
     }
 
     /// Highlights the first item that can be picked, for menus opened from the keyboard.
