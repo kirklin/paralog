@@ -103,6 +103,8 @@ pub struct Refs {
     pub remotes: Vec<Remote>,
     pub stashes: Vec<StashEntry>,
     pub operation: Option<Operation>,
+    /// The branch a rebase that stopped halfway is rewriting.
+    pub rebasing: Option<String>,
 }
 
 impl Refs {
@@ -286,19 +288,39 @@ pub fn read(repo: &gix::Repository) -> Result<Refs> {
         tags,
         remotes,
         stashes: read_stashes(repo)?,
-        operation: repo.state().map(|state| {
-            use gix::state::InProgress;
-            match state {
-                InProgress::Merge => Operation::Merge,
-                InProgress::Rebase
-                | InProgress::RebaseInteractive
-                | InProgress::ApplyMailboxRebase => Operation::Rebase,
-                InProgress::CherryPick | InProgress::CherryPickSequence => Operation::CherryPick,
-                InProgress::Revert | InProgress::RevertSequence => Operation::Revert,
-                InProgress::Bisect => Operation::Bisect,
-                InProgress::ApplyMailbox => Operation::ApplyMailbox,
-            }
-        }),
+        operation: operation(repo),
+        rebasing: rebasing_branch(repo)?,
+    })
+}
+
+/// The branch a rebase that stopped halfway is rewriting, which git notes in the rebase's
+/// folder; `None` without a rebase or when it rebases a detached `HEAD`.
+fn rebasing_branch(repo: &gix::Repository) -> Result<Option<String>> {
+    for folder in ["rebase-merge", "rebase-apply"] {
+        let path = repo.git_dir().join(folder).join("head-name");
+        if !path.is_file() {
+            continue;
+        }
+        let name = std::fs::read_to_string(&path)
+            .with_context(|| format!("{} can be read", path.display()))?;
+        return Ok(name.trim().strip_prefix("refs/heads/").map(str::to_owned));
+    }
+    Ok(None)
+}
+
+/// The operation stopped halfway in `repo`, such as a rebase waiting for conflicts to be
+/// resolved.
+pub fn operation(repo: &gix::Repository) -> Option<Operation> {
+    use gix::state::InProgress;
+    repo.state().map(|state| match state {
+        InProgress::Merge => Operation::Merge,
+        InProgress::Rebase | InProgress::RebaseInteractive | InProgress::ApplyMailboxRebase => {
+            Operation::Rebase
+        }
+        InProgress::CherryPick | InProgress::CherryPickSequence => Operation::CherryPick,
+        InProgress::Revert | InProgress::RevertSequence => Operation::Revert,
+        InProgress::Bisect => Operation::Bisect,
+        InProgress::ApplyMailbox => Operation::ApplyMailbox,
     })
 }
 
