@@ -16,6 +16,8 @@ const LISTED: usize = 8;
 pub struct RollbackDialog {
     project: Entity<Project>,
     files: Vec<(usize, LocalChange)>,
+    /// Whether the files go back to their staged versions in place of `HEAD`'s.
+    unstaged: bool,
     delete_added: bool,
     focus_handle: FocusHandle,
 }
@@ -32,29 +34,44 @@ impl RollbackDialog {
     pub fn new(
         project: Entity<Project>,
         files: Vec<(usize, LocalChange)>,
+        unstaged: bool,
         cx: &mut Context<Self>,
     ) -> Self {
         Self {
             project,
             files,
+            unstaged,
             delete_added: false,
             focus_handle: cx.focus_handle(),
         }
     }
 
     fn has_added(&self) -> bool {
-        self.files
-            .iter()
-            .any(|(_, change)| matches!(change.kind, StatusKind::Added | StatusKind::Renamed))
+        !self.unstaged
+            && self
+                .files
+                .iter()
+                .any(|(_, change)| matches!(change.kind, StatusKind::Added | StatusKind::Renamed))
     }
 
     pub fn confirm(&mut self, cx: &mut Context<Self>) {
         let files = std::mem::take(&mut self.files);
         let delete_added = self.delete_added;
+        let unstaged = self.unstaged;
         self.project.update(cx, |project, cx| {
             project.run_operation(
                 t().rollback,
-                move |context| super::actions::rollback(context, files, delete_added),
+                move |context| {
+                    if unstaged {
+                        let paths = files
+                            .into_iter()
+                            .map(|(repo, change)| (repo, change.path))
+                            .collect();
+                        super::actions::rollback_unstaged(context, paths)
+                    } else {
+                        super::actions::rollback(context, files, delete_added)
+                    }
+                },
                 cx,
             );
         });
@@ -96,11 +113,14 @@ impl Render for RollbackDialog {
             .on_action(cx.listener(|this, _: &ui::Confirm, _, cx| this.confirm(cx)))
             .child(
                 ui::dialog_body()
-                    .child(
-                        div()
-                            .text_color(theme.text_secondary)
-                            .child(fill(t().rollback_detail, &[("count", &count)])),
-                    )
+                    .child(div().text_color(theme.text_secondary).child(fill(
+                        if self.unstaged {
+                            t().rollback_unstaged_detail
+                        } else {
+                            t().rollback_detail
+                        },
+                        &[("count", &count)],
+                    )))
                     .child(
                         div()
                             .flex()

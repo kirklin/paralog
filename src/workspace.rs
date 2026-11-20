@@ -275,8 +275,8 @@ impl Workspace {
                     CommitPanelEvent::OpenDiff { requests, index } => {
                         this.open_diff(requests.clone(), *index, window, cx)
                     }
-                    CommitPanelEvent::Rollback(files) => {
-                        this.confirm_rollback(files.clone(), window, cx)
+                    CommitPanelEvent::Rollback { files, unstaged } => {
+                        this.confirm_rollback(files.clone(), *unstaged, window, cx)
                     }
                     CommitPanelEvent::Command(command) => {
                         this.run_command(command.clone(), window, cx)
@@ -710,11 +710,12 @@ impl Workspace {
     fn confirm_rollback(
         &mut self,
         files: Vec<(usize, vcs::status::LocalChange)>,
+        unstaged: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let project = self.project.clone();
-        let dialog = cx.new(|cx| RollbackDialog::new(project, files, cx));
+        let dialog = cx.new(|cx| RollbackDialog::new(project, files, unstaged, cx));
         self.open_modal(dialog, window, cx);
     }
 

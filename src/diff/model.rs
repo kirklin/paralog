@@ -16,6 +16,8 @@ pub enum Source {
     Blob(ObjectId),
     /// The file in `HEAD` when the comparison is read, or nothing when `HEAD` lacks it.
     Head,
+    /// The file in the index when the comparison is read, or nothing when the index lacks it.
+    Index,
     /// The file in the working tree.
     Worktree,
 }
@@ -101,6 +103,10 @@ pub fn load(repo: &vcs::Repo, request: &DiffRequest, options: DiffOptions) -> Re
             Source::Empty => Vec::new(),
             Source::Blob(id) => vcs::content::blob(&gix, *id)?,
             Source::Head => match vcs::content::head_blob(&gix, path)? {
+                Some(id) => vcs::content::blob(&gix, id)?,
+                None => Vec::new(),
+            },
+            Source::Index => match vcs::content::index_blob(&gix, path)? {
                 Some(id) => vcs::content::blob(&gix, id)?,
                 None => Vec::new(),
             },

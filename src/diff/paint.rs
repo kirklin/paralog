@@ -48,14 +48,25 @@ pub enum DiffMode {
 /// Called with the segment of a folded row, or the hunk of a control, the user clicked.
 pub type FoldHandler = Rc<dyn Fn(u32, &mut Window, &mut App)>;
 
-/// The boxes that choose which hunks the next commit takes, and the arrows that roll a hunk
-/// back, for a comparison of a working tree file with `HEAD`.
+/// What the control beside each hunk does.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HunkChoice {
+    /// A box per hunk that tells whether the next commit takes it.
+    Include(Vec<bool>),
+    /// A button per hunk that puts it into the index.
+    Stage,
+    /// A button per hunk that takes it out of the index.
+    Unstage,
+}
+
+/// The controls beside each hunk of a comparison that can be committed, staged or rolled back
+/// in parts: the box or button `choice` names, and the arrow that rolls a hunk back.
 #[derive(Clone)]
 pub struct HunkControls {
-    /// Whether each hunk goes into the next commit.
-    pub included: Vec<bool>,
+    pub choice: HunkChoice,
     pub on_toggle: FoldHandler,
-    pub on_revert: FoldHandler,
+    /// Rolls a hunk back; comparisons whose hunks can't be rolled back have none.
+    pub on_revert: Option<FoldHandler>,
 }
 
 /// What a clickable area of the comparison does.
@@ -750,7 +761,7 @@ pub fn hitboxes(
                     }
                 }
             }
-            if input.controls.is_some() {
+            if let Some(controls) = &input.controls {
                 for (index, segment) in layout.segments.iter().enumerate() {
                     let Segment::Change { hunk, .. } = *segment else {
                         continue;
@@ -758,10 +769,12 @@ pub fn hitboxes(
                     let (left_row, right_row, _) = layout.segment_rows(index);
                     let left_y = bounds.origin.y + line * left_row as f32 - left_top;
                     let right_y = bounds.origin.y + line * right_row as f32 - right_top;
-                    areas.push((
-                        control(point(divider_x + px(3.), left_y + inset)),
-                        Target::Revert(hunk),
-                    ));
+                    if controls.on_revert.is_some() {
+                        areas.push((
+                            control(point(divider_x + px(3.), left_y + inset)),
+                            Target::Revert(hunk),
+                        ));
+                    }
                     areas.push((
                         control(point(
                             divider_x + DIVIDER_WIDTH - CONTROL_SIZE - px(3.),
@@ -791,15 +804,17 @@ pub fn hitboxes(
                 }
                 let starts_hunk = hunk_of(row)
                     .filter(|hunk| index == 0 || hunk_of(&input.unified[index - 1]) != Some(*hunk));
-                if let (Some(hunk), Some(_)) = (starts_hunk, &input.controls) {
+                if let (Some(hunk), Some(controls)) = (starts_hunk, &input.controls) {
                     areas.push((
                         control(point(bounds.origin.x + px(6.), top + inset)),
                         Target::Include(hunk),
                     ));
-                    areas.push((
-                        control(point(bounds.origin.x + px(24.), top + inset)),
-                        Target::Revert(hunk),
-                    ));
+                    if controls.on_revert.is_some() {
+                        areas.push((
+                            control(point(bounds.origin.x + px(24.), top + inset)),
+                            Target::Revert(hunk),
+                        ));
+                    }
                 }
             }
         }
@@ -920,19 +935,38 @@ pub fn paint(
         window.with_content_mask(Some(ContentMask { bounds }), |window| {
             for (hitbox, target) in &hitboxes {
                 let hovered = hitbox.is_hovered(window);
+                let muted = if hovered {
+                    theme.text
+                } else {
+                    theme.text_muted
+                };
                 match *target {
-                    Target::Include(hunk) => paint_checkbox(
-                        hitbox.bounds,
-                        controls
-                            .included
-                            .get(hunk as usize)
-                            .copied()
-                            .unwrap_or(false),
-                        hovered,
-                        theme,
-                        window,
-                        cx,
-                    ),
+                    Target::Include(hunk) => match &controls.choice {
+                        HunkChoice::Include(included) => paint_checkbox(
+                            hitbox.bounds,
+                            included.get(hunk as usize).copied().unwrap_or(false),
+                            hovered,
+                            theme,
+                            window,
+                            cx,
+                        ),
+                        HunkChoice::Stage => paint_icon(
+                            ui::IconName::Plus,
+                            hitbox.bounds,
+                            px(13.),
+                            muted,
+                            window,
+                            cx,
+                        ),
+                        HunkChoice::Unstage => paint_icon(
+                            ui::IconName::Minus,
+                            hitbox.bounds,
+                            px(13.),
+                            muted,
+                            window,
+                            cx,
+                        ),
+                    },
                     Target::Revert(_) => paint_icon(
                         match input.mode {
                             DiffMode::SideBySide => ui::IconName::ChevronsRight,
@@ -940,11 +974,7 @@ pub fn paint(
                         },
                         hitbox.bounds,
                         px(13.),
-                        if hovered {
-                            theme.text
-                        } else {
-                            theme.text_muted
-                        },
+                        muted,
                         window,
                         cx,
                     ),
@@ -979,7 +1009,10 @@ pub fn paint(
         match (*target, &controls) {
             (Target::Fold(segment), _) => on_fold(segment, window, cx),
             (Target::Include(hunk), Some(controls)) => (controls.on_toggle)(hunk, window, cx),
-            (Target::Revert(hunk), Some(controls)) => (controls.on_revert)(hunk, window, cx),
+            (Target::Revert(hunk), Some(controls)) => match &controls.on_revert {
+                Some(on_revert) => on_revert(hunk, window, cx),
+                None => return,
+            },
             _ => return,
         }
         cx.stop_propagation();

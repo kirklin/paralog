@@ -12,7 +12,7 @@ use ui::{
     Look, Radio, TextInput, TextInputEvent, ThemeMode,
 };
 
-use super::{UpdateMethod, appearance};
+use super::{CommitSettings, UpdateMethod, appearance};
 use crate::branches::dialogs::ConfirmDialog;
 use crate::i18n::{Locale, fill, t};
 
@@ -77,6 +77,7 @@ pub struct SettingsDialog {
     code_font_size: f32,
     language: Option<Locale>,
     reopen_projects: bool,
+    commit: CommitSettings,
     /// The Git program: the project's own while `git_for_project`, every project's otherwise.
     git: Entity<TextInput>,
     git_for_project: bool,
@@ -155,6 +156,7 @@ impl SettingsDialog {
             code_font_size: settings.code_font_size,
             language: settings.language,
             reopen_projects: settings.reopen_projects,
+            commit: settings.commit,
             git,
             detected: None,
             update: state.update,
@@ -212,6 +214,13 @@ impl SettingsDialog {
         cx.notify();
     }
 
+    /// Changes the settings the pages show as `change` does, and forgets the problem shown.
+    pub fn change(&mut self, change: impl FnOnce(&mut Self), cx: &mut Context<Self>) {
+        change(self);
+        self.problem = None;
+        cx.notify();
+    }
+
     pub fn git_input(&self) -> &Entity<TextInput> {
         &self.git
     }
@@ -264,6 +273,7 @@ impl SettingsDialog {
             || self.language != settings.language
             || self.reopen_projects != settings.reopen_projects
             || global != settings.git
+            || self.commit != settings.commit
             || project_changed
     }
 
@@ -286,6 +296,7 @@ impl SettingsDialog {
             (self.accent, self.code_theme, self.code_font_size);
         let language = self.language;
         let reopen = self.reopen_projects;
+        let commit = self.commit;
         let program = global.clone();
         super::update(cx, move |settings| {
             settings.theme = theme;
@@ -295,6 +306,7 @@ impl SettingsDialog {
             settings.language = language;
             settings.reopen_projects = reopen;
             settings.git = program;
+            settings.commit = commit;
         });
         vcs::command::set_program(global.clone());
         self.global_git = global;
@@ -468,6 +480,20 @@ impl SettingsDialog {
                 this.set_reopen_projects(reopen, cx)
             })),
         )
+    }
+
+    /// A box that turns a setting on or off with `flip`.
+    fn toggle(
+        &self,
+        id: &'static str,
+        label: impl Into<SharedString>,
+        checked: bool,
+        cx: &mut Context<Self>,
+        flip: impl Fn(&mut Self) + 'static,
+    ) -> Checkbox {
+        Checkbox::new(id, CheckState::from_bool(checked))
+            .label(label)
+            .on_click(cx.listener(move |this, _, _, cx| this.change(&flip, cx)))
     }
 }
 

@@ -14,7 +14,9 @@ use vcs::diff::{DiffOptions, Whitespace};
 use super::model::{
     self, DiffContent, DiffLayout, DiffRequest, Segment, Source, TextDiff, UnifiedRow, unified_rows,
 };
-use super::paint::{self, CONTROLS_WIDTH, DiffMode, HunkControls, PaintInput, SelectEvent};
+use super::paint::{
+    self, CONTROLS_WIDTH, DiffMode, HunkChoice, HunkControls, PaintInput, SelectEvent,
+};
 use super::selection::{DiffSelection, Pane, Rows};
 use crate::changes::model::{FileKey, Inclusion, LocalChanges, LocalChangesEvent};
 use crate::i18n::{fill, t};
@@ -38,6 +40,18 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-c", ui::Copy, context),
         KeyBinding::new("cmd-a", ui::SelectAll, context),
     ]);
+}
+
+/// What the controls beside the hunks of a change do.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HunkUse {
+    /// A working tree file against `HEAD` (`head`, absent for a new file): each hunk can go
+    /// into the next commit or stay out, and be rolled back.
+    Commit { head: Option<ObjectId> },
+    /// A working tree file against the index: each hunk can be staged or rolled back.
+    Stage,
+    /// The index against `HEAD`: each hunk can be unstaged.
+    Unstage,
 }
 
 enum State {
@@ -127,9 +141,11 @@ impl DiffView {
         }
     }
 
+    /// Whether the comparison reads the working tree or the index, which change on their own.
     fn shows_worktree(&self) -> bool {
-        self.request()
-            .is_some_and(|request| request.new == Source::Worktree)
+        self.request().is_some_and(|request| {
+            matches!(request.new, Source::Worktree | Source::Index) || request.old == Source::Index
+        })
     }
 
     /// Shows file `index` of `requests`; the others are a step away.
@@ -462,28 +478,35 @@ impl DiffView {
         self.text_diff().map_or(0, |diff| diff.hunks.len() as u32)
     }
 
-    /// The tracked change this view compares with `HEAD`, when it can be split into hunks.
-    fn splittable_change(&self, cx: &App) -> Option<(FileKey, Option<ObjectId>)> {
+    /// What can be done with each hunk of the change the view shows, and which file it is,
+    /// when the change can be split into hunks.
+    fn splittable_change(&self, cx: &App) -> Option<(HunkUse, FileKey)> {
         let request = self.request()?;
         let diff = self.text_diff()?;
         let exact =
             self.options.whitespace == Whitespace::Exact && !self.options.ignore_blank_lines;
-        if request.new != Source::Worktree || !diff.splittable || !exact {
+        if !diff.splittable || !exact {
             return None;
         }
         let key = FileKey::new(request.repo, request.path.clone());
         let changes = self.changes.read(cx);
-        if changes.is_merging(key.repo) {
-            return None;
+        match (&request.old, &request.new) {
+            (Source::Index, Source::Worktree) => Some((HunkUse::Stage, key)),
+            (_, Source::Index) => Some((HunkUse::Unstage, key)),
+            (_, Source::Worktree) if !changes.is_merging(key.repo) => {
+                let head = changes.change(&key)?.head.map(|version| version.id);
+                Some((HunkUse::Commit { head }, key))
+            }
+            _ => None,
         }
-        let head = changes.change(&key)?.head.map(|version| version.id);
-        Some((key, head))
     }
 
     /// Whether each hunk goes into the next commit, while the view shows a change that can
     /// be committed in parts.
     pub fn included_hunks(&self, cx: &App) -> Option<Vec<bool>> {
-        let (key, _) = self.splittable_change(cx)?;
+        let (HunkUse::Commit { .. }, key) = self.splittable_change(cx)? else {
+            return None;
+        };
         let diff = self.text_diff()?;
         let changes = self.changes.read(cx);
         let inclusion = changes.inclusion(&key);
@@ -500,12 +523,10 @@ impl DiffView {
         )
     }
 
-    /// Puts hunk `hunk` into the next commit or takes it out.
+    /// Puts hunk `hunk` into the next commit or takes it out; stages or unstages it when the
+    /// view compares the index.
     pub fn toggle_hunk(&mut self, hunk: u32, cx: &mut Context<Self>) {
-        let Some((key, _)) = self.splittable_change(cx) else {
-            return;
-        };
-        let Some(included) = self.included_hunks(cx) else {
+        let Some((using, key)) = self.splittable_change(cx) else {
             return;
         };
         let Some(keys) = self.text_diff().map(|diff| diff.keys.clone()) else {
@@ -514,15 +535,44 @@ impl DiffView {
         let Some(hunk_key) = keys.get(hunk as usize).copied() else {
             return;
         };
-        let include = !included[hunk as usize];
-        self.changes.update(cx, |changes, cx| {
-            changes.set_hunk_included(&key, hunk_key, include, &keys, cx)
-        });
+        match using {
+            HunkUse::Commit { .. } => {
+                let Some(included) = self.included_hunks(cx) else {
+                    return;
+                };
+                let include = !included[hunk as usize];
+                self.changes.update(cx, |changes, cx| {
+                    changes.set_hunk_included(&key, hunk_key, include, &keys, cx)
+                });
+            }
+            HunkUse::Stage | HunkUse::Unstage => {
+                let (title, stage) = match using {
+                    HunkUse::Stage => (t().stage_hunk, true),
+                    _ => (t().unstage_hunk, false),
+                };
+                let FileKey { repo, path } = key;
+                self.project.update(cx, |project, cx| {
+                    project.run_operation(
+                        title,
+                        move |context| {
+                            if stage {
+                                crate::changes::actions::stage_hunk(context, repo, &path, hunk_key)
+                            } else {
+                                crate::changes::actions::unstage_hunk(
+                                    context, repo, &path, hunk_key,
+                                )
+                            }
+                        },
+                        cx,
+                    );
+                });
+            }
+        }
     }
 
     /// Rolls hunk `hunk` back in the working tree file, leaving the other hunks.
     pub fn revert_hunk(&mut self, hunk: u32, cx: &mut Context<Self>) {
-        let Some((key, head)) = self.splittable_change(cx) else {
+        let Some((using, key)) = self.splittable_change(cx) else {
             return;
         };
         let Some(hunk_key) = self
@@ -530,6 +580,25 @@ impl DiffView {
             .and_then(|diff| diff.keys.get(hunk as usize).copied())
         else {
             return;
+        };
+        let base = match using {
+            HunkUse::Commit { head } => head,
+            HunkUse::Stage => {
+                let Some(repo) = self.project.read(cx).repos().get(key.repo) else {
+                    return;
+                };
+                match vcs::content::index_blob(&repo.repo.gix(), &key.path) {
+                    Ok(index) => index,
+                    Err(error) => {
+                        cx.emit(DiffViewEvent::Failed {
+                            title: t().revert_change.into(),
+                            error: format!("{error:#}"),
+                        });
+                        return;
+                    }
+                }
+            }
+            HunkUse::Unstage => return,
         };
         let Some(repo) = self
             .project
@@ -542,7 +611,7 @@ impl DiffView {
         };
         let path = key.path.clone();
         let revert = cx.background_spawn(async move {
-            crate::changes::actions::revert_hunk(&repo, &path, head, hunk_key)
+            crate::changes::actions::revert_hunk(&repo, &path, base, hunk_key)
         });
         cx.spawn(async move |this, cx| {
             let result = revert.await;
@@ -563,20 +632,27 @@ impl DiffView {
     }
 
     fn controls(&self, cx: &mut Context<Self>) -> Option<HunkControls> {
-        let included = self.included_hunks(cx)?;
+        let (using, _) = self.splittable_change(cx)?;
+        let choice = match using {
+            HunkUse::Commit { .. } => HunkChoice::Include(self.included_hunks(cx)?),
+            HunkUse::Stage => HunkChoice::Stage,
+            HunkUse::Unstage => HunkChoice::Unstage,
+        };
         let toggle = cx.entity().downgrade();
         let revert = toggle.clone();
         Some(HunkControls {
-            included,
+            choice,
             on_toggle: Rc::new(move |hunk, _, cx| {
                 toggle
                     .update(cx, |this, cx| this.toggle_hunk(hunk, cx))
                     .ok();
             }),
-            on_revert: Rc::new(move |hunk, _, cx| {
-                revert
-                    .update(cx, |this, cx| this.revert_hunk(hunk, cx))
-                    .ok();
+            on_revert: (using != HunkUse::Unstage).then(|| {
+                Rc::new(move |hunk, _: &mut Window, cx: &mut App| {
+                    revert
+                        .update(cx, |this, cx| this.revert_hunk(hunk, cx))
+                        .ok();
+                }) as paint::FoldHandler
             }),
         })
     }

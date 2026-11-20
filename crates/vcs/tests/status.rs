@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use support::TestRepo;
-use vcs::status::{self, LocalChange, Status, StatusKind};
+use vcs::status::{self, LocalChange, StageChange, Status, StatusKind};
 use vcs::{ObjectId, Repo};
 
 fn read(repo: &TestRepo, with_ignored: bool) -> Status {
@@ -128,6 +128,80 @@ fn combines_the_index_and_the_working_tree_against_head() {
         Some(blob(&repo, "HEAD:removed.txt"))
     );
     assert_eq!(head_of("added.txt"), None);
+
+    let stage = |changes: &[StageChange]| -> Vec<(StatusKind, String, Option<String>)> {
+        changes
+            .iter()
+            .map(|change| (change.kind, change.path.clone(), change.old_path.clone()))
+            .collect()
+    };
+    let owned =
+        |kind, path: &str, old: Option<&str>| (kind, path.to_owned(), old.map(str::to_owned));
+    assert_eq!(
+        stage(&status.staged),
+        [
+            owned(StatusKind::Added, "added-then-gone.txt", None),
+            owned(StatusKind::Added, "added.txt", None),
+            owned(StatusKind::Renamed, "new/name.rs", Some("old/name.rs")),
+            owned(StatusKind::Deleted, "staged-removal.txt", None),
+            owned(StatusKind::Modified, "staged.txt", None),
+            owned(StatusKind::Deleted, "untracked-again.txt", None),
+        ]
+    );
+    assert_eq!(
+        stage(&status.unstaged),
+        [
+            owned(StatusKind::Deleted, "added-then-gone.txt", None),
+            owned(StatusKind::Modified, "edited.txt", None),
+            owned(StatusKind::Added, "intent.txt", None),
+            owned(StatusKind::Modified, "new/name.rs", None),
+            owned(StatusKind::Deleted, "removed.txt", None),
+            owned(StatusKind::Modified, "staged.txt", None),
+        ]
+    );
+    let staged_of = |path: &str| {
+        let change = status
+            .staged
+            .iter()
+            .find(|change| change.path == path)
+            .unwrap();
+        (
+            change.base.map(|version| version.id),
+            change.staged.map(|version| version.id),
+        )
+    };
+    assert_eq!(
+        staged_of("staged.txt"),
+        (
+            Some(blob(&repo, "HEAD:staged.txt")),
+            Some(blob(&repo, ":staged.txt"))
+        )
+    );
+    assert_eq!(
+        staged_of("new/name.rs"),
+        (
+            Some(blob(&repo, "HEAD:old/name.rs")),
+            Some(blob(&repo, ":new/name.rs"))
+        )
+    );
+    assert_eq!(
+        staged_of("staged-removal.txt"),
+        (Some(blob(&repo, "HEAD:staged-removal.txt")), None)
+    );
+    let unstaged_base = |path: &str| {
+        status
+            .unstaged
+            .iter()
+            .find(|change| change.path == path)
+            .and_then(|change| change.base)
+            .map(|version| version.id)
+    };
+    assert_eq!(
+        unstaged_base("staged.txt"),
+        Some(blob(&repo, ":staged.txt")),
+        "unstaged changes start from the index"
+    );
+    assert_eq!(unstaged_base("intent.txt"), None);
 }
 
 #[test]
@@ -222,5 +296,9 @@ fn merge_conflicts_are_reported_with_the_head_version() {
     assert_eq!(
         status.changes[0].head.map(|version| version.id),
         Some(blob(&repo, "HEAD:shared.txt"))
+    );
+    assert!(
+        status.staged.is_empty() && status.unstaged.is_empty(),
+        "a conflict is neither staged nor unstaged"
     );
 }

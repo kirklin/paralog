@@ -21,6 +21,35 @@ pub fn head_blob(repo: &gix::Repository, path: &str) -> Result<Option<ObjectId>>
     }
 }
 
+/// The blob of `path` in the index, or `None` when the index has no such file or holds it in
+/// conflict.
+pub fn index_blob(repo: &gix::Repository, path: &str) -> Result<Option<ObjectId>> {
+    Ok(index_version(repo, path)?.map(|version| version.id))
+}
+
+/// `path` as the index holds it, or `None` when the index has no such file or holds it in
+/// conflict.
+pub fn index_version(
+    repo: &gix::Repository,
+    path: &str,
+) -> Result<Option<crate::changes::Version>> {
+    use bstr::ByteSlice as _;
+
+    let index = repo.index_or_empty().context("the index can be read")?;
+    Ok(index
+        .entry_by_path_and_stage(
+            path.as_bytes().as_bstr(),
+            gix::index::entry::Stage::Unconflicted,
+        )
+        .and_then(|entry| {
+            let kind = entry.mode.to_tree_entry_mode()?.kind();
+            Some(crate::changes::Version {
+                id: entry.id,
+                mode: crate::changes::FileMode::from_kind(kind)?,
+            })
+        }))
+}
+
 /// The blob of `path` in the tree of `commit`, or `None` when the commit has no such file.
 pub fn blob_in_commit(
     repo: &gix::Repository,

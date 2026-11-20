@@ -111,6 +111,7 @@ impl SettingsDialog {
             ),
         };
         let has_project = self.project.is_some();
+        let commit = self.commit;
         let chosen_update = self.update;
         let update_choice = |id: &'static str,
                              label: &'static str,
@@ -202,6 +203,20 @@ impl SettingsDialog {
                 )
             })
             .children(result);
+        let commits = group(t().commit_group, cx).child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .child(self.toggle(
+                    "settings-staging-area",
+                    t().staging_area_option,
+                    commit.staging_area,
+                    cx,
+                    |this| this.commit.staging_area = !this.commit.staging_area,
+                ))
+                .child(div().pl(px(20.)).child(hint(t().staging_area_hint, cx))),
+        );
         let updates = has_project.then(|| {
             group(t().update_group, cx)
                 .child(
@@ -242,6 +257,7 @@ impl SettingsDialog {
                     .text_color(theme.danger_text)
                     .child(problem)
             }))
+            .child(commits)
             .children(updates)
     }
 }

@@ -1,3 +1,5 @@
+use std::path::Path;
+
 use anyhow::{Context as _, Result, ensure};
 
 use crate::command::{Console, GitCommand, Output, run_checked};
@@ -84,6 +86,63 @@ fn executable_on_disk(_: &std::fs::Metadata) -> bool {
     false
 }
 
+/// `git commit` with `options`, its message saved in `folder`.
+fn commit_command(base: &GitCommand, folder: &Path, options: &CommitOptions) -> Result<GitCommand> {
+    let message = folder.join("message");
+    std::fs::write(&message, &options.message).context("the commit message can be saved")?;
+    let mut command = base.clone().arg("commit").arg("-F").arg(&message);
+    if options.amend {
+        command = command.arg("--amend");
+    }
+    if options.sign_off {
+        command = command.arg("--signoff");
+    }
+    if options.skip_hooks {
+        command = command.arg("--no-verify");
+    }
+    if let Some(author) = &options.author {
+        command = command.arg(format!("--author={author}"));
+    }
+    Ok(command)
+}
+
+fn head_id(repo: &Repo, console: &Console) -> Result<ObjectId> {
+    let head = run_checked(
+        &GitCommand::new(repo.root()).args(["rev-parse", "HEAD"]),
+        repo.name(),
+        console,
+    )?;
+    ObjectId::from_hex(head.stdout.trim().as_bytes()).context("git names the new commit")
+}
+
+/// Commits what the index of `repo` holds, as `git commit` does; with `all_tracked`, every
+/// change to a tracked file is staged first.
+pub fn commit_index(
+    repo: &Repo,
+    all_tracked: bool,
+    options: &CommitOptions,
+    console: &Console,
+) -> Result<ObjectId> {
+    ensure!(
+        !options.message.trim().is_empty(),
+        "the commit message is empty"
+    );
+    let base = GitCommand::new(repo.root());
+    if all_tracked {
+        run_checked(&base.clone().args(["add", "-u"]), repo.name(), console)?;
+    }
+    let scratch = tempfile::Builder::new()
+        .prefix("paralog-commit-")
+        .tempdir_in(repo.git_dir())
+        .context("a temporary folder can be made in the repository")?;
+    run_checked(
+        &commit_command(&base, scratch.path(), options)?,
+        repo.name(),
+        console,
+    )?;
+    head_id(repo, console)
+}
+
 /// Commits `files` from the working tree of `repo` and nothing else, whatever else the index
 /// holds: the commit is built in an index of its own, starting from `HEAD`. Afterwards the
 /// real index takes the committed versions of those files. Hooks run as for any commit.
@@ -166,30 +225,9 @@ pub fn commit(
         )?;
     }
 
-    let message = scratch.path().join("message");
-    std::fs::write(&message, &options.message).context("the commit message can be saved")?;
-    let mut command = base.clone().arg("commit").arg("-F").arg(&message);
-    if options.amend {
-        command = command.arg("--amend");
-    }
-    if options.sign_off {
-        command = command.arg("--signoff");
-    }
-    if options.skip_hooks {
-        command = command.arg("--no-verify");
-    }
-    if let Some(author) = &options.author {
-        command = command.arg(format!("--author={author}"));
-    }
-    in_index(command)?;
+    in_index(commit_command(&base, scratch.path(), options)?)?;
 
-    let head = run_checked(
-        &base.clone().args(["rev-parse", "HEAD"]),
-        repo.name(),
-        console,
-    )?;
-    let id =
-        ObjectId::from_hex(head.stdout.trim().as_bytes()).context("git names the new commit")?;
+    let id = head_id(repo, console)?;
     let paths = nul_separated(files.iter().flat_map(CommitFile::paths));
     run_checked(
         &base

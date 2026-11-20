@@ -49,6 +49,28 @@ pub struct Settings {
     pub projects: Vec<RecentProject>,
     /// The folder the last clone went into.
     pub clone_folder: Option<PathBuf>,
+    /// How commits are made.
+    pub commit: CommitSettings,
+}
+
+/// How commits are made.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CommitSettings {
+    /// Commits what the index holds, listing staged and unstaged changes apart, in place of
+    /// changelists.
+    pub staging_area: bool,
+    /// With the staging area, commits every tracked change when nothing is staged.
+    pub commit_all: bool,
+}
+
+impl Default for CommitSettings {
+    fn default() -> Self {
+        Self {
+            staging_area: false,
+            commit_all: true,
+        }
+    }
 }
 
 impl Default for Settings {
@@ -65,6 +87,7 @@ impl Default for Settings {
             open_projects: Vec::new(),
             projects: Vec::new(),
             clone_folder: None,
+            commit: CommitSettings::default(),
         }
     }
 }

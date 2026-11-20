@@ -40,6 +40,21 @@ pub struct LocalChange {
     pub unstaged: bool,
 }
 
+/// A file whose version in the index differs from `HEAD`, or whose version in the working
+/// tree differs from the index.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StageChange {
+    pub kind: StatusKind,
+    pub path: String,
+    /// Where a renamed file was in `HEAD`.
+    pub old_path: Option<String>,
+    /// The version the change starts from: `HEAD`'s for a staged change, the index's for an
+    /// unstaged one; new files have none.
+    pub base: Option<Version>,
+    /// The index's version of a staged change; deleted files and unstaged changes have none.
+    pub staged: Option<Version>,
+}
+
 /// What differs between `HEAD`, the index and the working tree of a repository.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Status {
@@ -49,14 +64,26 @@ pub struct Status {
     pub untracked: Vec<String>,
     /// Ignored files, and ignored folders as `folder/`, when asked for.
     pub ignored: Vec<String>,
+    /// Files whose index version differs from `HEAD`, by path, leaving out conflicts.
+    pub staged: Vec<StageChange>,
+    /// Files whose working tree version differs from the index, by path, leaving out
+    /// conflicts.
+    pub unstaged: Vec<StageChange>,
 }
 
 /// What the index holds compared with `HEAD`.
 enum Staged {
-    Added,
+    Added(Option<Version>),
     Deleted(Version),
-    Modified(Version),
-    Renamed { from: String, head: Version },
+    Modified {
+        head: Version,
+        index: Option<Version>,
+    },
+    Renamed {
+        from: String,
+        head: Version,
+        index: Option<Version>,
+    },
 }
 
 /// What the working tree holds compared with the index.
@@ -104,8 +131,14 @@ pub fn read(repo: &Repo, with_ignored: bool, cancel: Arc<AtomicBool>) -> Result<
             gix::status::Item::TreeIndex(change) => {
                 use gix::diff::index::ChangeRef;
                 match change {
-                    ChangeRef::Addition { location, .. } => {
-                        staged.insert(text(&location), Staged::Added);
+                    ChangeRef::Addition {
+                        location,
+                        entry_mode,
+                        id,
+                        ..
+                    } => {
+                        let index = index_version(&id, entry_mode);
+                        staged.insert(text(&location), Staged::Added(index));
                     }
                     ChangeRef::Deletion {
                         location,
@@ -121,10 +154,13 @@ pub fn read(repo: &Repo, with_ignored: bool, cancel: Arc<AtomicBool>) -> Result<
                         location,
                         previous_entry_mode,
                         previous_id,
+                        entry_mode,
+                        id,
                         ..
                     } => {
                         if let Some(head) = index_version(&previous_id, previous_entry_mode) {
-                            staged.insert(text(&location), Staged::Modified(head));
+                            let index = index_version(&id, entry_mode);
+                            staged.insert(text(&location), Staged::Modified { head, index });
                         }
                     }
                     ChangeRef::Rewrite {
@@ -132,16 +168,20 @@ pub fn read(repo: &Repo, with_ignored: bool, cancel: Arc<AtomicBool>) -> Result<
                         source_entry_mode,
                         source_id,
                         location,
+                        entry_mode,
+                        id,
                         copy,
                         ..
                     } => {
                         let head = index_version(&source_id, source_entry_mode);
+                        let index = index_version(&id, entry_mode);
                         let entry = match (copy, head) {
                             (false, Some(head)) => Staged::Renamed {
                                 from: text(&source_location),
                                 head,
+                                index,
                             },
-                            _ => Staged::Added,
+                            _ => Staged::Added(index),
                         };
                         staged.insert(text(&location), entry);
                     }
@@ -227,16 +267,18 @@ pub fn read(repo: &Repo, with_ignored: bool, cancel: Arc<AtomicBool>) -> Result<
                 };
                 change(StatusKind::Conflicted, None, head)
             }
-            (Some(Staged::Added), Some(Unstaged::Removed(_))) => continue,
-            (Some(Staged::Added), _) | (None, Some(Unstaged::IntentToAdd)) => {
+            (Some(Staged::Added(_)), Some(Unstaged::Removed(_))) => continue,
+            (Some(Staged::Added(_)), _) | (None, Some(Unstaged::IntentToAdd)) => {
                 change(StatusKind::Added, None, None)
             }
             (Some(Staged::Deleted(head)), _) => change(StatusKind::Deleted, None, Some(*head)),
-            (Some(Staged::Modified(head)), Some(Unstaged::Removed(_))) => {
+            (Some(Staged::Modified { head, .. }), Some(Unstaged::Removed(_))) => {
                 change(StatusKind::Deleted, None, Some(*head))
             }
-            (Some(Staged::Modified(head)), _) => change(StatusKind::Modified, None, Some(*head)),
-            (Some(Staged::Renamed { from, head }), Some(Unstaged::Removed(_))) => LocalChange {
+            (Some(Staged::Modified { head, .. }), _) => {
+                change(StatusKind::Modified, None, Some(*head))
+            }
+            (Some(Staged::Renamed { from, head, .. }), Some(Unstaged::Removed(_))) => LocalChange {
                 kind: StatusKind::Deleted,
                 path: from.clone(),
                 old_path: None,
@@ -244,7 +286,7 @@ pub fn read(repo: &Repo, with_ignored: bool, cancel: Arc<AtomicBool>) -> Result<
                 staged: true,
                 unstaged: true,
             },
-            (Some(Staged::Renamed { from, head }), _) => {
+            (Some(Staged::Renamed { from, head, .. }), _) => {
                 change(StatusKind::Renamed, Some(from.clone()), Some(*head))
             }
             (None, Some(Unstaged::Modified(head))) => change(StatusKind::Modified, None, *head),
@@ -252,6 +294,41 @@ pub fn read(repo: &Repo, with_ignored: bool, cancel: Arc<AtomicBool>) -> Result<
             (None, None) => unreachable!("every path comes from one of the two lists"),
         };
         status.changes.push(change);
+    }
+    for (path, entry) in &staged {
+        if matches!(unstaged.get(path), Some(Unstaged::Conflict)) {
+            continue;
+        }
+        let (kind, old_path, base, index) = match entry {
+            Staged::Added(index) => (StatusKind::Added, None, None, *index),
+            Staged::Deleted(head) => (StatusKind::Deleted, None, Some(*head), None),
+            Staged::Modified { head, index } => (StatusKind::Modified, None, Some(*head), *index),
+            Staged::Renamed { from, head, index } => {
+                (StatusKind::Renamed, Some(from.clone()), Some(*head), *index)
+            }
+        };
+        status.staged.push(StageChange {
+            kind,
+            path: path.clone(),
+            old_path,
+            base,
+            staged: index,
+        });
+    }
+    for (path, entry) in &unstaged {
+        let (kind, base) = match entry {
+            Unstaged::Modified(index) => (StatusKind::Modified, *index),
+            Unstaged::Removed(index) => (StatusKind::Deleted, *index),
+            Unstaged::IntentToAdd => (StatusKind::Added, None),
+            Unstaged::Conflict => continue,
+        };
+        status.unstaged.push(StageChange {
+            kind,
+            path: path.clone(),
+            old_path: None,
+            base,
+            staged: None,
+        });
     }
     status.changes.sort_by(|a, b| a.path.cmp(&b.path));
     status.untracked.sort_unstable();

@@ -92,6 +92,28 @@ pub fn plan(changes: &LocalChanges) -> Result<CommitPlan, PlanError> {
     Ok(plan)
 }
 
+/// Commits what the index of each of `repos` holds, staging every tracked change first when
+/// `all_tracked`; `count` files go in. Runs off the main thread.
+pub fn run_staged(
+    context: &OperationContext,
+    repos: Vec<usize>,
+    all_tracked: bool,
+    count: usize,
+    options: CommitOptions,
+) -> Result<Report> {
+    for repo in repos {
+        let state = &context.repos[repo];
+        vcs::commit::commit_index(&state.repo, all_tracked, &options, &context.console)?;
+    }
+    let subject = options.message.lines().next().unwrap_or("").to_owned();
+    let title = if options.amend && count == 0 {
+        t().amended.to_owned()
+    } else {
+        fill(t().committed, &[("count", &count)])
+    };
+    Ok(Notice::new(title).detail(subject).into())
+}
+
 /// Makes the commit `plan` describes in each of its repositories. Runs off the main thread.
 pub fn run(context: &OperationContext, plan: CommitPlan, options: CommitOptions) -> Result<Report> {
     let count = plan.file_count();

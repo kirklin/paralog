@@ -98,6 +98,170 @@ pub fn add_to_git(context: &OperationContext, files: Vec<(usize, String)>) -> Re
     Ok(Notice::new(fill(t().added_to_git, &[("count", &count)])).into())
 }
 
+fn by_repo(files: Vec<(usize, String)>) -> BTreeMap<usize, Vec<String>> {
+    let mut grouped: BTreeMap<usize, Vec<String>> = BTreeMap::new();
+    for (repo, path) in files {
+        grouped.entry(repo).or_default().push(path);
+    }
+    grouped
+}
+
+/// Puts the working tree versions of `files` into the index, removals included; untracked
+/// files start being tracked.
+pub fn stage(context: &OperationContext, files: Vec<(usize, String)>) -> Result<Report> {
+    let count = files.len();
+    for (repo, paths) in by_repo(files) {
+        context.git(repo, |git| {
+            git.args([
+                "add",
+                "--ignore-errors",
+                "-A",
+                "--pathspec-from-file=-",
+                "--pathspec-file-nul",
+            ])
+            .stdin(nul_separated(&paths))
+        })?;
+    }
+    Ok(Notice::new(fill(t().staged_files, &[("count", &count)])).into())
+}
+
+/// Starts tracking untracked `files` with nothing of them staged yet.
+pub fn stage_without_content(
+    context: &OperationContext,
+    files: Vec<(usize, String)>,
+) -> Result<Report> {
+    let count = files.len();
+    for (repo, paths) in by_repo(files) {
+        context.git(repo, |git| {
+            git.args([
+                "add",
+                "--intent-to-add",
+                "--pathspec-from-file=-",
+                "--pathspec-file-nul",
+            ])
+            .stdin(nul_separated(&paths))
+        })?;
+    }
+    Ok(Notice::new(fill(t().staged_files, &[("count", &count)])).into())
+}
+
+/// Puts the `HEAD` versions of `files` back into the index, leaving the working tree alone.
+pub fn unstage(context: &OperationContext, files: Vec<(usize, String)>) -> Result<Report> {
+    let count = files.len();
+    for (repo, paths) in by_repo(files) {
+        let born = context.repos[repo]
+            .repo
+            .gix()
+            .head()
+            .context("HEAD can be read")?
+            .id()
+            .is_some();
+        context.git(repo, |git| {
+            let git = if born {
+                git.args(["reset", "-q"])
+            } else {
+                git.args(["rm", "--cached", "-q", "-r", "--ignore-unmatch"])
+            };
+            git.args(["--pathspec-from-file=-", "--pathspec-file-nul"])
+                .stdin(nul_separated(&paths))
+        })?;
+    }
+    Ok(Notice::new(fill(t().unstaged_files, &[("count", &count)])).into())
+}
+
+/// Puts the index versions of `files` back into the working tree, dropping what isn't
+/// staged.
+pub fn rollback_unstaged(
+    context: &OperationContext,
+    files: Vec<(usize, String)>,
+) -> Result<Report> {
+    let count = files.len();
+    for (repo, paths) in by_repo(files) {
+        context.git(repo, |git| {
+            git.args(["checkout", "--pathspec-from-file=-", "--pathspec-file-nul"])
+                .stdin(nul_separated(&paths))
+        })?;
+    }
+    Ok(Notice::new(fill(t().rolled_back, &[("count", &count)])).into())
+}
+
+/// Writes `content` as the index version of `path`, keeping its mode, or `executable` for a
+/// file the index lacks.
+pub fn write_index_version(
+    context: &OperationContext,
+    repo: usize,
+    path: &str,
+    content: Vec<u8>,
+    executable: bool,
+) -> Result<()> {
+    let output = context.git(repo, |git| {
+        git.args(["hash-object", "-w", "--stdin"])
+            .arg(format!("--path={path}"))
+            .stdin(content)
+    })?;
+    let id = output.stdout.trim().to_owned();
+    let mode = if executable { "100755" } else { "100644" };
+    let mut record = format!("{mode} {id}\t{path}").into_bytes();
+    record.push(0);
+    context.git(repo, |git| {
+        git.args(["update-index", "--add", "-z", "--index-info"])
+            .stdin(record)
+    })?;
+    Ok(())
+}
+
+/// Stages block `hunk` of the unstaged change to `path`: the index takes it from the working
+/// tree, keeping the rest of what it holds.
+pub fn stage_hunk(
+    context: &OperationContext,
+    repo: usize,
+    path: &str,
+    hunk: HunkKey,
+) -> Result<Report> {
+    let state = &context.repos[repo];
+    let gix = state.repo.gix();
+    let index = vcs::content::index_version(&gix, path)?;
+    let old = match index {
+        Some(version) => vcs::content::blob(&gix, version.id)?,
+        None => Vec::new(),
+    };
+    let new = vcs::content::worktree_file(state.repo.root(), path)?.unwrap_or_default();
+    let partial = PartialText::new(&old, &new)
+        .with_context(|| format!("{path} is not text that can be staged block by block"))?;
+    let chosen: Vec<bool> = partial.keys.iter().map(|key| *key == hunk).collect();
+    let executable = vcs::commit::worktree_executable(
+        &state.repo,
+        path,
+        index.is_some_and(|version| version.mode == vcs::changes::FileMode::Executable),
+    )?;
+    write_index_version(context, repo, path, partial.apply(&chosen), executable)?;
+    Ok(Report::default())
+}
+
+/// Unstages block `hunk` of the staged change to `path`: the index puts back what `HEAD` has
+/// there and keeps its other changes.
+pub fn unstage_hunk(
+    context: &OperationContext,
+    repo: usize,
+    path: &str,
+    hunk: HunkKey,
+) -> Result<Report> {
+    let gix = context.repos[repo].repo.gix();
+    let index = vcs::content::index_version(&gix, path)?
+        .with_context(|| format!("the index holds {path}"))?;
+    let old = match vcs::content::head_blob(&gix, path)? {
+        Some(id) => vcs::content::blob(&gix, id)?,
+        None => Vec::new(),
+    };
+    let new = vcs::content::blob(&gix, index.id)?;
+    let partial = PartialText::new(&old, &new)
+        .with_context(|| format!("{path} is not text that can be unstaged block by block"))?;
+    let chosen: Vec<bool> = partial.keys.iter().map(|key| *key != hunk).collect();
+    let executable = index.mode == vcs::changes::FileMode::Executable;
+    write_index_version(context, repo, path, partial.apply(&chosen), executable)?;
+    Ok(Report::default())
+}
+
 /// Moves files of the working trees to the Trash.
 pub fn move_to_trash(context: &OperationContext, files: Vec<(usize, String)>) -> Result<Report> {
     let paths: Vec<PathBuf> = files
@@ -151,15 +315,15 @@ pub fn add_to_gitignore(context: &OperationContext, files: Vec<(usize, String)>)
     Ok(Notice::new(t().added_to_gitignore).into())
 }
 
-/// Takes block `hunk` out of the working tree version of `path`, putting back what `HEAD`
-/// (`head`, absent for a new file) has there.
+/// Takes block `hunk` out of the working tree version of `path`, putting back what `base`
+/// (the version in `HEAD` or the index, absent for a new file) has there.
 pub fn revert_hunk(
     repo: &vcs::Repo,
     path: &str,
-    head: Option<ObjectId>,
+    base: Option<ObjectId>,
     hunk: HunkKey,
 ) -> Result<()> {
-    let old = match head {
+    let old = match base {
         Some(id) => vcs::content::blob(&repo.gix(), id)?,
         None => Vec::new(),
     };

@@ -12,7 +12,7 @@ use ui::{
     Theme,
 };
 use vcs::commit::CommitOptions;
-use vcs::status::{LocalChange, StatusKind};
+use vcs::status::{LocalChange, StageChange, StatusKind};
 
 use super::commit::{self, CommitPlan, PlanError};
 use super::lists;
@@ -87,16 +87,25 @@ pub const CHANGES_WIDTH: Pixels = px(420.);
 pub enum Group {
     /// The tracked changes of a changelist, by its id.
     Changes(u32),
+    /// With the staging area: what the index holds that `HEAD` doesn't.
+    Staged,
+    /// With the staging area: what the working tree holds that the index doesn't.
+    Unstaged,
+    /// With the staging area: files in conflict.
+    Unmerged,
     Unversioned,
     Ignored,
 }
 
-/// A file in the list: a tracked change, an untracked file or an ignored path.
+/// A file in the list: a tracked change, a staged or unstaged change, an untracked file or
+/// an ignored path.
 #[derive(Clone, Debug)]
 pub struct Entry {
     pub group: Group,
     pub key: FileKey,
     pub change: Option<LocalChange>,
+    /// The staged or unstaged change, in those groups.
+    pub stage: Option<StageChange>,
 }
 
 impl Entry {
@@ -145,8 +154,12 @@ pub enum CommitPanelEvent {
         requests: Vec<DiffRequest>,
         index: usize,
     },
-    /// The user asked to roll these changes back.
-    Rollback(Vec<(usize, LocalChange)>),
+    /// The user asked to roll these changes back: to `HEAD`, or to the index when
+    /// `unstaged`.
+    Rollback {
+        files: Vec<(usize, LocalChange)>,
+        unstaged: bool,
+    },
     /// Something to run next, such as pushing what was just committed.
     Command(Command),
     Changelist(ChangelistRequest),
@@ -203,6 +216,11 @@ pub struct CommitPanel {
     /// How wide the list is while the difference shows beside it.
     width: Pixels,
     width_from: Pixels,
+    /// Whether the list shows the staging area in place of changelists.
+    staging: bool,
+    /// With the staging area, the repositories whose staged changes the next commit leaves
+    /// out.
+    excluded_repos: FxHashSet<usize>,
     popup: Option<Popup>,
     focus_handle: FocusHandle,
     _subscriptions: Vec<Subscription>,
@@ -268,6 +286,19 @@ impl CommitPanel {
                 }
                 this.keep_draft(cx);
             }),
+            cx.observe_global::<crate::settings::SettingsStore>(|this, cx| {
+                let staging = crate::settings::get(cx).commit.staging_area;
+                if staging != this.staging {
+                    this.staging = staging;
+                    this.selected.clear();
+                    this.cursor = None;
+                    this.anchor = None;
+                    this.error = None;
+                    this.rebuild(cx);
+                } else {
+                    cx.notify();
+                }
+            }),
         ];
         let mut collapsed = FxHashSet::default();
         collapsed.insert(RowId::Group(Group::Unversioned));
@@ -301,6 +332,8 @@ impl CommitPanel {
             preview_open: saved.layout.diff_preview,
             width: px(saved.layout.changes_width),
             width_from: px(saved.layout.changes_width),
+            staging: crate::settings::get(cx).commit.staging_area,
+            excluded_repos: FxHashSet::default(),
             popup: None,
             focus_handle: cx.focus_handle(),
             _subscriptions: subscriptions,
@@ -506,36 +539,64 @@ impl CommitPanel {
         let changes = self.changes.read(cx);
         let lists = changes.changelists();
         let mut entries = Vec::new();
-        for (repo, status) in changes.statuses().iter().enumerate() {
-            for change in &status.changes {
-                let key = FileKey::new(repo, change.path.clone());
-                entries.push(Entry {
-                    group: Group::Changes(lists.list_of(&key)),
-                    key,
-                    change: Some(change.clone()),
-                });
+        let plain = |group: Group, repo: usize, path: &str| Entry {
+            group,
+            key: FileKey::new(repo, path),
+            change: None,
+            stage: None,
+        };
+        if self.staging {
+            for (repo, status) in changes.statuses().iter().enumerate() {
+                for (group, list) in [
+                    (Group::Staged, &status.staged),
+                    (Group::Unstaged, &status.unstaged),
+                ] {
+                    for change in list {
+                        entries.push(Entry {
+                            stage: Some(change.clone()),
+                            ..plain(group, repo, &change.path)
+                        });
+                    }
+                }
+                for change in &status.changes {
+                    if change.kind == StatusKind::Conflicted {
+                        entries.push(Entry {
+                            change: Some(change.clone()),
+                            ..plain(Group::Unmerged, repo, &change.path)
+                        });
+                    }
+                }
+            }
+        } else {
+            for (repo, status) in changes.statuses().iter().enumerate() {
+                for change in &status.changes {
+                    let key = FileKey::new(repo, change.path.clone());
+                    entries.push(Entry {
+                        change: Some(change.clone()),
+                        ..plain(Group::Changes(lists.list_of(&key)), repo, &change.path)
+                    });
+                }
             }
         }
         for (repo, status) in changes.statuses().iter().enumerate() {
             for path in &status.untracked {
-                entries.push(Entry {
-                    group: Group::Unversioned,
-                    key: FileKey::new(repo, path.clone()),
-                    change: None,
-                });
+                entries.push(plain(Group::Unversioned, repo, path));
             }
         }
         if changes.shows_ignored() {
             for (repo, status) in changes.statuses().iter().enumerate() {
                 for path in &status.ignored {
-                    entries.push(Entry {
-                        group: Group::Ignored,
-                        key: FileKey::new(repo, path.clone()),
-                        change: None,
-                    });
+                    entries.push(plain(Group::Ignored, repo, path));
                 }
             }
         }
+        let staged_repos: FxHashSet<usize> = entries
+            .iter()
+            .filter(|entry| entry.group == Group::Staged)
+            .map(|entry| entry.key.repo)
+            .collect();
+        self.excluded_repos
+            .retain(|repo| staged_repos.contains(repo));
         self.entries = entries;
         self.rebuild_rows(cx);
     }
@@ -559,20 +620,29 @@ impl CommitPanel {
         let by_repository = self.by_repository && repos.len() > 1;
         let changelists = self.changes.read(cx).changelists().clone();
         // With more than one changelist, each shows, empty or not, for files to move into.
-        let sorting = changelists.lists().len() > 1;
-        let groups = changelists
-            .lists()
-            .iter()
-            .map(|list| {
-                (
-                    Group::Changes(list.id),
-                    SharedString::from(list.name.clone()),
-                )
-            })
-            .chain([
-                (Group::Unversioned, t().unversioned_group.into()),
-                (Group::Ignored, t().ignored_group.into()),
-            ]);
+        let sorting = !self.staging && changelists.lists().len() > 1;
+        let tracked: Vec<(Group, SharedString)> = if self.staging {
+            vec![
+                (Group::Staged, t().staged_group.into()),
+                (Group::Unstaged, t().unstaged_group.into()),
+                (Group::Unmerged, t().unmerged_group.into()),
+            ]
+        } else {
+            changelists
+                .lists()
+                .iter()
+                .map(|list| {
+                    (
+                        Group::Changes(list.id),
+                        SharedString::from(list.name.clone()),
+                    )
+                })
+                .collect()
+        };
+        let groups = tracked.into_iter().chain([
+            (Group::Unversioned, t().unversioned_group.into()),
+            (Group::Ignored, t().ignored_group.into()),
+        ]);
         let mut rows = Vec::new();
         for (group, label) in groups {
             let members: Vec<usize> = (0..self.entries.len())
@@ -731,7 +801,17 @@ impl CommitPanel {
     }
 
     /// Whether the row's box is checked, partly checked or empty; ignored paths have none.
+    /// With the staging area only the repositories of staged changes have one, which chooses
+    /// whether the commit takes them.
     fn check_state(&self, row: &Row, changes: &LocalChanges) -> Option<CheckState> {
+        if self.staging {
+            return match row.id {
+                RowId::Repo(Group::Staged, repo) => {
+                    Some(CheckState::from_bool(!self.excluded_repos.contains(&repo)))
+                }
+                _ => None,
+            };
+        }
         let mut total = 0;
         let mut included = 0;
         let mut partial = false;
@@ -752,7 +832,7 @@ impl CommitPanel {
                         included += 1;
                     }
                 }
-                Group::Ignored => {}
+                Group::Staged | Group::Unstaged | Group::Unmerged | Group::Ignored => {}
             }
         }
         if total == 0 {
@@ -765,8 +845,32 @@ impl CommitPanel {
         })
     }
 
-    /// Checks the files of `rows` unless they all are, in which case it clears them.
+    /// Checks the files of `rows` unless they all are, in which case it clears them. With the
+    /// staging area, puts the repositories among `rows` into the commit or takes them out.
     fn toggle_rows(&mut self, rows: &[usize], cx: &mut Context<Self>) {
+        if self.staging {
+            let repos: Vec<usize> = rows
+                .iter()
+                .filter_map(|row| match self.rows.get(*row)?.id {
+                    RowId::Repo(Group::Staged, repo) => Some(repo),
+                    _ => None,
+                })
+                .collect();
+            if repos.is_empty() {
+                return;
+            }
+            let include = repos.iter().any(|repo| self.excluded_repos.contains(repo));
+            for repo in repos {
+                if include {
+                    self.excluded_repos.remove(&repo);
+                } else {
+                    self.excluded_repos.insert(repo);
+                }
+            }
+            self.error = None;
+            cx.notify();
+            return;
+        }
         let changes = self.changes.read(cx);
         let mut keys: Vec<FileKey> = Vec::new();
         let mut all_checked = true;
@@ -933,6 +1037,47 @@ impl CommitPanel {
     }
 
     fn request_for(&self, entry: &Entry) -> DiffRequest {
+        if let Some(change) = &entry.stage {
+            let staged = entry.group == Group::Staged;
+            let deleted = change.kind == StatusKind::Deleted;
+            let (old, new, old_label, new_label) = if staged {
+                (
+                    change
+                        .base
+                        .map_or(Source::Empty, |base| Source::Blob(base.id)),
+                    if deleted {
+                        Source::Empty
+                    } else {
+                        Source::Index
+                    },
+                    SharedString::from("HEAD"),
+                    SharedString::from(t().staged_version),
+                )
+            } else {
+                (
+                    Source::Index,
+                    if deleted {
+                        Source::Empty
+                    } else {
+                        Source::Worktree
+                    },
+                    t().staged_version.into(),
+                    t().working_tree.into(),
+                )
+            };
+            return DiffRequest {
+                repo: entry.key.repo,
+                path: entry.key.path.clone(),
+                old_path: change
+                    .old_path
+                    .clone()
+                    .unwrap_or_else(|| entry.key.path.clone()),
+                old,
+                new,
+                old_label,
+                new_label,
+            };
+        }
         let (old, new) = match &entry.change {
             Some(change) => (
                 Source::Head,
@@ -1007,8 +1152,19 @@ impl CommitPanel {
         }
     }
 
-    /// Asks to roll back the tracked changes among `entries`.
+    /// Asks to roll back the tracked changes among `entries`; with the staging area, their
+    /// unstaged changes.
     fn rollback(&mut self, entries: &[usize], cx: &mut Context<Self>) {
+        if self.staging {
+            let files = self.unstaged(entries);
+            if !files.is_empty() {
+                cx.emit(CommitPanelEvent::Rollback {
+                    files,
+                    unstaged: true,
+                });
+            }
+            return;
+        }
         let files: Vec<(usize, LocalChange)> = entries
             .iter()
             .filter_map(|index| {
@@ -1017,7 +1173,10 @@ impl CommitPanel {
             })
             .collect();
         if !files.is_empty() {
-            cx.emit(CommitPanelEvent::Rollback(files));
+            cx.emit(CommitPanelEvent::Rollback {
+                files,
+                unstaged: false,
+            });
         }
     }
 
@@ -1046,6 +1205,145 @@ impl CommitPanel {
             .filter(|entry| entry.group == Group::Unversioned)
             .map(|entry| (entry.key.repo, entry.key.path.clone()))
             .collect()
+    }
+
+    /// The files among `entries` that staging takes: unstaged changes and untracked files.
+    fn stageable(&self, entries: &[usize]) -> Vec<(usize, String)> {
+        let mut files: Vec<(usize, String)> = Vec::new();
+        for entry in entries.iter().map(|index| &self.entries[*index]) {
+            let file = (entry.key.repo, entry.key.path.clone());
+            if matches!(entry.group, Group::Unstaged | Group::Unversioned) && !files.contains(&file)
+            {
+                files.push(file);
+            }
+        }
+        files
+    }
+
+    /// The staged files among `entries`, with where renamed ones came from, so that
+    /// unstaging puts the old name back too.
+    fn unstageable(&self, entries: &[usize]) -> Vec<(usize, String)> {
+        let mut files: Vec<(usize, String)> = Vec::new();
+        for entry in entries.iter().map(|index| &self.entries[*index]) {
+            let Some(change) = entry
+                .stage
+                .as_ref()
+                .filter(|_| entry.group == Group::Staged)
+            else {
+                continue;
+            };
+            for path in std::iter::once(&change.path).chain(&change.old_path) {
+                let file = (entry.key.repo, path.clone());
+                if !files.contains(&file) {
+                    files.push(file);
+                }
+            }
+        }
+        files
+    }
+
+    /// The unstaged changes among `entries` that rolling back takes back to the index; new
+    /// files only meant to be added have nothing there to go back to.
+    fn unstaged(&self, entries: &[usize]) -> Vec<(usize, LocalChange)> {
+        entries
+            .iter()
+            .map(|index| &self.entries[*index])
+            .filter(|entry| entry.group == Group::Unstaged)
+            .filter_map(|entry| {
+                let change = entry
+                    .stage
+                    .as_ref()
+                    .filter(|change| change.kind != StatusKind::Added)?;
+                Some((
+                    entry.key.repo,
+                    LocalChange {
+                        kind: change.kind,
+                        path: change.path.clone(),
+                        old_path: None,
+                        head: change.base,
+                        staged: false,
+                        unstaged: true,
+                    },
+                ))
+            })
+            .collect()
+    }
+
+    /// Stages `files`, or tracks untracked ones with nothing staged when `without_content`.
+    fn stage(
+        &mut self,
+        files: Vec<(usize, String)>,
+        without_content: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if files.is_empty() {
+            return;
+        }
+        self.error = None;
+        self.project.update(cx, |project, cx| {
+            project.run_operation(
+                t().staging,
+                move |context| {
+                    if without_content {
+                        super::actions::stage_without_content(context, files)
+                    } else {
+                        super::actions::stage(context, files)
+                    }
+                },
+                cx,
+            );
+        });
+    }
+
+    fn unstage(&mut self, files: Vec<(usize, String)>, cx: &mut Context<Self>) {
+        if files.is_empty() {
+            return;
+        }
+        self.project.update(cx, |project, cx| {
+            project.run_operation(
+                t().unstaging,
+                move |context| super::actions::unstage(context, files),
+                cx,
+            );
+        });
+    }
+
+    /// Stages every unstaged change of the tracked files.
+    pub fn stage_all_tracked(&mut self, cx: &mut Context<Self>) {
+        let entries: Vec<usize> = (0..self.entries.len())
+            .filter(|index| self.entries[*index].group == Group::Unstaged)
+            .collect();
+        let files = self.stageable(&entries);
+        self.stage(files, false, cx);
+    }
+
+    /// Stages or unstages the files of row `row`, or of every chosen row when it is chosen.
+    fn stage_row(&mut self, row: usize, cx: &mut Context<Self>) {
+        let rows = match self.rows.get(row) {
+            Some(target) if self.selected.contains(&target.id) => self.selected_rows(),
+            Some(_) => vec![row],
+            None => return,
+        };
+        let entries: Vec<usize> = rows
+            .iter()
+            .flat_map(|row| self.rows[*row].entries.iter().copied())
+            .collect();
+        match self.rows[row].id {
+            RowId::Group(Group::Staged)
+            | RowId::Repo(Group::Staged, _)
+            | RowId::Folder {
+                group: Group::Staged,
+                ..
+            }
+            | RowId::File(Group::Staged, _) => {
+                let files = self.unstageable(&entries);
+                self.unstage(files, cx);
+            }
+            _ => {
+                let files = self.stageable(&entries);
+                self.stage(files, false, cx);
+            }
+        }
     }
 
     fn refresh(&mut self, cx: &mut Context<Self>) {
@@ -1105,6 +1403,43 @@ impl CommitPanel {
         self.commit_then(true, cx);
     }
 
+    /// With the staging area, what the next commit takes: the repositories, whether every
+    /// tracked change is staged first because nothing is staged, and how many files go in.
+    fn staged_plan(&self, cx: &App) -> (Vec<usize>, bool, usize) {
+        let in_group = |group: Group| {
+            let mut repos: Vec<usize> = Vec::new();
+            let mut count = 0;
+            for entry in self.entries.iter().filter(|entry| entry.group == group) {
+                if group == Group::Staged && self.excluded_repos.contains(&entry.key.repo) {
+                    continue;
+                }
+                count += 1;
+                if !repos.contains(&entry.key.repo) {
+                    repos.push(entry.key.repo);
+                }
+            }
+            repos.sort_unstable();
+            (repos, count)
+        };
+        let (staged, count) = in_group(Group::Staged);
+        let any_staged = self
+            .entries
+            .iter()
+            .any(|entry| entry.group == Group::Staged);
+        if !any_staged && !self.amend && crate::settings::get(cx).commit.commit_all {
+            let (changed, count) = in_group(Group::Unstaged);
+            if !changed.is_empty() {
+                return (changed, true, count);
+            }
+        }
+        (staged, false, count)
+    }
+
+    /// Whether the commit button commits every tracked change, as nothing is staged.
+    fn commits_all(&self, cx: &App) -> bool {
+        self.staging && self.staged_plan(cx).1
+    }
+
     fn commit_then(&mut self, push: bool, cx: &mut Context<Self>) {
         if self.pending.is_some() {
             return;
@@ -1113,6 +1448,10 @@ impl CommitPanel {
         if message.trim().is_empty() {
             self.error = Some(t().empty_message_error.into());
             cx.notify();
+            return;
+        }
+        if self.staging {
+            self.commit_staged(message, push, cx);
             return;
         }
         let plan = match commit::plan(self.changes.read(cx)) {
@@ -1146,6 +1485,52 @@ impl CommitPanel {
             project.run_operation(
                 t().commit,
                 move |context| commit::run(context, plan, options),
+                cx,
+            )
+        });
+        self.pending = Some(PendingCommit {
+            id,
+            message,
+            push: push.then_some(repos),
+        });
+        cx.notify();
+    }
+
+    /// Commits what is staged, or every tracked change when nothing is.
+    fn commit_staged(&mut self, message: String, push: bool, cx: &mut Context<Self>) {
+        let (mut repos, all_tracked, count) = self.staged_plan(cx);
+        if repos.is_empty() {
+            if !self.amend {
+                self.error = Some(t().nothing_staged_error.into());
+                cx.notify();
+                return;
+            }
+            // Amending with nothing staged only rewrites the message of the first repository.
+            repos.push(0);
+        }
+        if let Some(entry) = self
+            .entries
+            .iter()
+            .find(|entry| entry.group == Group::Unmerged && repos.contains(&entry.key.repo))
+        {
+            self.error = Some(fill(t().conflict_error, &[("path", &entry.key.path)]).into());
+            cx.notify();
+            return;
+        }
+        let author = self.author.read(cx).text().trim().to_owned();
+        let options = CommitOptions {
+            message: message.clone(),
+            amend: self.amend,
+            sign_off: self.sign_off,
+            skip_hooks: !self.run_hooks,
+            author: (!author.is_empty()).then_some(author),
+        };
+        self.error = None;
+        let committed = repos.clone();
+        let id = self.project.update(cx, |project, cx| {
+            project.run_operation(
+                t().commit,
+                move |context| commit::run_staged(context, committed, all_tracked, count, options),
                 cx,
             )
         });
@@ -1228,10 +1613,31 @@ impl CommitPanel {
         let movable = self.movable(&entries);
         let active_list = self.changes.read(cx).changelists().active();
         let changes = self.changes.clone();
-        let tracked = entries
-            .iter()
-            .any(|index| self.entries[*index].change.is_some());
+        let staging = self.staging;
+        let tracked = if staging {
+            !self.unstaged(&entries).is_empty()
+        } else {
+            entries
+                .iter()
+                .any(|index| self.entries[*index].change.is_some())
+        };
         let untracked = self.untracked(&entries);
+        let stageable = if staging {
+            self.stageable(&entries)
+        } else {
+            Vec::new()
+        };
+        let unstageable = if staging {
+            self.unstageable(&entries)
+        } else {
+            Vec::new()
+        };
+        let conflicted: Vec<(usize, String)> = entries
+            .iter()
+            .map(|index| &self.entries[*index])
+            .filter(|entry| entry.group == Group::Unmerged)
+            .map(|entry| (entry.key.repo, entry.key.path.clone()))
+            .collect();
         let comparable = entries
             .iter()
             .any(|index| self.entries[*index].group != Group::Ignored);
@@ -1249,7 +1655,12 @@ impl CommitPanel {
         // A tracked file alone has a past to show.
         let past = (entries.len() == 1)
             .then(|| &self.entries[entries[0]])
-            .filter(|entry| matches!(entry.group, Group::Changes(_)))
+            .filter(|entry| {
+                matches!(
+                    entry.group,
+                    Group::Changes(_) | Group::Staged | Group::Unstaged | Group::Unmerged
+                )
+            })
             .map(|entry| (entry.key.repo, entry.key.path.clone()));
         let panel = cx.entity().downgrade();
         let project = self.project.clone();
@@ -1297,6 +1708,100 @@ impl CommitPanel {
                         request(ChangelistRequest::Remove(id)),
                     )
                     .separator();
+            }
+            if let Some((repo, path)) = conflicted.first().cloned() {
+                let paths: Vec<String> = conflicted.iter().map(|(_, path)| path.clone()).collect();
+                let command = |command: HistoryCommand| {
+                    let panel = panel.clone();
+                    move |_: &mut Window, cx: &mut App| {
+                        let command = command.clone();
+                        panel
+                            .update(cx, |_, cx| {
+                                cx.emit(CommitPanelEvent::Command(command.into()))
+                            })
+                            .ok();
+                    }
+                };
+                menu = menu
+                    .entry_with(
+                        t().merge_ellipsis,
+                        Some(IconName::GitMerge),
+                        None,
+                        conflicted.len() != 1,
+                        command(HistoryCommand::MergeFile { repo, path }),
+                    )
+                    .entry_with(
+                        t().accept_theirs,
+                        None,
+                        None,
+                        false,
+                        command(HistoryCommand::AcceptSide {
+                            repo,
+                            paths: paths.clone(),
+                            ours: false,
+                        }),
+                    )
+                    .entry_with(
+                        t().accept_yours,
+                        None,
+                        None,
+                        false,
+                        command(HistoryCommand::AcceptSide {
+                            repo,
+                            paths,
+                            ours: true,
+                        }),
+                    )
+                    .separator();
+            }
+            if !stageable.is_empty() {
+                let panel = panel.clone();
+                let files = stageable.clone();
+                menu = menu.entry_with(
+                    t().stage,
+                    Some(IconName::Plus),
+                    None,
+                    false,
+                    move |_, cx| {
+                        let files = files.clone();
+                        panel
+                            .update(cx, |this, cx| this.stage(files, false, cx))
+                            .ok();
+                    },
+                );
+            }
+            if staging && !untracked.is_empty() {
+                let panel = panel.clone();
+                let files = untracked.clone();
+                menu = menu.entry_with(
+                    t().stage_without_content,
+                    None,
+                    None,
+                    false,
+                    move |_, cx| {
+                        let files = files.clone();
+                        panel
+                            .update(cx, |this, cx| this.stage(files, true, cx))
+                            .ok();
+                    },
+                );
+            }
+            if !unstageable.is_empty() {
+                let panel = panel.clone();
+                let files = unstageable.clone();
+                menu = menu.entry_with(
+                    t().unstage,
+                    Some(IconName::Minus),
+                    None,
+                    false,
+                    move |_, cx| {
+                        let files = files.clone();
+                        panel.update(cx, |this, cx| this.unstage(files, cx)).ok();
+                    },
+                );
+            }
+            if staging && (!stageable.is_empty() || !unstageable.is_empty()) {
+                menu = menu.separator();
             }
             if comparable {
                 let panel = panel.clone();
@@ -1389,9 +1894,10 @@ impl CommitPanel {
                 let delete = untracked.clone();
                 let ignore = untracked.clone();
                 let (first, second, third) = (project.clone(), project.clone(), project.clone());
-                menu = menu
-                    .separator()
-                    .entry_with(
+                menu = menu.separator();
+                // With the staging area, staging is how untracked files start being tracked.
+                if !staging {
+                    menu = menu.entry_with(
                         t().add_to_git,
                         Some(IconName::Plus),
                         None,
@@ -1406,7 +1912,9 @@ impl CommitPanel {
                                 );
                             });
                         },
-                    )
+                    );
+                }
+                menu = menu
                     .entry_with(
                         t().add_to_gitignore,
                         Some(IconName::EyeOff),
@@ -1485,16 +1993,40 @@ impl CommitPanel {
         let ignored = self.changes.read(cx).shows_ignored();
         let project = self.project.clone();
         let changes = self.changes.clone();
+        let staging = self.staging;
+        let commit_all = crate::settings::get(cx).commit.commit_all;
         let menu = Menu::build(window, cx, |menu| {
             let directory = panel.clone();
             let repository = panel.clone();
-            let menu = menu.toggle(t().group_by_directory, by_directory, move |_, cx| {
-                directory
-                    .update(cx, |this, cx| {
-                        this.set_grouping(!by_directory, by_repository, cx)
-                    })
-                    .ok();
-            });
+            let use_staging = |on: bool| {
+                move |_: &mut Window, cx: &mut App| {
+                    crate::settings::update(cx, |settings| settings.commit.staging_area = on)
+                }
+            };
+            let mut menu = menu
+                .header(t().commit_with)
+                .toggle(t().staging_area, staging, use_staging(true))
+                .toggle(t().changelists, !staging, use_staging(false));
+            if staging {
+                menu = menu.toggle(
+                    t().commit_all_when_nothing_staged,
+                    commit_all,
+                    move |_, cx| {
+                        crate::settings::update(cx, |settings| {
+                            settings.commit.commit_all = !commit_all
+                        })
+                    },
+                );
+            }
+            let menu =
+                menu.separator()
+                    .toggle(t().group_by_directory, by_directory, move |_, cx| {
+                        directory
+                            .update(cx, |this, cx| {
+                                this.set_grouping(!by_directory, by_repository, cx)
+                            })
+                            .ok();
+                    });
             let menu = if several {
                 menu.toggle(t().group_by_repository, by_repository, move |_, cx| {
                     repository
@@ -1602,7 +2134,9 @@ impl CommitPanel {
         match row.kind {
             RowKind::Group => {
                 icon = match row.id {
-                    RowId::Group(Group::Changes(_)) => IconName::FilePen,
+                    RowId::Group(Group::Changes(_) | Group::Unstaged) => IconName::FilePen,
+                    RowId::Group(Group::Staged) => IconName::FileCheck,
+                    RowId::Group(Group::Unmerged) => IconName::GitMerge,
                     RowId::Group(Group::Unversioned) => IconName::FileQuestionMark,
                     _ => IconName::EyeOff,
                 };
@@ -1630,8 +2164,13 @@ impl CommitPanel {
                 if !entry.key.path.ends_with('/') {
                     file = Some(entry.path().to_owned());
                 }
-                label_color = match (&entry.change, entry.group) {
-                    (Some(change), _) => match change.kind {
+                let kind = entry
+                    .change
+                    .as_ref()
+                    .map(|change| change.kind)
+                    .or(entry.stage.as_ref().map(|change| change.kind));
+                label_color = match (kind, entry.group) {
+                    (Some(kind), _) => match kind {
                         StatusKind::Added => theme.git_added,
                         StatusKind::Modified => theme.git_modified,
                         StatusKind::Deleted => theme.git_deleted,
@@ -1642,14 +2181,16 @@ impl CommitPanel {
                     (None, _) => theme.git_untracked,
                 };
                 icon_color = label_color;
-                struck = entry
-                    .change
-                    .as_ref()
-                    .is_some_and(|change| change.kind == StatusKind::Deleted);
-                detail = entry
+                struck = kind == Some(StatusKind::Deleted);
+                let old_path = entry
                     .change
                     .as_ref()
                     .and_then(|change| change.old_path.as_ref())
+                    .or(entry
+                        .stage
+                        .as_ref()
+                        .and_then(|change| change.old_path.as_ref()));
+                detail = old_path
                     .map(|old| fill(t().moved_from, &[("path", old)]).into())
                     .or_else(|| row.hint.clone());
             }
@@ -1659,9 +2200,35 @@ impl CommitPanel {
         } else {
             vec![index]
         };
+        // With the staging area, a row stages or unstages its files from a button that shows
+        // while the pointer is over it.
+        let row_group = match &row.id {
+            RowId::Group(group) | RowId::Repo(group, _) | RowId::File(group, _) => *group,
+            RowId::Folder { group, .. } => *group,
+        };
+        let stage_button = match row_group {
+            Group::Staged if self.staging => Some((IconName::Minus, t().unstage)),
+            Group::Unstaged | Group::Unversioned if self.staging => {
+                Some((IconName::Plus, t().stage))
+            }
+            _ => None,
+        }
+        .map(|(icon, tooltip)| {
+            Button::new(("change-stage", index))
+                .ghost()
+                .small()
+                .icon(icon)
+                .tooltip(tooltip)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.stage_row(index, cx)
+                }))
+        });
+        let has_detail = detail.is_some();
         let content = div()
             .id(("change-row", index))
             .debug_selector(move || format!("change-row-{index}"))
+            .group("change-row")
             .size_full()
             .pr(px(6.))
             .pl(px(4.) + INDENT * row.depth as f32)
@@ -1742,6 +2309,18 @@ impl CommitPanel {
                         .child(detail),
                 )
             })
+            .when_some(stage_button, |this, button| {
+                this.when(!has_detail, |this| this.child(div().flex_1()))
+                    .child(
+                        div()
+                            .flex_none()
+                            .debug_selector(move || format!("change-stage-{index}"))
+                            .invisible()
+                            .group_hover("change-row", |style| style.visible())
+                            .when(selected, |this| this.visible())
+                            .child(button),
+                    )
+            })
             .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                 window.focus(&this.tree_focus, cx);
                 let modifiers = event.modifiers();
@@ -1772,13 +2351,24 @@ impl CommitPanel {
         } else {
             self.selected_entries()
         };
-        let can_rollback = rollback_entries
-            .iter()
-            .any(|index| self.entries[*index].change.is_some());
-        let can_stash = self
+        let can_rollback = if self.staging {
+            !self.unstaged(&rollback_entries).is_empty()
+        } else {
+            rollback_entries
+                .iter()
+                .any(|index| self.entries[*index].change.is_some())
+        };
+        let can_stash = self.entries.iter().any(|entry| {
+            matches!(
+                entry.group,
+                Group::Changes(_) | Group::Staged | Group::Unstaged
+            )
+        });
+        let staging = self.staging;
+        let can_stage_all = self
             .entries
             .iter()
-            .any(|entry| matches!(entry.group, Group::Changes(_)));
+            .any(|entry| entry.group == Group::Unstaged);
         let repos: Vec<usize> = (0..self.project.read(cx).repos().len()).collect();
         let border = cx.theme().border;
         let separator = move || div().w(px(16.)).h(px(1.)).my(px(4.)).bg(border);
@@ -1821,6 +2411,17 @@ impl CommitPanel {
                     .disabled(!has_rows)
                     .on_click(cx.listener(|this, _, _, cx| this.show_diff(cx))),
             )
+            .when(staging, |this| {
+                this.child(
+                    Button::new("changes-stage-all")
+                        .ghost()
+                        .small()
+                        .icon(IconName::Plus)
+                        .tooltip(t().stage_all_tracked)
+                        .disabled(!can_stage_all)
+                        .on_click(cx.listener(|this, _, _, cx| this.stage_all_tracked(cx))),
+                )
+            })
             .child(
                 Button::new("changes-stash")
                     .ghost()
@@ -2081,7 +2682,11 @@ impl CommitPanel {
                     .child(
                         Button::new("commit")
                             .primary()
-                            .label(t().commit)
+                            .label(if self.commits_all(cx) {
+                                t().commit_all
+                            } else {
+                                t().commit
+                            })
                             .disabled(pending)
                             .on_click(cx.listener(|this, _, _, cx| this.commit(cx))),
                     )
