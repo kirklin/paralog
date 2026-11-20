@@ -782,6 +782,7 @@ fn main() {
             harness.capture(window, "scratch");
             harness.capture(window, &format!("settings-git-{}", variant.suffix));
             for (category, name) in [
+                (Category::Confirmation, "confirmation"),
                 (Category::FileColors, "file-colors"),
                 (Category::Log, "log"),
             ] {

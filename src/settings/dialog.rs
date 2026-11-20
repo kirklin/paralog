@@ -1,4 +1,5 @@
 mod colors_page;
+mod confirm_page;
 mod git_page;
 mod log_page;
 
@@ -18,8 +19,8 @@ use ui::{
 
 use super::gpg::GpgSigning;
 use super::{
-    CommitSettings, FileColors, FileHistorySettings, LogSettings, PushSettings, RemoteSettings,
-    UpdateMethod, appearance,
+    CommitSettings, ConfirmSettings, FileColors, FileHistorySettings, LogSettings, PushSettings,
+    RemoteSettings, UpdateMethod, appearance,
 };
 use crate::branches::dialogs::ConfirmDialog;
 use crate::i18n::{Locale, fill, t};
@@ -31,6 +32,7 @@ pub enum Category {
     Appearance,
     Code,
     System,
+    Confirmation,
     FileColors,
     Log,
     Git,
@@ -40,13 +42,19 @@ impl Category {
     /// The settings of the app itself.
     const GENERAL: [Category; 3] = [Category::Appearance, Category::Code, Category::System];
     /// The settings of how the app works with Git, listed under a heading of their own.
-    const VERSION_CONTROL: [Category; 3] = [Category::FileColors, Category::Log, Category::Git];
+    const VERSION_CONTROL: [Category; 4] = [
+        Category::Confirmation,
+        Category::FileColors,
+        Category::Log,
+        Category::Git,
+    ];
 
     fn label(self) -> &'static str {
         match self {
             Category::Appearance => t().appearance,
             Category::Code => t().code_settings,
             Category::System => t().system_settings,
+            Category::Confirmation => t().confirmation,
             Category::FileColors => t().file_colors,
             Category::Log => t().log_settings,
             Category::Git => t().git_settings,
@@ -58,6 +66,7 @@ impl Category {
             Category::Appearance => "appearance",
             Category::Code => "code",
             Category::System => "system",
+            Category::Confirmation => "confirmation",
             Category::FileColors => "file-colors",
             Category::Log => "log",
             Category::Git => "git",
@@ -100,6 +109,7 @@ pub struct SettingsDialog {
     log: LogSettings,
     file_history: FileHistorySettings,
     file_colors: FileColors,
+    confirm: ConfirmSettings,
     /// The status whose color the colors page shows.
     color_status: FileStatus,
     color_picker: Entity<ColorPicker>,
@@ -231,6 +241,7 @@ impl SettingsDialog {
             log: settings.log,
             file_history: settings.file_history,
             file_colors: settings.file_colors.clone(),
+            confirm: settings.confirm,
             color_status: FileStatus::Modified,
             color_picker,
             git,
@@ -390,6 +401,7 @@ impl SettingsDialog {
             || self.log != settings.log
             || self.file_history != settings.file_history
             || self.file_colors != settings.file_colors
+            || self.confirm != settings.confirm
             || project_changed
     }
 
@@ -440,6 +452,7 @@ impl SettingsDialog {
         let reopen = self.reopen_projects;
         let (commit, push, remote) = (self.commit, self.push, self.remote);
         let (log, file_history) = (self.log, self.file_history);
+        let confirm = self.confirm;
         let file_colors = self.file_colors.clone();
         let program = global.clone();
         super::update(cx, move |settings| {
@@ -456,6 +469,7 @@ impl SettingsDialog {
             settings.log = log;
             settings.file_history = file_history;
             settings.file_colors = file_colors;
+            settings.confirm = confirm;
         });
         vcs::command::set_program(global.clone());
         self.global_git = global;
@@ -739,6 +753,7 @@ impl Render for SettingsDialog {
             Category::Appearance => self.render_appearance(window, cx).into_any_element(),
             Category::Code => self.render_code(window, cx).into_any_element(),
             Category::System => self.render_system(cx).into_any_element(),
+            Category::Confirmation => self.render_confirmation(cx).into_any_element(),
             Category::FileColors => self.render_colors(window, cx).into_any_element(),
             Category::Log => self.render_log(cx).into_any_element(),
             Category::Git => self.render_git(cx).into_any_element(),

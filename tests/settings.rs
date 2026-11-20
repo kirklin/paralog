@@ -9,7 +9,7 @@ use paralog::i18n::Locale;
 use paralog::log::model::RefKind;
 use paralog::remote::dialogs::UpdateProjectDialog;
 use paralog::settings::dialog::{Category, GitCheck, SettingsDialog};
-use paralog::settings::{QUIET_TIME, SavedTab, Settings, SettingsStore, UpdateMethod};
+use paralog::settings::{AfterPatch, QUIET_TIME, SavedTab, Settings, SettingsStore, UpdateMethod};
 use paralog::workspace::{Tab, Workspace};
 use support::{Fixture, click, open_changes, open_workspace, settle, wait};
 use ui::{
@@ -404,6 +404,28 @@ fn a_git_program_of_the_project_alone_asks_what_becomes_of_it_when_left(cx: &mut
     assert_eq!(settings.git, Some(git.clone()));
     assert_eq!(settings.project(&root).unwrap().git, None);
     vcs::command::set_program(None);
+}
+
+#[gpui::test]
+fn the_questions_follow_the_confirmation_page(cx: &mut TestAppContext) {
+    let fixture = changed();
+    let (workspace, cx) = open_workspace(&fixture, cx);
+    cx.simulate_keystrokes("cmd-,");
+    let dialog = modal::<SettingsDialog>(&workspace, cx).expect("the settings open");
+
+    click("settings-category-confirmation", cx);
+    // Updating asks how by default; unticked, it merges.
+    click("checkbox-settings-update-options", cx);
+    click("checkbox-settings-confirm-drop", cx);
+    click("radio-settings-patch-reveal", cx);
+    assert!(cx.update(|_, cx| dialog.read(cx).is_changed(cx)));
+    click("button-settings-confirm", cx);
+
+    let written = written(&fixture);
+    assert!(!written.confirm.drop_commits);
+    assert_eq!(written.confirm.after_patch, AfterPatch::Reveal);
+    let state = written.project(&root(&fixture)).cloned().unwrap();
+    assert_eq!(state.update, Some(UpdateMethod::Merge));
 }
 
 /// Where `git` is found on the search path.

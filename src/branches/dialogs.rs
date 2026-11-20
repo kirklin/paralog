@@ -754,6 +754,9 @@ impl Render for BlockedDialog {
 
 type ConfirmAction = Box<dyn FnOnce(&mut Window, &mut App)>;
 
+/// Keeps the answer of a question the user stopped being asked: whether they went ahead.
+type RememberAnswer = Box<dyn FnOnce(bool, &mut App)>;
+
 /// Asks before something that can't be undone from here, such as deleting a remote branch.
 pub struct ConfirmDialog {
     title: SharedString,
@@ -762,6 +765,9 @@ pub struct ConfirmDialog {
     /// Whether the button that goes ahead warns that it destroys something.
     destructive: bool,
     action: Option<ConfirmAction>,
+    /// Offers to stop asking; ticked, the answer goes here.
+    remember: Option<RememberAnswer>,
+    dont_ask: bool,
     focus_handle: FocusHandle,
 }
 
@@ -787,6 +793,8 @@ impl ConfirmDialog {
             confirm_label: confirm_label.into(),
             destructive: true,
             action: Some(Box::new(action)),
+            remember: None,
+            dont_ask: false,
             focus_handle: cx.focus_handle(),
         }
     }
@@ -801,11 +809,41 @@ impl ConfirmDialog {
         &self.title
     }
 
+    pub fn detail(&self) -> &SharedString {
+        &self.detail
+    }
+
+    /// Offers a box that stops the question; when it is ticked, `remember` gets whether the
+    /// user went ahead.
+    pub fn dont_ask_again(mut self, remember: impl FnOnce(bool, &mut App) + 'static) -> Self {
+        self.remember = Some(Box::new(remember));
+        self
+    }
+
+    pub fn set_dont_ask(&mut self, dont_ask: bool, cx: &mut Context<Self>) {
+        self.dont_ask = dont_ask;
+        cx.notify();
+    }
+
+    fn keep_answer(&mut self, went_ahead: bool, cx: &mut App) {
+        if let Some(remember) = self.remember.take()
+            && self.dont_ask
+        {
+            remember(went_ahead, cx);
+        }
+    }
+
     pub fn confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.keep_answer(true, cx);
         cx.emit(DismissEvent);
         if let Some(action) = self.action.take() {
             action(window, cx);
         }
+    }
+
+    pub fn cancel(&mut self, cx: &mut Context<Self>) {
+        self.keep_answer(false, cx);
+        cx.emit(DismissEvent);
     }
 }
 
@@ -816,21 +854,32 @@ impl Render for ConfirmDialog {
         ui::dialog_panel(self.title.clone(), px(420.), cx)
             .key_context(context)
             .track_focus(&self.focus_handle)
-            .on_action(cx.listener(|_, _: &ui::Cancel, _, cx| cx.emit(DismissEvent)))
+            .on_action(cx.listener(|this, _: &ui::Cancel, _, cx| this.cancel(cx)))
             .on_action(cx.listener(|this, _: &ui::Confirm, window, cx| this.confirm(window, cx)))
             .child(
-                ui::dialog_body().child(
-                    div()
-                        .text_color(cx.theme().text_secondary)
-                        .child(self.detail.clone()),
-                ),
+                ui::dialog_body()
+                    .child(
+                        div()
+                            .text_color(cx.theme().text_secondary)
+                            .child(self.detail.clone()),
+                    )
+                    .when(self.remember.is_some(), |this| {
+                        this.child(
+                            Checkbox::new("confirm-dont-ask", CheckState::from_bool(self.dont_ask))
+                                .label(t().dont_ask_again)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    let dont_ask = !this.dont_ask;
+                                    this.set_dont_ask(dont_ask, cx)
+                                })),
+                        )
+                    }),
             )
             .child(
                 ui::dialog_footer()
                     .child(
                         Button::new("confirm-cancel")
                             .label(t().cancel)
-                            .on_click(cx.listener(|_, _, _, cx| cx.emit(DismissEvent))),
+                            .on_click(cx.listener(|this, _, _, cx| this.cancel(cx))),
                     )
                     .child(
                         Button::new("confirm-accept")

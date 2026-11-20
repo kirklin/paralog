@@ -334,10 +334,57 @@ pub fn drop(context: &OperationContext, repo: usize, commits: &[ObjectId]) -> Re
             message: None,
         })
         .collect();
+    let before = head(context, repo)?;
     if let Some(notice) = run_rebase(context, repo, oldest, &steps)? {
         return Ok(notice.into());
     }
-    Ok(Notice::new(fill(t().dropped, &[("count", &commits.len())])).into())
+    let after = head(context, repo)?;
+    let subjects = commits
+        .iter()
+        .map(|commit| Ok(details(context, repo, *commit)?.subject().to_owned()))
+        .collect::<Result<Vec<_>>>()?;
+    Ok(Notice::new(fill(t().dropped, &[("count", &commits.len())]))
+        .detail(listed_subjects(&subjects))
+        .action(
+            t().undo_action,
+            HistoryCommand::RestoreHead {
+                repo,
+                from: after,
+                to: before,
+            },
+        )
+        .into())
+}
+
+/// How many subjects a list of commits names before it counts the rest.
+const LISTED_SUBJECTS: usize = 10;
+
+/// The subjects of some commits, one a line, the ones past the first ten counted.
+pub fn listed_subjects(subjects: &[String]) -> String {
+    let mut lines: Vec<String> = subjects.iter().take(LISTED_SUBJECTS).cloned().collect();
+    if subjects.len() > LISTED_SUBJECTS {
+        lines.push(fill(
+            t().more_commits,
+            &[("count", &(subjects.len() - LISTED_SUBJECTS))],
+        ));
+    }
+    lines.join("\n")
+}
+
+/// Moves the current branch from `from` back to `to`, keeping the local changes, unless it
+/// moved on from `from` since.
+pub fn restore_head(
+    context: &OperationContext,
+    repo: usize,
+    from: ObjectId,
+    to: ObjectId,
+) -> Result<Report> {
+    if head(context, repo)? != from {
+        return Ok(Notice::error(t().branch_moved_since).into());
+    }
+    let target = to.to_string();
+    context.git(repo, |git| git.args(["reset", "--keep", target.as_str()]))?;
+    Ok(Notice::new(t().drop_undone).into())
 }
 
 pub fn create_patch(
@@ -359,7 +406,15 @@ pub fn create_patch(
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_default();
-    Ok(Notice::new(fill(t().patch_created, &[("name", &name)])).into())
+    Ok(Report {
+        notice: Some(Notice::new(fill(t().patch_created, &[("name", &name)]))),
+        next: Some(
+            HistoryCommand::PatchCreated {
+                path: path.to_path_buf(),
+            }
+            .into(),
+        ),
+    })
 }
 
 /// Goes on with, skips a commit of, or gives up the operation stopped in `repo`.
@@ -416,6 +471,7 @@ pub fn run(context: &OperationContext, command: HistoryCommand) -> Result<Report
             message: Some(message),
         } => squash(context, *repo, commits, message),
         HistoryCommand::Drop { repo, commits } => drop(context, *repo, commits),
+        HistoryCommand::RestoreHead { repo, from, to } => restore_head(context, *repo, *from, *to),
         HistoryCommand::Rebase {
             repo,
             base,

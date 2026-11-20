@@ -1,11 +1,13 @@
 mod support;
 
 use gpui::{Entity, Modifiers, MouseButton, TestAppContext, VisualTestContext};
+use paralog::branches::dialogs::ConfirmDialog;
 use paralog::history::RebaseAction;
 use paralog::history::ResetMode;
 use paralog::history::dialogs::{MessageDialog, ResetDialog};
 use paralog::history::rebase_dialog::RebaseDialog;
 use paralog::remote::push::PushDialog;
+use paralog::settings::AfterPatch;
 use paralog::workspace::{Tab, Workspace};
 use support::{Fixture, Origin, click, open_workspace, settle, toast_titles, wait};
 use ui::Menu;
@@ -419,11 +421,79 @@ fn squashes_commits_into_one_and_drops_a_commit(cx: &mut TestAppContext) {
     });
     let menu = open_menu(&workspace, &["fix: keep the exit code"], cx);
     pick(&menu, "删除提交", cx);
+    let question = modal::<ConfirmDialog>(&workspace, cx);
+    assert_eq!(
+        question.read_with(cx, |dialog, _| (
+            dialog.title().to_string(),
+            dialog.detail().to_string()
+        )),
+        (
+            "确定从 main 分支删除 1 个提交？".to_owned(),
+            "fix: keep the exit code".to_owned()
+        )
+    );
+    click("button-confirm-accept", cx);
     settle(&workspace, cx);
     assert_eq!(subjects(&fixture)[0], "feat: parse the config");
     let main = std::fs::read_to_string(fixture.path().join("src/main.rs")).unwrap();
     assert!(!main.contains("// exit"));
     assert!(toast_titles(&workspace, cx).contains(&"已删除 1 个提交".to_owned()));
+}
+
+#[gpui::test]
+fn dropped_commits_come_back_and_the_question_can_stop(cx: &mut TestAppContext) {
+    let (fixture, _origin) = project();
+    let (workspace, cx) = open_workspace(&fixture, cx);
+    let before = fixture.git(&["rev-parse", "HEAD"]);
+
+    let menu = open_menu(
+        &workspace,
+        &["feat: parse the config", "fix: keep the exit code"],
+        cx,
+    );
+    pick(&menu, "删除提交", cx);
+    let question = modal::<ConfirmDialog>(&workspace, cx);
+    assert_eq!(
+        question.read_with(cx, |dialog, _| dialog.detail().to_string()),
+        "feat: parse the config\nfix: keep the exit code"
+    );
+    click("checkbox-confirm-dont-ask", cx);
+    click("button-confirm-accept", cx);
+    settle(&workspace, cx);
+    assert!(!cx.update(|_, cx| paralog::settings::get(cx).confirm.drop_commits));
+    assert_eq!(
+        subjects(&fixture)[..2],
+        [
+            "docs: describe the flags",
+            "feat: add the command line entry"
+        ]
+    );
+    let shown = workspace.read_with(cx, |workspace, cx| workspace.toasts().read(cx).shown());
+    let (_, title, detail) = shown.last().expect("the drop says so").clone();
+    assert_eq!(title.as_ref(), "已删除 2 个提交");
+    assert_eq!(
+        detail.as_deref(),
+        Some("feat: parse the config\nfix: keep the exit code")
+    );
+
+    click("toast-action-撤销", cx);
+    settle(&workspace, cx);
+    assert_eq!(fixture.git(&["rev-parse", "HEAD"]), before);
+    assert!(toast_titles(&workspace, cx).contains(&"已恢复删除的提交".to_owned()));
+
+    wait(cx, |cx| {
+        workspace.read_with(cx, |workspace, cx| {
+            workspace.log().read(cx).current_data(cx).is_some()
+        })
+    });
+    let menu = open_menu(&workspace, &["docs: describe the flags"], cx);
+    pick(&menu, "删除提交", cx);
+    assert!(
+        workspace.read_with(cx, |workspace, _| !workspace.has_modal()),
+        "dropping no longer asks"
+    );
+    settle(&workspace, cx);
+    assert_eq!(subjects(&fixture)[0], "fix: keep the exit code");
 }
 
 #[gpui::test]
@@ -629,6 +699,28 @@ fn creates_a_patch_where_the_user_saves_it(cx: &mut TestAppContext) {
         "{patch}"
     );
     assert!(toast_titles(&workspace, cx).contains(&"已创建补丁 flags.patch".to_owned()));
+
+    // Asked whether to show it, the user stops being asked and leaves it.
+    let question = modal::<ConfirmDialog>(&workspace, cx);
+    assert_eq!(
+        question.read_with(cx, |dialog, _| dialog.detail().to_string()),
+        path.display().to_string()
+    );
+    click("checkbox-confirm-dont-ask", cx);
+    click("button-confirm-cancel", cx);
+    assert_eq!(
+        cx.update(|_, cx| paralog::settings::get(cx).confirm.after_patch),
+        AfterPatch::Nothing
+    );
+
+    let menu = open_menu(&workspace, &["fix: keep the exit code"], cx);
+    pick(&menu, "创建补丁...", cx);
+    let second = folder.path().join("exit.patch");
+    let chosen = second.clone();
+    cx.simulate_new_path_selection(move |_| Some(chosen));
+    settle(&workspace, cx);
+    assert!(second.exists());
+    assert!(workspace.read_with(cx, |workspace, _| !workspace.has_modal()));
 }
 
 #[gpui::test]

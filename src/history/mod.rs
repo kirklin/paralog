@@ -124,6 +124,13 @@ pub enum HistoryCommand {
     },
     /// Removes `commits`, oldest first, from the current branch.
     Drop { repo: usize, commits: Vec<ObjectId> },
+    /// Moves the current branch from `from` back to `to`, where it was before an operation,
+    /// keeping the local changes; the branch must still be at `from`.
+    RestoreHead {
+        repo: usize,
+        from: ObjectId,
+        to: ObjectId,
+    },
     /// Rebases the current branch from `base` on, step by step; opens the editor of the
     /// steps when they are absent.
     Rebase {
@@ -137,6 +144,9 @@ pub enum HistoryCommand {
         commits: Vec<ObjectId>,
         path: Option<PathBuf>,
     },
+    /// A patch was written to `path`: shows it in its folder, or asks whether to, as the
+    /// settings say.
+    PatchCreated { path: PathBuf },
     /// Starts a commit that `git rebase --autosquash` joins into `commit`.
     PrepareFixup {
         repo: usize,
@@ -181,6 +191,8 @@ impl HistoryCommand {
                 fill(t().resetting_to, &[("name", &short_hash(commit, 8))])
             }
             Self::Undo { .. } => t().undo_commit.to_owned(),
+            Self::RestoreHead { .. } => t().undo_drop.to_owned(),
+            Self::PatchCreated { .. } => t().create_patch.to_owned(),
             Self::Reword { .. } => t().reword.to_owned(),
             Self::Squash { commits, .. } => count(t().squashing, commits),
             Self::Drop { commits, .. } => count(t().dropping, commits),

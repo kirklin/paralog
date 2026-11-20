@@ -64,6 +64,38 @@ pub struct Settings {
     pub file_history: FileHistorySettings,
     /// The colors of the names of files by their status.
     pub file_colors: FileColors,
+    /// What the app asks before or after some operations.
+    pub confirm: ConfirmSettings,
+}
+
+/// What happens once a patch file is written.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum AfterPatch {
+    /// Asks whether to show the file.
+    #[default]
+    Ask,
+    Nothing,
+    /// Shows the file in its folder.
+    Reveal,
+}
+
+/// What the app asks before or after some operations.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ConfirmSettings {
+    /// Asks before dropping commits that aren't pushed; dropping pushed ones always asks.
+    pub drop_commits: bool,
+    pub after_patch: AfterPatch,
+}
+
+impl Default for ConfirmSettings {
+    fn default() -> Self {
+        Self {
+            drop_commits: true,
+            after_patch: AfterPatch::Ask,
+        }
+    }
 }
 
 /// Which columns a list of commits shows beside the subject.
@@ -302,6 +334,7 @@ impl Default for Settings {
             log: LogSettings::default(),
             file_history: FileHistorySettings::default(),
             file_colors: FileColors::default(),
+            confirm: ConfirmSettings::default(),
         }
     }
 }

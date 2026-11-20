@@ -1,3 +1,4 @@
+use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::Result;
@@ -52,7 +53,9 @@ use crate::remote::remotes::{RemoteRequested, RemotesDialog};
 use crate::remote::{PushSpec, RemoteCommand};
 use crate::revision::{RevisionEvent, RevisionView};
 use crate::settings::dialog::{Category, SettingsApplied, SettingsDialog, restart_question};
-use crate::settings::{self, IncomingCheck, SavedTab, SavedWindow, SettingsStore, UpdateMethod};
+use crate::settings::{
+    self, AfterPatch, IncomingCheck, SavedTab, SavedWindow, SettingsStore, UpdateMethod,
+};
 use crate::stash::StashCommand;
 use crate::stash::dialogs::{StashBranchDialog, StashDialog};
 use crate::stash::panel::{StashPanel, StashPanelEvent};
@@ -718,6 +721,96 @@ impl Workspace {
         }
     }
 
+    /// Drops `commits` of `repo`, asking first when they are pushed or the settings say so.
+    fn drop_commits(
+        &mut self,
+        repo: usize,
+        commits: Vec<vcs::ObjectId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let project = self.project.clone();
+        let pushed = self
+            .selection_of(repo, &commits, cx)
+            .is_some_and(|selection| selection.pushed);
+        if !pushed && !settings::get(cx).confirm.drop_commits {
+            run_history_operation(&project, HistoryCommand::Drop { repo, commits }, cx);
+            return;
+        }
+        let count = commits.len();
+        let subjects: Vec<String> = commits
+            .iter()
+            .map(|commit| {
+                let message = self.message_of(repo, *commit, cx);
+                message.lines().next().unwrap_or_default().to_owned()
+            })
+            .collect();
+        let title = match project.read(cx).repos()[repo].refs.head.branch() {
+            Some(branch) => fill(
+                t().drop_commits_title,
+                &[("branch", &branch), ("count", &count)],
+            ),
+            None => fill(t().drop_detached_title, &[("count", &count)]),
+        };
+        let listed = crate::history::operations::listed_subjects(&subjects);
+        let detail = if pushed {
+            format!("{}\n\n{listed}", t().pushed_warning)
+        } else {
+            listed
+        };
+        let command = HistoryCommand::Drop { repo, commits };
+        let dialog = cx.new(|cx| {
+            let dialog = ConfirmDialog::new(
+                title,
+                detail,
+                t().action_drop,
+                move |_, cx| run_history_operation(&project, command, cx),
+                cx,
+            );
+            if pushed {
+                dialog
+            } else {
+                dialog.dont_ask_again(|went_ahead, cx| {
+                    if went_ahead {
+                        settings::update(cx, |settings| settings.confirm.drop_commits = false);
+                    }
+                })
+            }
+        });
+        self.open_modal(dialog, window, cx);
+    }
+
+    /// Shows the patch written to `path` in its folder, or asks whether to, as the settings
+    /// say.
+    fn patch_created(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        match settings::get(cx).confirm.after_patch {
+            AfterPatch::Nothing => {}
+            AfterPatch::Reveal => cx.reveal_path(&path),
+            AfterPatch::Ask => {
+                let reveal = path.clone();
+                let dialog = cx.new(|cx| {
+                    ConfirmDialog::new(
+                        t().show_patch_title,
+                        path.display().to_string(),
+                        t().show_action,
+                        move |_, cx| cx.reveal_path(&reveal),
+                        cx,
+                    )
+                    .harmless()
+                    .dont_ask_again(|went_ahead, cx| {
+                        let after = if went_ahead {
+                            AfterPatch::Reveal
+                        } else {
+                            AfterPatch::Nothing
+                        };
+                        settings::update(cx, |settings| settings.confirm.after_patch = after);
+                    })
+                });
+                self.open_modal(dialog, window, cx);
+            }
+        }
+    }
+
     /// Asks whether to go on with the commit despite `problem`; the answer goes back to the
     /// commit panel.
     fn ask_about_commit(
@@ -973,23 +1066,8 @@ impl Workspace {
                 });
                 self.open_modal(dialog, window, cx);
             }
-            HistoryCommand::Drop { repo, commits }
-                if self
-                    .selection_of(repo, &commits, cx)
-                    .is_some_and(|selection| selection.pushed) =>
-            {
-                let command = HistoryCommand::Drop { repo, commits };
-                let dialog = cx.new(|cx| {
-                    ConfirmDialog::new(
-                        t().drop_pushed_title,
-                        t().pushed_warning,
-                        t().action_drop,
-                        move |_, cx| run_history_operation(&project, command, cx),
-                        cx,
-                    )
-                });
-                self.open_modal(dialog, window, cx);
-            }
+            HistoryCommand::Drop { repo, commits } => self.drop_commits(repo, commits, window, cx),
+            HistoryCommand::PatchCreated { path } => self.patch_created(path, window, cx),
             HistoryCommand::CreatePatch {
                 repo,
                 commits,
