@@ -643,8 +643,8 @@ impl Workspace {
     /// Opens the settings of the app and of this project, offering to restart when the
     /// language changes.
     pub fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let root = self.project.read(cx).root().to_path_buf();
-        let dialog = cx.new(|cx| SettingsDialog::new(Some(root), window, cx));
+        let project = self.project.clone();
+        let dialog = cx.new(|cx| SettingsDialog::new(Some(project), window, cx));
         let subscription = cx.subscribe_in(
             &dialog,
             window,

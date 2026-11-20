@@ -16,12 +16,14 @@ use ui::{
     TextInputEvent, Theme, ThemeMode,
 };
 
+use super::gpg::GpgSigning;
 use super::{
     CommitSettings, FileColors, FileHistorySettings, LogSettings, PushSettings, RemoteSettings,
     UpdateMethod, appearance,
 };
 use crate::branches::dialogs::ConfirmDialog;
 use crate::i18n::{Locale, fill, t};
+use crate::project::Project;
 
 /// A group of settings, listed on the left of the dialog.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -83,6 +85,8 @@ pub struct SettingsApplied {
 pub struct SettingsDialog {
     /// The project whose own settings show beside the app's.
     project: Option<PathBuf>,
+    /// How the project's repositories sign commits.
+    gpg: Option<Entity<GpgSigning>>,
     category: Category,
     theme: ThemeMode,
     accent: Accent,
@@ -130,7 +134,15 @@ impl Focusable for SettingsDialog {
 }
 
 impl SettingsDialog {
-    pub fn new(project: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        project: Option<Entity<Project>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let gpg = project
+            .clone()
+            .map(|project| cx.new(|cx| GpgSigning::new(project, cx)));
+        let project = project.map(|project| project.read(cx).root().to_path_buf());
         let settings = super::get(cx).clone();
         let state = project
             .as_ref()
@@ -205,6 +217,7 @@ impl SettingsDialog {
             global_git: settings.git.clone(),
             asking_about_project_git: false,
             project,
+            gpg,
             category: Category::Appearance,
             theme: settings.theme,
             accent: settings.accent,
@@ -237,6 +250,11 @@ impl SettingsDialog {
 
     pub fn category(&self) -> Category {
         self.category
+    }
+
+    /// How the project's repositories sign commits, for a dialog opened from a project.
+    pub fn gpg(&self) -> Option<&Entity<GpgSigning>> {
+        self.gpg.as_ref()
     }
 
     pub fn select(&mut self, category: Category, cx: &mut Context<Self>) {

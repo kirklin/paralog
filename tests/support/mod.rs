@@ -183,6 +183,27 @@ impl Fixture {
         fixture
     }
 
+    /// A folder holding two repositories, `api` and `web`, with a commit each.
+    pub fn two_repositories() -> Self {
+        let fixture = Self::blank();
+        for name in ["api", "web"] {
+            fixture.git(&["init", "-q", "-b", "main", name]);
+            for (key, value) in [
+                ("commit.gpgsign", "false"),
+                ("tag.gpgsign", "false"),
+                ("core.autocrlf", "false"),
+                ("user.name", AUTHORS[0].0),
+                ("user.email", AUTHORS[0].1),
+            ] {
+                fixture.git(&["-C", name, "config", key, value]);
+            }
+            fixture.write(&format!("{name}/README.md"), "# Notes\n");
+            fixture.git(&["-C", name, "add", "-A"]);
+            fixture.git(&["-C", name, "commit", "-q", "-m", "chore: start"]);
+        }
+        fixture
+    }
+
     /// A small history pushed to a bare repository, which the fixture tracks as `origin`.
     pub fn with_origin() -> (Self, Origin) {
         let fixture = Self::empty();
@@ -344,6 +365,17 @@ impl Keyring {
             String::from_utf8_lossy(&output.stderr)
         );
         String::from_utf8(output.stdout).unwrap()
+    }
+
+    /// The id of the signing key, as `gpg` lists it.
+    pub fn key_id(&self) -> String {
+        let listing = self.gpg(&["--list-secret-keys", "--with-colons", "--fixed-list-mode"]);
+        vcs::gpg::read_signing_keys(listing.as_bytes())
+            .expect("gpg lists its keys")
+            .into_iter()
+            .next()
+            .expect("the keyring has a signing key")
+            .id
     }
 
     /// Lets the commands the app runs find this keyring.

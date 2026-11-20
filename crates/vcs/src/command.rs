@@ -241,6 +241,16 @@ fn login_environment(process: &mut Command) -> Result<()> {
     }
 }
 
+/// Gives `process`, a program Git works with such as GnuPG, the environment Git commands run
+/// in.
+pub fn tool_environment(process: &mut Command) -> Result<()> {
+    login_environment(process)?;
+    for (key, value) in EXTRA_ENVIRONMENT.lock().iter() {
+        process.env(key, value);
+    }
+    Ok(())
+}
+
 /// The Git program the user chose; `git` found on the search path when unset.
 static PROGRAM: Mutex<Option<PathBuf>> = Mutex::new(None);
 

@@ -446,6 +446,10 @@ impl SettingsDialog {
                     cx,
                 )),
         );
+        let signing = self
+            .gpg
+            .clone()
+            .map(|gpg| group(t().gpg_group, cx).child(gpg));
         div()
             .flex()
             .flex_col()
@@ -458,6 +462,7 @@ impl SettingsDialog {
                     .child(problem)
             }))
             .child(commits)
+            .children(signing)
             .child(pushes)
             .child(updates)
             .child(tags)

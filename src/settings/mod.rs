@@ -1,5 +1,6 @@
 pub mod appearance;
 pub mod dialog;
+pub mod gpg;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};

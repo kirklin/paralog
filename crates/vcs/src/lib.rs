@@ -5,6 +5,7 @@ pub mod commit;
 pub mod content;
 pub mod diff;
 pub mod file_history;
+pub mod gpg;
 pub mod graph;
 pub mod history;
 pub mod merge;
