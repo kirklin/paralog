@@ -15,8 +15,6 @@ use super::selection::{DiffSelection, Pane, Rows};
 use crate::i18n::{fill as fill_text, t};
 use crate::text_selection::Place;
 
-pub const LINE_HEIGHT: Pixels = px(20.);
-pub const FONT_SIZE: Pixels = px(12.5);
 pub const DIVIDER_WIDTH: Pixels = px(36.);
 /// The strip left of a single-column comparison that holds the controls of each hunk.
 pub const CONTROLS_WIDTH: Pixels = px(42.);
@@ -24,6 +22,22 @@ const CONTROL_SIZE: Pixels = px(14.);
 const TAB_WIDTH: usize = 4;
 const MAX_LINE_BYTES: usize = 2000;
 const TEXT_PADDING: Pixels = px(10.);
+
+/// The size of code text and the height of its lines, as the theme sets them.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Metrics {
+    pub font_size: Pixels,
+    pub line_height: Pixels,
+}
+
+impl Metrics {
+    pub fn of(theme: &Theme) -> Self {
+        Self {
+            font_size: theme.code_font_size,
+            line_height: theme.code_line_height,
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DiffMode {
@@ -96,6 +110,10 @@ pub struct PaintInput {
 }
 
 impl PaintInput {
+    fn metrics(&self) -> Metrics {
+        Metrics::of(&self.theme)
+    }
+
     fn rows(&self) -> Rows {
         Rows {
             diff: self.diff.clone(),
@@ -157,7 +175,7 @@ impl PaintInput {
         let rows = self.rows();
         let count = rows.count(pane);
         let last = count.checked_sub(1)?;
-        let row = ((position.y - bounds.origin.y + top) / LINE_HEIGHT).floor();
+        let row = ((position.y - bounds.origin.y + top) / self.metrics().line_height).floor();
         let row = if row < 0. {
             if !dragging {
                 return None;
@@ -179,7 +197,7 @@ impl PaintInput {
                 text.len()
             }
         } else {
-            offset_at(&text, position.x - text_left, font, window)
+            offset_at(&text, position.x - text_left, font, self.metrics(), window)
         };
         Some((pane, Place::new(row, offset)))
     }
@@ -199,11 +217,12 @@ impl PaintInput {
     /// lines in the middle of the view correspond, and neither side scrolls above its first
     /// line, so a short file starts at the top.
     fn side_tops(&self, height: Pixels) -> (Pixels, Pixels) {
-        let center = (self.scroll.y + height / 2.) / LINE_HEIGHT;
+        let line = self.metrics().line_height;
+        let center = (self.scroll.y + height / 2.) / line;
         let (left_center, right_center) = self.layout.side_rows(center);
         (
-            (left_center * LINE_HEIGHT - height / 2.).max(px(0.)),
-            (right_center * LINE_HEIGHT - height / 2.).max(px(0.)),
+            (left_center * line - height / 2.).max(px(0.)),
+            (right_center * line - height / 2.).max(px(0.)),
         )
     }
 }
@@ -311,7 +330,12 @@ pub fn line_runs(
 
 /// How wide one column of the line numbers of `diff` is.
 pub fn gutter_width(diff: &TextDiff, theme: &Theme, window: &mut Window) -> Pixels {
-    number_width(diff, window, &gpui::font(theme.mono_font.clone()))
+    number_width(
+        diff,
+        window,
+        &gpui::font(theme.mono_font.clone()),
+        Metrics::of(theme),
+    )
 }
 
 /// Where the text of `pane` starts across, in a comparison drawn in `bounds` in `mode`, with
@@ -348,7 +372,12 @@ fn drawn_part(text: &str) -> &str {
 }
 
 /// The line `text` as drawn: its expanded form and its shape in `font`.
-fn shape(text: &str, font: &Font, window: &mut Window) -> (Expanded, gpui::ShapedLine) {
+fn shape(
+    text: &str,
+    font: &Font,
+    metrics: Metrics,
+    window: &mut Window,
+) -> (Expanded, gpui::ShapedLine) {
     let expanded = expand_tabs(drawn_part(text));
     let runs = [TextRun {
         len: expanded.display.len(),
@@ -358,19 +387,21 @@ fn shape(text: &str, font: &Font, window: &mut Window) -> (Expanded, gpui::Shape
         underline: None,
         strikethrough: None,
     }];
-    let shaped =
-        window
-            .text_system()
-            .shape_line(expanded.display.clone().into(), FONT_SIZE, &runs, None);
+    let shaped = window.text_system().shape_line(
+        expanded.display.clone().into(),
+        metrics.font_size,
+        &runs,
+        None,
+    );
     (expanded, shaped)
 }
 
 /// The byte of line `text` closest to `x` from where it starts.
-fn offset_at(text: &str, x: Pixels, font: &Font, window: &mut Window) -> usize {
+fn offset_at(text: &str, x: Pixels, font: &Font, metrics: Metrics, window: &mut Window) -> usize {
     if text.is_empty() || x <= px(0.) {
         return 0;
     }
-    let (expanded, shaped) = shape(text, font, window);
+    let (expanded, shaped) = shape(text, font, metrics, window);
     expanded.to_source(shaped.closest_index_for_x(x))
 }
 
@@ -386,14 +417,15 @@ fn paint_selection(
     theme: &Theme,
     window: &mut Window,
 ) {
-    let (expanded, shaped) = shape(text, font, window);
+    let metrics = Metrics::of(theme);
+    let (expanded, shaped) = shape(text, font, metrics, window);
     let start = shaped.x_for_index(expanded.to_display(range.start));
     let mut end = shaped.x_for_index(expanded.to_display(range.end));
     if line_break {
         let font_id = window.text_system().resolve_font(font);
         end += window
             .text_system()
-            .advance(font_id, FONT_SIZE, ' ')
+            .advance(font_id, metrics.font_size, ' ')
             .expect("the code font has a space")
             .width;
     }
@@ -401,7 +433,7 @@ fn paint_selection(
         window.paint_quad(fill(
             Bounds::from_corners(
                 point(origin.x + start, origin.y),
-                point(origin.x + end, origin.y + LINE_HEIGHT),
+                point(origin.x + end, origin.y + metrics.line_height),
             ),
             theme.text_selection,
         ));
@@ -443,7 +475,7 @@ pub fn styled_runs(
             .rev()
             .find(|span| to_display(span.start) <= start && to_display(span.end) >= end)
             .map(|span| syntax_color(span.highlight, theme))
-            .unwrap_or(theme.text);
+            .unwrap_or(theme.code_foreground);
         let changed = words
             .iter()
             .any(|word| to_display(word.start) <= start && to_display(word.end) >= end);
@@ -473,7 +505,7 @@ fn words_of(diff: &TextDiff, hunk: u32, old_side: bool, line: u32) -> Vec<Range<
         .collect()
 }
 
-fn number_width(diff: &TextDiff, window: &mut Window, font: &Font) -> Pixels {
+fn number_width(diff: &TextDiff, window: &mut Window, font: &Font, metrics: Metrics) -> Pixels {
     let digits = diff
         .old
         .len()
@@ -485,9 +517,9 @@ fn number_width(diff: &TextDiff, window: &mut Window, font: &Font) -> Pixels {
     let font_id = window.text_system().resolve_font(font);
     let advance = window
         .text_system()
-        .advance(font_id, FONT_SIZE, '0')
-        .map(|size| size.width)
-        .unwrap_or(px(7.5));
+        .advance(font_id, metrics.font_size, '0')
+        .expect("the code font has digits")
+        .width;
     advance * digits as f32 + px(16.)
 }
 
@@ -495,25 +527,44 @@ fn paint_text(
     text: SharedString,
     runs: &[TextRun],
     origin: Point<Pixels>,
+    metrics: Metrics,
     window: &mut Window,
     cx: &mut App,
 ) {
     if text.is_empty() {
         return;
     }
-    let line = window.text_system().shape_line(text, FONT_SIZE, runs, None);
-    line.paint_background(origin, LINE_HEIGHT, TextAlign::Left, None, window, cx)
-        .expect("painting text backgrounds succeeds");
-    line.paint(origin, LINE_HEIGHT, TextAlign::Left, None, window, cx)
-        .expect("painting shaped text succeeds");
+    let line = window
+        .text_system()
+        .shape_line(text, metrics.font_size, runs, None);
+    line.paint_background(
+        origin,
+        metrics.line_height,
+        TextAlign::Left,
+        None,
+        window,
+        cx,
+    )
+    .expect("painting text backgrounds succeeds");
+    line.paint(
+        origin,
+        metrics.line_height,
+        TextAlign::Left,
+        None,
+        window,
+        cx,
+    )
+    .expect("painting shaped text succeeds");
 }
 
+#[allow(clippy::too_many_arguments)]
 fn paint_number(
     number: u32,
     right: Pixels,
     top: Pixels,
     font: &Font,
     color: Hsla,
+    metrics: Metrics,
     window: &mut Window,
     cx: &mut App,
 ) {
@@ -528,10 +579,17 @@ fn paint_number(
     }];
     let line = window
         .text_system()
-        .shape_line(text, FONT_SIZE, &runs, None);
+        .shape_line(text, metrics.font_size, &runs, None);
     let origin = point(right - line.width - px(8.), top);
-    line.paint(origin, LINE_HEIGHT, TextAlign::Left, None, window, cx)
-        .expect("painting shaped text succeeds");
+    line.paint(
+        origin,
+        metrics.line_height,
+        TextAlign::Left,
+        None,
+        window,
+        cx,
+    )
+    .expect("painting shaped text succeeds");
 }
 
 /// Paints one visible line of one side: background, number, selected text and colored
@@ -551,9 +609,10 @@ fn paint_line(
     window: &mut Window,
     cx: &mut App,
 ) {
+    let metrics = Metrics::of(theme);
     let row = Bounds::new(
         point(area.origin.x, top),
-        size(area.size.width, LINE_HEIGHT),
+        size(area.size.width, metrics.line_height),
     );
     let (words, word_background) = match &changed {
         Some((line_background, word_background, words)) => {
@@ -568,6 +627,7 @@ fn paint_line(
         top,
         font,
         theme.line_number,
+        metrics,
         window,
         cx,
     );
@@ -594,7 +654,7 @@ fn paint_line(
                 window,
             );
         }
-        paint_text(text, &runs, origin, window, cx);
+        paint_text(text, &runs, origin, metrics, window, cx);
     });
 }
 
@@ -611,9 +671,10 @@ fn paint_fold(
     window: &mut Window,
     cx: &mut App,
 ) {
+    let metrics = Metrics::of(theme);
     let row = Bounds::new(
         point(area.origin.x, top),
-        size(area.size.width, LINE_HEIGHT),
+        size(area.size.width, metrics.line_height),
     );
     window.paint_quad(fill(row, theme.hover));
     if selected {
@@ -637,10 +698,10 @@ fn paint_fold(
     window.with_content_mask(Some(ContentMask { bounds: row }), |window| {
         let line = window
             .text_system()
-            .shape_line(label.into(), px(12.), &runs, None);
+            .shape_line(label.into(), metrics.font_size, &runs, None);
         line.paint(
             point(area.origin.x + px(14.), top),
-            LINE_HEIGHT,
+            metrics.line_height,
             TextAlign::Left,
             None,
             window,
@@ -663,7 +724,8 @@ pub fn hitboxes(
 ) -> Vec<(Hitbox, Target)> {
     let mut areas: Vec<(Bounds<Pixels>, Target)> = Vec::new();
     let height = bounds.size.height;
-    let inset = (LINE_HEIGHT - CONTROL_SIZE) / 2.;
+    let line = input.metrics().line_height;
+    let inset = (line - CONTROL_SIZE) / 2.;
     match input.mode {
         DiffMode::SideBySide => {
             let layout = &input.layout;
@@ -674,15 +736,15 @@ pub fn hitboxes(
                 (true, bounds.origin.x, left_top, layout.old_rows),
                 (false, divider_x + DIVIDER_WIDTH, right_top, layout.new_rows),
             ] {
-                let first = (top_px / LINE_HEIGHT).floor().max(0.) as u32;
-                let last = (((top_px + height) / LINE_HEIGHT).ceil().max(0.) as u32).min(total);
+                let first = (top_px / line).floor().max(0.) as u32;
+                let last = (((top_px + height) / line).ceil().max(0.) as u32).min(total);
                 for row in first..last {
                     if let Some(RowContent::Fold { segment, .. }) =
                         layout.row_content(old_side, row)
                     {
-                        let top = bounds.origin.y + LINE_HEIGHT * row as f32 - top_px;
+                        let top = bounds.origin.y + line * row as f32 - top_px;
                         areas.push((
-                            Bounds::new(point(left_x, top), size(pane_width, LINE_HEIGHT)),
+                            Bounds::new(point(left_x, top), size(pane_width, line)),
                             Target::Fold(segment),
                         ));
                     }
@@ -694,8 +756,8 @@ pub fn hitboxes(
                         continue;
                     };
                     let (left_row, right_row, _) = layout.segment_rows(index);
-                    let left_y = bounds.origin.y + LINE_HEIGHT * left_row as f32 - left_top;
-                    let right_y = bounds.origin.y + LINE_HEIGHT * right_row as f32 - right_top;
+                    let left_y = bounds.origin.y + line * left_row as f32 - left_top;
+                    let right_y = bounds.origin.y + line * right_row as f32 - right_top;
                     areas.push((
                         control(point(divider_x + px(3.), left_y + inset)),
                         Target::Revert(hunk),
@@ -712,21 +774,18 @@ pub fn hitboxes(
         }
         DiffMode::Unified => {
             let area = input.unified_area(bounds);
-            let first = (input.scroll.y / LINE_HEIGHT).floor().max(0.) as usize;
-            let last = (((input.scroll.y + height) / LINE_HEIGHT).ceil() as usize)
-                .min(input.unified.len());
+            let first = (input.scroll.y / line).floor().max(0.) as usize;
+            let last =
+                (((input.scroll.y + height) / line).ceil() as usize).min(input.unified.len());
             let hunk_of = |row: &UnifiedRow| match *row {
                 UnifiedRow::Removed { hunk, .. } | UnifiedRow::Added { hunk, .. } => Some(hunk),
                 _ => None,
             };
             for (index, row) in input.unified.iter().enumerate().take(last).skip(first) {
-                let top = bounds.origin.y + LINE_HEIGHT * index as f32 - input.scroll.y;
+                let top = bounds.origin.y + line * index as f32 - input.scroll.y;
                 if let UnifiedRow::Fold { segment, .. } = row {
                     areas.push((
-                        Bounds::new(
-                            point(area.origin.x, top),
-                            size(area.size.width, LINE_HEIGHT),
-                        ),
+                        Bounds::new(point(area.origin.x, top), size(area.size.width, line)),
                         Target::Fold(*segment),
                     ));
                 }
@@ -832,7 +891,7 @@ pub fn paint(
     let theme = &input.theme;
     window.paint_quad(fill(bounds, theme.code_background));
     let font = gpui::font(theme.mono_font.clone());
-    let gutter = number_width(&input.diff, window, &font);
+    let gutter = number_width(&input.diff, window, &font, input.metrics());
     window.with_content_mask(Some(ContentMask { bounds }), |window| match input.mode {
         DiffMode::SideBySide => paint_side_by_side(bounds, &input, gutter, &font, window, cx),
         DiffMode::Unified => {
@@ -1007,7 +1066,7 @@ pub fn text_hitboxes(
     window: &mut Window,
 ) -> Vec<Hitbox> {
     let font = gpui::font(input.theme.mono_font.clone());
-    let gutter = number_width(&input.diff, window, &font);
+    let gutter = number_width(&input.diff, window, &font, input.metrics());
     let areas = match input.mode {
         DiffMode::SideBySide => {
             let pane_width = (bounds.size.width - DIVIDER_WIDTH) / 2.;
@@ -1062,6 +1121,7 @@ fn paint_side_by_side(
     );
     let height = bounds.size.height;
     let (left_top, right_top) = input.side_tops(height);
+    let row_height = input.metrics().line_height;
 
     let rows = input.rows();
     for (old_side, area, top_px, side, total) in [
@@ -1069,10 +1129,10 @@ fn paint_side_by_side(
         (false, right, right_top, &diff.new, layout.new_rows),
     ] {
         let pane = if old_side { Pane::Old } else { Pane::New };
-        let first = (top_px / LINE_HEIGHT).floor().max(0.) as u32;
-        let last = (((top_px + height) / LINE_HEIGHT).ceil().max(0.) as u32).min(total);
+        let first = (top_px / row_height).floor().max(0.) as u32;
+        let last = (((top_px + height) / row_height).ceil().max(0.) as u32).min(total);
         for row in first..last {
-            let top = area.origin.y + LINE_HEIGHT * row as f32 - top_px;
+            let top = area.origin.y + row_height * row as f32 - top_px;
             match layout.row_content(old_side, row) {
                 Some(RowContent::Line { line, changed }) => {
                     let selected = input.selected(pane, row, side.line(line).len());
@@ -1143,10 +1203,10 @@ fn paint_side_by_side(
                 new_len,
                 ..
             } => {
-                let left_y0 = bounds.origin.y + LINE_HEIGHT * left_row as f32 - left_top;
-                let left_y1 = left_y0 + LINE_HEIGHT * old_len as f32;
-                let right_y0 = bounds.origin.y + LINE_HEIGHT * right_row as f32 - right_top;
-                let right_y1 = right_y0 + LINE_HEIGHT * new_len as f32;
+                let left_y0 = bounds.origin.y + row_height * left_row as f32 - left_top;
+                let left_y1 = left_y0 + row_height * old_len as f32;
+                let right_y0 = bounds.origin.y + row_height * right_row as f32 - right_top;
+                let right_y1 = right_y0 + row_height * new_len as f32;
                 if left_y1.max(right_y1) < bounds.origin.y
                     || left_y0.min(right_y0) > bounds.bottom()
                 {
@@ -1188,12 +1248,12 @@ fn paint_side_by_side(
                 }
             }
             Segment::Fold { .. } => {
-                let left_y = bounds.origin.y + LINE_HEIGHT * left_row as f32 - left_top;
-                let right_y = bounds.origin.y + LINE_HEIGHT * right_row as f32 - right_top;
+                let left_y = bounds.origin.y + row_height * left_row as f32 - left_top;
+                let right_y = bounds.origin.y + row_height * right_row as f32 - right_top;
                 band(
                     divider,
-                    (left_y, left_y + LINE_HEIGHT),
-                    (right_y, right_y + LINE_HEIGHT),
+                    (left_y, left_y + row_height),
+                    (right_y, right_y + row_height),
                     theme.hover,
                     window,
                 );
@@ -1257,18 +1317,20 @@ fn paint_unified(
     let theme = &input.theme;
     let diff = &input.diff;
     let rows = &input.unified;
+    let metrics = input.metrics();
+    let row_height = metrics.line_height;
     let height = bounds.size.height;
-    let first = (input.scroll.y / LINE_HEIGHT).floor().max(0.) as usize;
-    let last = (((input.scroll.y + height) / LINE_HEIGHT).ceil() as usize).min(rows.len());
+    let first = (input.scroll.y / row_height).floor().max(0.) as usize;
+    let last = (((input.scroll.y + height) / row_height).ceil() as usize).min(rows.len());
     let double_gutter = gutter * 2.;
     let texts = input.rows();
     for (index, row) in rows.iter().enumerate().take(last).skip(first) {
-        let top = bounds.origin.y + LINE_HEIGHT * index as f32 - input.scroll.y;
+        let top = bounds.origin.y + row_height * index as f32 - input.scroll.y;
         let row_text = texts.text(Pane::Unified, index as u32);
         let selected = input.selected(Pane::Unified, index as u32, row_text.len());
         let row_bounds = Bounds::new(
             point(bounds.origin.x, top),
-            size(bounds.size.width, LINE_HEIGHT),
+            size(bounds.size.width, row_height),
         );
         let (side, line, old_number, new_number, changed) = match *row {
             UnifiedRow::Equal { old, new } => (&diff.new, new, Some(old), Some(new), None),
@@ -1320,6 +1382,7 @@ fn paint_unified(
                 top,
                 font,
                 theme.line_number,
+                metrics,
                 window,
                 cx,
             );
@@ -1331,6 +1394,7 @@ fn paint_unified(
                 top,
                 font,
                 theme.line_number,
+                metrics,
                 window,
                 cx,
             );
@@ -1361,20 +1425,21 @@ fn paint_unified(
                     window,
                 );
             }
-            paint_text(text, &runs, origin, window, cx);
+            paint_text(text, &runs, origin, metrics, window, cx);
         });
     }
 }
 
 /// How tall and wide the comparison is when nothing is folded away by scrolling, for the
-/// scrollable area behind it.
+/// scrollable area behind it. Each character of the code font is 0.6 of its size wide.
 pub fn content_size(
     input_rows: u32,
     longest_line: usize,
     viewport_width: Pixels,
+    metrics: Metrics,
 ) -> gpui::Size<Pixels> {
-    let width = (px(7.6) * longest_line as f32 + px(160.)).max(viewport_width);
-    size(width, LINE_HEIGHT * (input_rows as f32 + 3.))
+    let width = (metrics.font_size * 0.6 * longest_line as f32 + px(160.)).max(viewport_width);
+    size(width, metrics.line_height * (input_rows as f32 + 3.))
 }
 
 #[cfg(test)]
@@ -1384,7 +1449,7 @@ mod tests {
     #[test]
     fn expands_tabs_and_keeps_colors_on_the_right_characters() {
         let theme = Theme::light();
-        let font = gpui::font("Menlo");
+        let font = gpui::font(theme.mono_font.clone());
         let spans = [Span {
             start: 1,
             end: 3,

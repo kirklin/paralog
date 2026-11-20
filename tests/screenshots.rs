@@ -717,6 +717,21 @@ fn main() {
                     window.update(cx, |workspace, _, cx| {
                         let dialog = workspace.modal_view::<SettingsDialog>().unwrap();
                         dialog.update(cx, |dialog, cx| {
+                            dialog.select(Category::Code, cx);
+                            dialog.set_code_theme(ui::CodeTheme::One, cx);
+                        });
+                    })
+                })
+                .expect("the window is open");
+            harness.cx.run_until_parked();
+            harness.capture(window, "scratch");
+            harness.capture(window, &format!("settings-code-{}", variant.suffix));
+            harness
+                .cx
+                .update(|cx| {
+                    window.update(cx, |workspace, _, cx| {
+                        let dialog = workspace.modal_view::<SettingsDialog>().unwrap();
+                        dialog.update(cx, |dialog, cx| {
                             dialog.select(Category::Git, cx);
                             dialog.test_git(cx);
                         });
@@ -948,6 +963,120 @@ fn main() {
             harness.cx.run_until_parked();
             harness.capture(window, "scratch");
             harness.capture(window, &format!("clone-{}", variant.suffix));
+            harness.close(window);
+        }
+    }
+
+    if wanted("looks") {
+        let looks = [
+            (
+                "solarized",
+                ThemeMode::Dark,
+                ui::Accent::Teal,
+                ui::CodeTheme::Solarized,
+                15.,
+            ),
+            (
+                "github",
+                ThemeMode::Light,
+                ui::Accent::Green,
+                ui::CodeTheme::Github,
+                13.,
+            ),
+            (
+                "catppuccin",
+                ThemeMode::Dark,
+                ui::Accent::Purple,
+                ui::CodeTheme::Catppuccin,
+                14.,
+            ),
+        ];
+        for (name, mode, accent, code_theme, size) in looks {
+            let variant = Variant {
+                suffix: name,
+                locale: Locale::ZhCn,
+                mode,
+            };
+            harness.cx.update(|cx| {
+                paralog::settings::update(cx, |settings| {
+                    settings.accent = accent;
+                    settings.code_theme = code_theme;
+                    settings.code_font_size = size;
+                })
+            });
+            let window = harness.open(fixture.path(), &variant);
+            let row = harness.cx.update(|cx| {
+                let workspace = window.read(cx).unwrap();
+                let snapshot = workspace.log().read(cx).snapshot().unwrap().clone();
+                (0..snapshot.len())
+                    .find(|row| {
+                        snapshot.commit(*row).1.subject
+                            == "fix: exit with an error code when the config is broken"
+                    })
+                    .unwrap()
+            });
+            harness
+                .cx
+                .update(|cx| {
+                    window.update(cx, |workspace, _, cx| {
+                        workspace
+                            .log()
+                            .update(cx, |log, cx| log.reveal_row(row, cx));
+                    })
+                })
+                .unwrap();
+            harness.settle(Duration::from_secs(10), |cx| {
+                let workspace = window.read(cx).unwrap();
+                let details = workspace.log().read(cx).details().read(cx);
+                !details.is_loading() && !details.files().is_empty()
+            });
+            harness
+                .cx
+                .update(|cx| {
+                    window.update(cx, |workspace, _, cx| {
+                        let details = workspace.log().read(cx).details().clone();
+                        details.update(cx, |details, cx| {
+                            let file = details
+                                .files()
+                                .iter()
+                                .position(|file| file.path == support::GO_SERVICE_PATH)
+                                .unwrap();
+                            let row = details.row_of_file(file).unwrap();
+                            details.open_row(row, cx);
+                        });
+                    })
+                })
+                .unwrap();
+            harness.settle(Duration::from_secs(10), |cx| {
+                let workspace = window.read(cx).unwrap();
+                workspace
+                    .active_diff()
+                    .is_some_and(|diff| !diff.read(cx).is_loading())
+            });
+            harness.capture(window, "scratch");
+            harness.capture(window, &format!("look-{name}"));
+            harness.close(window);
+        }
+        harness.cx.update(|cx| {
+            paralog::settings::update(cx, |settings| {
+                settings.accent = ui::Accent::default();
+                settings.code_theme = ui::CodeTheme::default();
+                settings.code_font_size = ui::DEFAULT_CODE_FONT_SIZE;
+            })
+        });
+        for variant in &VARIANTS[..1] {
+            let window = harness.open_welcome(variant);
+            harness
+                .cx
+                .update(|cx| {
+                    window.update(cx, |welcome, window, cx| {
+                        welcome.show_page(Page::Customize, window, cx)
+                    })
+                })
+                .unwrap();
+            harness.cx.run_until_parked();
+            harness.capture(window, "scratch");
+            harness.capture(window, &format!("customize-{}", variant.suffix));
             harness.close(window);
         }
     }

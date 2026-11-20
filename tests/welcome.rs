@@ -2,13 +2,13 @@ mod support;
 
 use std::path::PathBuf;
 
-use gpui::{Entity, TestAppContext, VisualTestContext, WindowHandle};
+use gpui::{Entity, TestAppContext, VisualTestContext, WindowHandle, px};
 use paralog::settings::{Settings, SettingsStore};
 use paralog::welcome::{Checkout, Page, Welcome};
 use paralog::windows::{self, Windows};
 use support::{Fixture, click, hermetic_git, named_projects, wait};
 use tempfile::TempDir;
-use ui::{ActiveTheme as _, Appearance, Menu, ThemeMode};
+use ui::{Accent, ActiveTheme as _, Appearance, CodeTheme, Menu, ThemeMode};
 
 /// An app keeping its settings in a folder of its own, with Chinese text.
 struct App {
@@ -312,6 +312,25 @@ fn customize_changes_the_theme_at_once(cx: &mut TestAppContext) {
     assert_eq!(
         window.update(|_, cx| cx.theme().appearance),
         Appearance::Light
+    );
+
+    click("welcome-accent-5", window);
+    click("radio-welcome-code-theme-2", window);
+    click("button-welcome-code-size-smaller", window);
+    let written = app.written();
+    assert_eq!(
+        (written.accent, written.code_theme, written.code_font_size),
+        (Accent::Green, CodeTheme::One, 12.)
+    );
+    let theme = window.update(|_, cx| cx.theme().clone());
+    assert_eq!(
+        (
+            theme.look.accent,
+            theme.look.code_theme,
+            theme.code_font_size
+        ),
+        (Accent::Green, CodeTheme::One, px(12.)),
+        "at once"
     );
 }
 

@@ -18,7 +18,7 @@ use ui::{
 };
 use unicode_segmentation::UnicodeSegmentation as _;
 
-use crate::diff::paint::{Expanded, FONT_SIZE, LINE_HEIGHT, expand_tabs, styled_runs};
+use crate::diff::paint::{Expanded, expand_tabs, styled_runs};
 
 const BLINK_INTERVAL: Duration = Duration::from_millis(500);
 const MAX_UNDO: usize = 200;
@@ -49,7 +49,7 @@ pub struct LineMark {
 pub struct Note {
     pub text: SharedString,
     /// How recent what the note tells is, from 0 for the oldest to 1 for the newest; newer
-    /// notes sit on a warmer background.
+    /// notes sit on a stronger tint of the brand color.
     pub heat: f32,
 }
 
@@ -98,6 +98,7 @@ struct Frame {
     /// Where column zero of the text sits, before scrolling.
     text_left: Pixels,
     scroll: Point<Pixels>,
+    line_height: Pixels,
 }
 
 /// An editor of source code: line numbers, colors by language, selection, undo, and input
@@ -125,6 +126,8 @@ pub struct CodeEditor {
     notes: Option<Notes>,
     /// How wide the notes column is, once measured.
     notes_width: Option<Pixels>,
+    /// The size of code the notes column was measured at.
+    notes_font_size: Pixels,
     /// The line whose note the pointer is on.
     hovered_note: Option<usize>,
     scroll: ScrollHandle,
@@ -181,6 +184,7 @@ impl CodeEditor {
             read_only: false,
             notes: None,
             notes_width: None,
+            notes_font_size: px(0.),
             hovered_note: None,
             scroll: ScrollHandle::new(),
             autoscroll: false,
@@ -261,7 +265,8 @@ impl CodeEditor {
     /// Scrolls so that line `line` sits in the middle of the editor.
     pub fn reveal_line(&mut self, line: usize, cx: &mut Context<Self>) {
         let height = self.scroll.bounds().size.height;
-        let top = (LINE_HEIGHT * line as f32 - height / 2. + LINE_HEIGHT).max(px(0.));
+        let line_height = cx.theme().code_line_height;
+        let top = (line_height * line as f32 - height / 2. + line_height).max(px(0.));
         let offset = self.scroll.offset();
         self.scroll.set_offset(point(offset.x, -top));
         cx.notify();
@@ -420,7 +425,7 @@ impl CodeEditor {
         );
         let shaped = window.text_system().shape_line(
             expanded.display.clone().into(),
-            FONT_SIZE,
+            theme.code_font_size,
             &runs,
             None,
         );
@@ -452,7 +457,7 @@ impl CodeEditor {
             return 0;
         };
         let y = position.y - frame.bounds.origin.y - frame.scroll.y;
-        let line = ((y / LINE_HEIGHT).floor().max(0.) as usize).min(self.line_count() - 1);
+        let line = ((y / frame.line_height).floor().max(0.) as usize).min(self.line_count() - 1);
         let x = position.x - frame.text_left - frame.scroll.x;
         self.offset_at_x(line, x, window, cx)
     }
@@ -902,7 +907,7 @@ impl CodeEditor {
             return None;
         }
         let y = position.y - bounds.origin.y - frame.scroll.y;
-        let line = (y / LINE_HEIGHT).floor() as usize;
+        let line = (y / frame.line_height).floor() as usize;
         notes.of_line(line).map(|_| line)
     }
 
@@ -987,17 +992,26 @@ impl CodeEditor {
 
     /// The width of the notes and the line numbers, wide enough for the widest note and the
     /// last line number.
-    fn gutter_width(&mut self, advance: Pixels, font: &Font, window: &Window) -> Pixels {
+    fn gutter_width(
+        &mut self,
+        advance: Pixels,
+        font: &Font,
+        font_size: Pixels,
+        window: &Window,
+    ) -> Pixels {
         let digits = self.line_count().to_string().len().max(2);
-        advance * digits as f32 + px(20.) + self.notes_width(font, window)
+        advance * digits as f32 + px(20.) + self.notes_width(font, font_size, window)
     }
 
-    /// How wide the notes column is: as wide as its widest note, within limits.
-    fn notes_width(&mut self, font: &Font, window: &Window) -> Pixels {
+    /// How wide the notes column is: as wide as its widest note at `font_size`, within
+    /// limits.
+    fn notes_width(&mut self, font: &Font, font_size: Pixels, window: &Window) -> Pixels {
         let Some(notes) = &self.notes else {
             return px(0.);
         };
-        if let Some(width) = self.notes_width {
+        if let Some(width) = self.notes_width
+            && self.notes_font_size == font_size
+        {
             return width;
         }
         let widest = notes
@@ -1006,12 +1020,13 @@ impl CodeEditor {
             .map(|note| {
                 window
                     .text_system()
-                    .shape_line(note.text.clone(), FONT_SIZE, &[text_run(note, font)], None)
+                    .shape_line(note.text.clone(), font_size, &[text_run(note, font)], None)
                     .width()
             })
             .fold(px(0.), Pixels::max);
         let width = (widest + NOTE_PADDING * 2.).clamp(px(60.), px(300.));
         self.notes_width = Some(width);
+        self.notes_font_size = font_size;
         width
     }
 }
@@ -1123,13 +1138,13 @@ impl EntityInputHandler for CodeEditor {
         let frame = self.frame?;
         let range = self.range_from_utf16(&range);
         let line = self.line_of(range.start);
-        let top = frame.bounds.origin.y + frame.scroll.y + LINE_HEIGHT * line as f32;
+        let top = frame.bounds.origin.y + frame.scroll.y + frame.line_height * line as f32;
         let left = frame.text_left + frame.scroll.x;
         let start = self.x_of(range.start, window, cx);
         let end = self.x_of(range.end.max(range.start), window, cx);
         Some(Bounds::from_corners(
             point(left + start, top),
-            point(left + end, top + LINE_HEIGHT),
+            point(left + end, top + frame.line_height),
         ))
     }
 
@@ -1155,7 +1170,7 @@ struct Layout {
     /// The notes column, where the pointer turns into a hand.
     notes_hitbox: Option<Hitbox>,
     notes_width: Pixels,
-    /// The note of each line on screen, with how warm its background is.
+    /// The note of each line on screen, with how strong the tint behind it is.
     notes: Vec<(usize, ShapedLine, f32)>,
 }
 
@@ -1166,14 +1181,14 @@ impl Render for CodeEditor {
         let font_id = window.text_system().resolve_font(&font);
         let advance = window
             .text_system()
-            .advance(font_id, FONT_SIZE, '0')
-            .map(|size| size.width)
-            .unwrap_or(px(7.5));
-        let gutter = self.gutter_width(advance, &font, window);
-        let notes_width = self.notes_width(&font, window);
+            .advance(font_id, theme.code_font_size, '0')
+            .expect("the code font has digits")
+            .width;
+        let gutter = self.gutter_width(advance, &font, theme.code_font_size, window);
+        let notes_width = self.notes_width(&font, theme.code_font_size, window);
         let content = size(
             gutter + TEXT_PADDING * 2. + advance * self.widest as f32,
-            LINE_HEIGHT * (self.line_count() as f32 + OVERSCROLL_LINES),
+            theme.code_line_height * (self.line_count() as f32 + OVERSCROLL_LINES),
         );
         let mut context = KeyContext::default();
         context.add("TextInput");
@@ -1202,7 +1217,7 @@ impl Render for CodeEditor {
             .relative()
             .size_full()
             .overflow_hidden()
-            .bg(theme.panel)
+            .bg(theme.code_background)
             .on_action(cx.listener(Self::backspace))
             .on_action(cx.listener(Self::delete))
             .on_action(cx.listener(Self::delete_word_left))
@@ -1274,6 +1289,8 @@ fn prepaint(
 ) -> Layout {
     let theme = cx.theme().clone();
     let font = gpui::font(theme.mono_font.clone());
+    let line_height = theme.code_line_height;
+    let font_size = theme.code_font_size;
     let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
     let notes_hitbox = (notes_width > px(0.)).then(|| {
         window.insert_hitbox(
@@ -1296,11 +1313,11 @@ fn prepaint(
         let mut left = -offset.x;
         let height = bounds.size.height;
         let width = bounds.size.width - gutter - TEXT_PADDING * 2.;
-        let line_top = LINE_HEIGHT * line as f32;
+        let line_top = line_height * line as f32;
         if line_top < top {
             top = line_top;
-        } else if line_top + LINE_HEIGHT > top + height {
-            top = line_top + LINE_HEIGHT - height;
+        } else if line_top + line_height > top + height {
+            top = line_top + line_height - height;
         }
         if x < left {
             left = (x - px(40.)).max(px(0.));
@@ -1311,15 +1328,15 @@ fn prepaint(
     });
     let editor = entity.read(cx);
     let scroll = editor.scroll.offset();
-    let first = ((-scroll.y / LINE_HEIGHT).floor().max(0.)) as usize;
-    let visible = (bounds.size.height / LINE_HEIGHT).ceil() as usize + 1;
+    let first = ((-scroll.y / line_height).floor().max(0.)) as usize;
+    let visible = (bounds.size.height / line_height).ceil() as usize + 1;
     let last = (first + visible).min(editor.line_count());
     let mut lines = Vec::with_capacity(last - first);
     for line in first..last {
         let (shaped, expanded) = editor.shaped(line, &font, &theme, window);
         lines.push((line, shaped, expanded));
     }
-    let top_of = |line: usize| bounds.origin.y + scroll.y + LINE_HEIGHT * line as f32;
+    let top_of = |line: usize| bounds.origin.y + scroll.y + line_height * line as f32;
     let x_of = |shaped: &ShapedLine, expanded: &Expanded, column: usize| {
         text_left + scroll.x + shaped.x_for_index(expanded.to_display(column))
     };
@@ -1342,7 +1359,7 @@ fn prepaint(
             if to > from {
                 selection.push(Bounds::from_corners(
                     point(from, top_of(*line)),
-                    point(to, top_of(*line) + LINE_HEIGHT),
+                    point(to, top_of(*line) + line_height),
                 ));
             }
         }
@@ -1358,16 +1375,16 @@ fn prepaint(
                 let x = x_of(shaped, expanded, column);
                 Bounds::new(
                     point(x, top_of(*line) + px(2.)),
-                    size(px(1.5), LINE_HEIGHT - px(4.)),
+                    size(px(1.5), line_height - px(4.)),
                 )
             });
     let numbers = (first..last)
         .map(|line| {
             let label: SharedString = (line + 1).to_string().into();
             let color = if line == cursor_line {
-                theme.text_secondary
+                theme.line_number_active
             } else {
-                theme.text_muted
+                theme.line_number
             };
             let run = gpui::TextRun {
                 len: label.len(),
@@ -1381,7 +1398,7 @@ fn prepaint(
                 line,
                 window
                     .text_system()
-                    .shape_line(label, FONT_SIZE, &[run], None),
+                    .shape_line(label, font_size, &[run], None),
             )
         })
         .collect();
@@ -1396,7 +1413,7 @@ fn prepaint(
                 let shaped =
                     window
                         .text_system()
-                        .shape_line(note.text.clone(), FONT_SIZE, &[run], None);
+                        .shape_line(note.text.clone(), font_size, &[run], None);
                 Some((line, shaped, note.heat))
             })
             .collect(),
@@ -1418,6 +1435,7 @@ fn prepaint(
             bounds,
             text_left,
             scroll,
+            line_height,
         });
     });
     layout
@@ -1451,13 +1469,14 @@ fn paint(
         .iter()
         .map(|(line, ..)| note_of(*line))
         .collect();
-    let line_top = |line: usize| bounds.origin.y + scroll.y + LINE_HEIGHT * line as f32;
+    let line_height = theme.code_line_height;
+    let line_top = |line: usize| bounds.origin.y + scroll.y + line_height * line as f32;
     window.with_content_mask(Some(gpui::ContentMask { bounds }), |window| {
         for (line, _, _) in &layout.lines {
             let top = line_top(*line);
             let row = Bounds::new(
                 point(bounds.origin.x, top),
-                size(bounds.size.width, LINE_HEIGHT),
+                size(bounds.size.width, line_height),
             );
             if let Some(mark) = marks
                 .iter()
@@ -1484,7 +1503,7 @@ fn paint(
                     shaped
                         .paint(
                             point(text_left, line_top(*line)),
-                            LINE_HEIGHT,
+                            line_height,
                             TextAlign::Left,
                             None,
                             window,
@@ -1501,11 +1520,11 @@ fn paint(
             },
         );
         let gutter = Bounds::new(bounds.origin, size(layout.gutter, bounds.size.height));
-        window.paint_quad(fill(gutter, theme.panel));
+        window.paint_quad(fill(gutter, theme.code_background));
         for ((line, shaped, heat), note) in layout.notes.iter().zip(&note_rows) {
             let row = Bounds::new(
                 point(bounds.origin.x, line_top(*line)),
-                size(layout.notes_width, LINE_HEIGHT),
+                size(layout.notes_width, line_height),
             );
             window.paint_quad(fill(row, theme.brand.opacity(0.05 + 0.27 * heat)));
             if hovered_note.is_some() && *note == hovered_note {
@@ -1515,7 +1534,7 @@ fn paint(
                 shaped
                     .paint(
                         point(bounds.origin.x + NOTE_PADDING, line_top(*line)),
-                        LINE_HEIGHT,
+                        line_height,
                         TextAlign::Left,
                         None,
                         window,
@@ -1538,7 +1557,7 @@ fn paint(
             number
                 .paint(
                     point(x, line_top(*line)),
-                    LINE_HEIGHT,
+                    line_height,
                     TextAlign::Left,
                     None,
                     window,

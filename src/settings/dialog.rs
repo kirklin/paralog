@@ -4,12 +4,14 @@ use gpui::{
     App, AppContext as _, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable,
     FontWeight, IntoElement, KeyContext, Render, SharedString, Task, Window, div, prelude::*, px,
 };
+use std::rc::Rc;
+
 use ui::{
-    ActiveTheme, Button, CheckState, Checkbox, Icon, IconName, InputField, Radio, TextInput,
-    TextInputEvent, ThemeMode,
+    Accent, ActiveTheme, Appearance, Button, CODE_FONT_SIZES, CheckState, Checkbox, CodeTheme,
+    Icon, IconName, InputField, Look, Radio, TextInput, TextInputEvent, ThemeMode,
 };
 
-use super::UpdateMethod;
+use super::{UpdateMethod, appearance};
 use crate::branches::dialogs::ConfirmDialog;
 use crate::i18n::{Locale, fill, t};
 
@@ -17,16 +19,23 @@ use crate::i18n::{Locale, fill, t};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Category {
     Appearance,
+    Code,
     System,
     Git,
 }
 
 impl Category {
-    const ALL: [Category; 3] = [Category::Appearance, Category::System, Category::Git];
+    const ALL: [Category; 4] = [
+        Category::Appearance,
+        Category::Code,
+        Category::System,
+        Category::Git,
+    ];
 
     fn label(self) -> &'static str {
         match self {
             Category::Appearance => t().appearance,
+            Category::Code => t().code_settings,
             Category::System => t().system_settings,
             Category::Git => t().git_settings,
         }
@@ -35,6 +44,7 @@ impl Category {
     fn id(self) -> &'static str {
         match self {
             Category::Appearance => "appearance",
+            Category::Code => "code",
             Category::System => "system",
             Category::Git => "git",
         }
@@ -63,6 +73,9 @@ pub struct SettingsDialog {
     project: Option<PathBuf>,
     category: Category,
     theme: ThemeMode,
+    accent: Accent,
+    code_theme: CodeTheme,
+    code_font_size: f32,
     language: Option<Locale>,
     reopen_projects: bool,
     git: Entity<TextInput>,
@@ -108,6 +121,9 @@ impl SettingsDialog {
             project,
             category: Category::Appearance,
             theme: settings.theme,
+            accent: settings.accent,
+            code_theme: settings.code_theme,
+            code_font_size: settings.code_font_size,
             language: settings.language,
             reopen_projects: settings.reopen_projects,
             git,
@@ -131,6 +147,22 @@ impl SettingsDialog {
 
     pub fn set_theme(&mut self, theme: ThemeMode, cx: &mut Context<Self>) {
         self.theme = theme;
+        cx.notify();
+    }
+
+    pub fn set_accent(&mut self, accent: Accent, cx: &mut Context<Self>) {
+        self.accent = accent;
+        cx.notify();
+    }
+
+    pub fn set_code_theme(&mut self, code_theme: CodeTheme, cx: &mut Context<Self>) {
+        self.code_theme = code_theme;
+        cx.notify();
+    }
+
+    /// Draws code at `size`, kept within the sizes code can be drawn at.
+    pub fn set_code_font_size(&mut self, size: f32, cx: &mut Context<Self>) {
+        self.code_font_size = size.clamp(*CODE_FONT_SIZES.start(), *CODE_FONT_SIZES.end());
         cx.notify();
     }
 
@@ -195,6 +227,9 @@ impl SettingsDialog {
             .and_then(|root| settings.project(root))
             .and_then(|state| state.update);
         self.theme != settings.theme
+            || self.accent != settings.accent
+            || self.code_theme != settings.code_theme
+            || self.code_font_size != settings.code_font_size
             || self.language != settings.language
             || self.reopen_projects != settings.reopen_projects
             || self.git_path(cx) != settings.git
@@ -215,11 +250,16 @@ impl SettingsDialog {
         }
         let language_changed = super::get(cx).language != self.language;
         let theme = self.theme;
+        let (accent, code_theme, code_font_size) =
+            (self.accent, self.code_theme, self.code_font_size);
         let language = self.language;
         let reopen = self.reopen_projects;
         let program = git.clone();
         super::update(cx, move |settings| {
             settings.theme = theme;
+            settings.accent = accent;
+            settings.code_theme = code_theme;
+            settings.code_font_size = code_font_size;
             settings.language = language;
             settings.reopen_projects = reopen;
             settings.git = program;
@@ -240,7 +280,81 @@ impl SettingsDialog {
         }
     }
 
-    fn render_appearance(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    /// The look the choices in the dialog make, in `window`.
+    fn look(&self, window: &Window) -> Look {
+        Look {
+            appearance: Appearance::resolve(self.theme, window.appearance()),
+            accent: self.accent,
+            code_theme: self.code_theme,
+            code_font_size: self.code_font_size,
+        }
+    }
+
+    fn render_code(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let theme = cx.theme().clone();
+        let entity = cx.entity().downgrade();
+        let (pick_theme, pick_size) = (entity.clone(), entity);
+        let row = |label: &'static str| {
+            div().flex().items_center().gap(px(12.)).child(
+                div()
+                    .w(px(36.))
+                    .text_color(theme.text_secondary)
+                    .child(label),
+            )
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .child(
+                row(t().code_font).child(
+                    div()
+                        .font_family(theme.mono_font.clone())
+                        .child(ui::CODE_FONT),
+                ),
+            )
+            .child(row(t().code_font_size).child(appearance::font_size_stepper(
+                "settings-code-size",
+                self.code_font_size,
+                &theme,
+                Rc::new(move |size, _, cx| {
+                    pick_size
+                        .update(cx, |this, cx| this.set_code_font_size(size, cx))
+                        .ok();
+                }),
+            )))
+            .child(div().h(px(2.)))
+            .child(section_title(t().code_theme))
+            .child(appearance::code_theme_picker(
+                "settings-code-theme",
+                self.code_theme,
+                Rc::new(move |code_theme, _, cx| {
+                    pick_theme
+                        .update(cx, |this, cx| this.set_code_theme(code_theme, cx))
+                        .ok();
+                }),
+            ))
+            .child(appearance::code_preview(self.look(window), &theme))
+    }
+
+    fn render_appearance(
+        &self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let theme = cx.theme().clone();
+        let entity = cx.entity().downgrade();
+        let accents = appearance::accent_picker(
+            "settings-accent",
+            self.accent,
+            self.look(window).appearance,
+            &theme,
+            Rc::new(move |accent, _, cx| {
+                entity
+                    .update(cx, |this, cx| this.set_accent(accent, cx))
+                    .ok();
+            }),
+        );
         let theme_choice = |id: &'static str, label: &'static str, mode: ThemeMode| {
             Radio::new(id, self.theme == mode)
                 .label(label)
@@ -276,6 +390,9 @@ impl SettingsDialog {
                         ThemeMode::Dark,
                     )),
             )
+            .child(div().h(px(6.)))
+            .child(section_title(t().accent_color))
+            .child(accents)
             .child(div().h(px(6.)))
             .child(section_title(t().language))
             .child(
@@ -443,7 +560,7 @@ fn hint(text: &'static str, cx: &App) -> impl IntoElement {
 }
 
 impl Render for SettingsDialog {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
         let mut context = KeyContext::default();
         context.add("Dialog");
@@ -469,7 +586,8 @@ impl Render for SettingsDialog {
                 .on_click(cx.listener(move |this, _, _, cx| this.select(category, cx)))
         });
         let content = match self.category {
-            Category::Appearance => self.render_appearance(cx).into_any_element(),
+            Category::Appearance => self.render_appearance(window, cx).into_any_element(),
+            Category::Code => self.render_code(window, cx).into_any_element(),
             Category::System => self.render_system(cx).into_any_element(),
             Category::Git => self.render_git(cx).into_any_element(),
         };
@@ -482,7 +600,7 @@ impl Render for SettingsDialog {
             .child(
                 div()
                     .flex()
-                    .h(px(320.))
+                    .h(px(340.))
                     .px(px(20.))
                     .pt(px(4.))
                     .gap(px(16.))
@@ -498,8 +616,11 @@ impl Render for SettingsDialog {
                     .child(div().w(px(1.)).h_full().bg(theme.border))
                     .child(
                         div()
+                            .id("settings-content")
                             .flex_1()
                             .min_w_0()
+                            .h_full()
+                            .overflow_y_scroll()
                             .flex()
                             .flex_col()
                             .gap(px(12.))

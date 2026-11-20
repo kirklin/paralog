@@ -1,12 +1,12 @@
 mod support;
 
 use gpui::{
-    Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, Pixels, Point, TestAppContext, TextRun,
-    VisualTestContext, point, px,
+    Entity, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, Pixels, Point, TestAppContext,
+    TextRun, VisualTestContext, point, px,
 };
-use paralog::diff::paint::{DiffMode, FONT_SIZE, LINE_HEIGHT};
+use paralog::diff::paint::DiffMode;
 use paralog::diff::selection::Pane;
-use paralog::diff::{DiffRequest, Source};
+use paralog::diff::{DiffRequest, DiffView, Source};
 use paralog::workspace::Workspace;
 use support::{Fixture, GO_SERVICE_PATH, open_workspace, wait};
 use ui::ActiveTheme as _;
@@ -145,7 +145,7 @@ fn character_width(cx: &mut VisualTestContext) -> Pixels {
         };
         window
             .text_system()
-            .shape_line("m".into(), FONT_SIZE, &[run], None)
+            .shape_line("m".into(), cx.theme().code_font_size, &[run], None)
             .width
     })
 }
@@ -179,13 +179,17 @@ fn copied(cx: &mut VisualTestContext) -> String {
         .expect("the selection is copied")
 }
 
-#[gpui::test]
-fn selects_text_with_the_mouse_and_copies_it(cx: &mut TestAppContext) {
+/// A file whose second line changed and that gained a third, committed with two lines.
+fn notes() -> Fixture {
     let fixture = Fixture::empty();
     fixture.commit("notes.txt", "first", "docs: start the notes");
     fixture.commit("notes.txt", "second", "docs: add a line");
     fixture.write("notes.txt", "first\nsecond changed\nthird\n");
-    let (workspace, cx) = open_workspace(&fixture, cx);
+    fixture
+}
+
+/// Compares `notes.txt` in the working tree with `HEAD`.
+fn open_notes_diff(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) -> Entity<DiffView> {
     workspace.update_in(cx, |workspace, window, cx| {
         workspace.open_diff(
             vec![DiffRequest {
@@ -207,6 +211,40 @@ fn selects_text_with_the_mouse_and_copies_it(cx: &mut TestAppContext) {
         diff.read_with(cx, |diff, _| diff.text_diff().is_some())
     });
     cx.run_until_parked();
+    diff
+}
+
+#[gpui::test]
+fn selects_text_at_a_larger_code_size(cx: &mut TestAppContext) {
+    let fixture = notes();
+    let (workspace, cx) = open_workspace(&fixture, cx);
+    cx.update(|_, cx| paralog::settings::update(cx, |settings| settings.code_font_size = 18.));
+    cx.run_until_parked();
+    let line = cx.update(|_, cx| cx.theme().code_line_height);
+    assert_eq!(line, px(28.));
+    let diff = open_notes_diff(&workspace, cx);
+    let width = character_width(cx);
+    let bounds = diff.read_with(cx, |diff, _| diff.body_bounds());
+    let new_left = diff
+        .update_in(cx, |diff, window, cx| diff.text_left(Pane::New, window, cx))
+        .unwrap();
+    let at = |column: f32, row: u32| {
+        point(
+            new_left + width * column,
+            bounds.top() + line * row as f32 + line / 2.,
+        )
+    };
+    press(at(9.5, 1), 2, Modifiers::none(), cx);
+    assert_eq!(copied(cx), "changed");
+    press(at(3.2, 2), 3, Modifiers::none(), cx);
+    assert_eq!(copied(cx), "third");
+}
+
+#[gpui::test]
+fn selects_text_with_the_mouse_and_copies_it(cx: &mut TestAppContext) {
+    let fixture = notes();
+    let (workspace, cx) = open_workspace(&fixture, cx);
+    let diff = open_notes_diff(&workspace, cx);
     let width = character_width(cx);
     let bounds = diff.read_with(cx, |diff, _| diff.body_bounds());
     let left_of = |pane: Pane, cx: &mut VisualTestContext| {
@@ -214,7 +252,8 @@ fn selects_text_with_the_mouse_and_copies_it(cx: &mut TestAppContext) {
             .unwrap()
     };
     let (old_left, new_left) = (left_of(Pane::Old, cx), left_of(Pane::New, cx));
-    let row = |row: u32| bounds.top() + LINE_HEIGHT * row as f32 + LINE_HEIGHT / 2.;
+    let line = cx.update(|_, cx| cx.theme().code_line_height);
+    let row = |row: u32| bounds.top() + line * row as f32 + line / 2.;
     let at = |left: Pixels, column: f32, line: u32| point(left + width * column, row(line));
     let middle = bounds.left() + bounds.size.width / 2.;
 

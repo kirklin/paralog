@@ -1,5 +1,6 @@
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
@@ -26,7 +27,7 @@ use crate::menus::{CloseWindow, Find};
 use crate::project::NoRepository;
 use crate::remote::dialogs::CredentialsDialog;
 use crate::settings::dialog::{SettingsApplied, SettingsDialog, restart_question};
-use crate::settings::{self, SettingsStore};
+use crate::settings::{self, SettingsStore, appearance};
 use crate::windows::OpenSettings;
 
 const ROW_HEIGHT: Pixels = px(54.);
@@ -1082,9 +1083,10 @@ impl Welcome {
             .into_any_element()
     }
 
-    fn render_customize(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_customize(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme().clone();
         let settings = settings::get(cx);
+        let look = settings.look(window.appearance());
         let current_theme = settings.theme;
         let current_language = settings.language;
         let restart_needed = current_language.unwrap_or_else(i18n::system_locale) != i18n::locale();
@@ -1106,13 +1108,36 @@ impl Welcome {
                 .font_weight(FontWeight::SEMIBOLD)
                 .child(title)
         };
+        let accents = appearance::accent_picker(
+            "welcome-accent",
+            look.accent,
+            look.appearance,
+            &theme,
+            Rc::new(|accent, _, cx| settings::update(cx, |settings| settings.accent = accent)),
+        );
+        let code_themes = appearance::code_theme_picker(
+            "welcome-code-theme",
+            look.code_theme,
+            Rc::new(|code_theme, _, cx| {
+                settings::update(cx, |settings| settings.code_theme = code_theme)
+            }),
+        );
+        let sizes = appearance::font_size_stepper(
+            "welcome-code-size",
+            look.code_font_size,
+            &theme,
+            Rc::new(|size, _, cx| settings::update(cx, |settings| settings.code_font_size = size)),
+        );
         div()
+            .id("welcome-customize")
             .size_full()
+            .overflow_y_scroll()
             .flex()
             .flex_col()
             .items_start()
             .gap(px(12.))
             .px(px(28.))
+            .pb(px(28.))
             .child(
                 ui::title_bar_space()
                     .w_full()
@@ -1142,6 +1167,23 @@ impl Welcome {
                         ThemeMode::Dark,
                     )),
             )
+            .child(section(t().accent_color))
+            .child(accents)
+            .child(section(t().code_theme))
+            .child(code_themes)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(12.))
+                    .child(
+                        div()
+                            .text_color(theme.text_secondary)
+                            .child(t().code_font_size),
+                    )
+                    .child(sizes),
+            )
+            .child(div().w_full().child(appearance::code_preview(look, &theme)))
             .child(section(t().language))
             .child(
                 div()
@@ -1202,7 +1244,7 @@ impl Render for Welcome {
         let sidebar = self.render_sidebar(cx);
         let content = match self.page {
             Page::Projects => self.render_projects(window, cx),
-            Page::Customize => self.render_customize(cx),
+            Page::Customize => self.render_customize(window, cx),
         };
         div()
             .id("welcome")

@@ -4,6 +4,7 @@ mod checkbox;
 mod icon;
 mod input_field;
 mod label;
+mod look;
 mod menu;
 mod modal;
 mod picker;
@@ -27,6 +28,7 @@ pub use checkbox::*;
 pub use icon::*;
 pub use input_field::*;
 pub use label::*;
+pub use look::*;
 pub use menu::*;
 pub use modal::*;
 pub use picker::*;
@@ -56,10 +58,10 @@ pub fn init(cx: &mut App) {
     actions::bind_keys(cx);
 }
 
-/// Switches the palette, redrawing every window.
-pub fn set_appearance(appearance: Appearance, cx: &mut App) {
-    if cx.theme().appearance != appearance {
-        cx.set_global(Theme::for_appearance(appearance));
+/// Switches to the palette of `look`, redrawing every window.
+pub fn set_look(look: Look, cx: &mut App) {
+    if cx.theme().look != look {
+        cx.set_global(Theme::new(look));
         cx.refresh_windows();
     }
 }

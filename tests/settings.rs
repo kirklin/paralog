@@ -2,7 +2,7 @@ mod support;
 
 use std::path::PathBuf;
 
-use gpui::{Entity, TestAppContext, VisualTestContext};
+use gpui::{Entity, TestAppContext, VisualTestContext, px};
 use paralog::branches::dialogs::ConfirmDialog;
 use paralog::changes::LeftTab;
 use paralog::i18n::Locale;
@@ -12,7 +12,7 @@ use paralog::settings::dialog::{Category, GitCheck, SettingsDialog};
 use paralog::settings::{QUIET_TIME, Settings, SettingsStore, UpdateMethod};
 use paralog::workspace::Workspace;
 use support::{Fixture, click, open_workspace, settle, wait};
-use ui::{ActiveTheme as _, Appearance, Menu, ThemeMode};
+use ui::{Accent, ActiveTheme as _, Appearance, CodeTheme, Menu, ThemeMode};
 use vcs::graph::SortMode;
 
 /// A repository with one commit, a branch beside `main` and a change to `notes.txt`.
@@ -219,6 +219,62 @@ fn the_settings_apply_the_theme_and_check_the_git_program(cx: &mut TestAppContex
     assert_eq!(written(&fixture).git, Some(git.clone()));
     assert_eq!(vcs::command::program(), git);
     vcs::command::set_program(None);
+}
+
+#[gpui::test]
+fn the_settings_pick_the_main_color_and_how_code_looks(cx: &mut TestAppContext) {
+    let fixture = changed();
+    let (workspace, cx) = open_workspace(&fixture, cx);
+    let standard = cx.update(|_, cx| cx.theme().clone());
+    assert_eq!(standard.mono_font.as_ref(), "Kirk Mono");
+    assert_eq!(standard.code_font_size, px(13.));
+
+    cx.simulate_keystrokes("cmd-,");
+    assert!(
+        modal::<SettingsDialog>(&workspace, cx).is_some(),
+        "the settings open"
+    );
+    click("settings-accent-1", cx);
+    click("button-settings-cancel", cx);
+    assert_eq!(
+        written(&fixture).accent,
+        Accent::Ink,
+        "cancelling keeps the color"
+    );
+    assert_eq!(cx.update(|_, cx| cx.theme().primary), standard.primary);
+
+    cx.simulate_keystrokes("cmd-,");
+    let dialog = modal::<SettingsDialog>(&workspace, cx).expect("the settings open again");
+    click("settings-accent-2", cx);
+    click("settings-category-code", cx);
+    click("radio-settings-code-theme-3", cx);
+    click("button-settings-code-size-larger", cx);
+    click("button-settings-code-size-larger", cx);
+    assert!(cx.update(|_, cx| dialog.read(cx).is_changed(cx)));
+    click("button-settings-apply", cx);
+
+    let settings = written(&fixture);
+    assert_eq!(
+        (
+            settings.accent,
+            settings.code_theme,
+            settings.code_font_size
+        ),
+        (Accent::Purple, CodeTheme::Solarized, 15.)
+    );
+    let theme = cx.update(|_, cx| cx.theme().clone());
+    let solarized = CodeTheme::Solarized.palette(theme.appearance);
+    assert_eq!(theme.look.accent, Accent::Purple);
+    assert_ne!(
+        theme.primary, standard.primary,
+        "the main buttons take the color"
+    );
+    assert_eq!(theme.accent, theme.primary);
+    assert_eq!(theme.code_background, solarized.background);
+    assert_eq!(theme.syntax, solarized.syntax);
+    assert_eq!(theme.code_font_size, px(15.));
+    assert_eq!(theme.code_line_height, px(23.));
+    assert_eq!(theme.panel, standard.panel, "the rest of the window stays");
 }
 
 #[gpui::test]

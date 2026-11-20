@@ -15,8 +15,6 @@ use crate::i18n::{fill, t};
 use crate::project::{Project, ProjectEvent};
 use crate::text_selection::{Place, TextSelection, word_at};
 
-const ROW_HEIGHT: Pixels = px(20.);
-const FONT_SIZE: Pixels = px(12.);
 /// The space above the first line and below the last.
 const LIST_PADDING: Pixels = px(6.);
 
@@ -297,7 +295,10 @@ impl ConsoleView {
         let handle = self.scroll_handle();
         let bounds = handle.bounds();
         let scrolled = handle.offset();
-        let row = ((position.y - bounds.top() - LIST_PADDING - scrolled.y) / ROW_HEIGHT).floor();
+        let theme = cx.theme();
+        let row = ((position.y - bounds.top() - LIST_PADDING - scrolled.y)
+            / theme.code_line_height)
+            .floor();
         let row = if row < 0. {
             return dragging.then(|| Place::new(0, 0));
         } else if row as usize > last {
@@ -314,7 +315,7 @@ impl ConsoleView {
             let runs = shown.runs(None, cx.theme());
             window
                 .text_system()
-                .shape_line(shown.text.into(), FONT_SIZE, &runs, None)
+                .shape_line(shown.text.into(), theme.code_font_size, &runs, None)
                 .closest_index_for_x(x)
         };
         Some(Place::new(row as u32, offset))
@@ -411,21 +412,21 @@ impl ConsoleView {
 
     fn render_line(&self, row: usize, theme: &Theme, cx: &App) -> AnyElement {
         let Some(shown) = self.shown(row, cx) else {
-            return div().h(ROW_HEIGHT).into_any_element();
+            return div().h(theme.code_line_height).into_any_element();
         };
         let selected = self
             .selection
             .and_then(|selection| selection.covers(row as u32, shown.text.len()));
         let runs = shown.runs(selected, theme);
         div()
-            .h(ROW_HEIGHT)
+            .h(theme.code_line_height)
             .pl(shown.indent)
             .pr(px(16.))
             .flex()
             .items_center()
             .whitespace_nowrap()
             .font_family(theme.mono_font.clone())
-            .text_size(FONT_SIZE)
+            .text_size(theme.code_font_size)
             .child(StyledText::new(shown.text).with_runs(runs))
             .into_any_element()
     }

@@ -201,7 +201,8 @@ fn selects_lines_with_the_mouse_and_copies_them(cx: &mut TestAppContext) {
     click("button-tab-console", cx);
     let console = workspace.read_with(cx, |workspace, _| workspace.console().clone());
     let bounds = console.read_with(cx, |console, _| console.scroll_handle().bounds());
-    let row = |row: u32| bounds.top() + px(6.) + px(20.) * row as f32 + px(10.);
+    let (line, size) = cx.update(|_, cx| (cx.theme().code_line_height, cx.theme().code_font_size));
+    let row = |row: u32| bounds.top() + px(6.) + line * row as f32 + line / 2.;
 
     cx.dispatch_action(ui::SelectAll);
     let all = copied(cx);
@@ -228,7 +229,7 @@ fn selects_lines_with_the_mouse_and_copies_them(cx: &mut TestAppContext) {
         };
         window
             .text_system()
-            .shape_line("m".into(), px(12.), &[run], None)
+            .shape_line("m".into(), size, &[run], None)
             .width
     });
     let column = lines[1].find("second").unwrap() as f32 + 2.5;

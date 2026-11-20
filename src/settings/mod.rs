@@ -1,3 +1,4 @@
+pub mod appearance;
 pub mod dialog;
 
 use std::path::{Path, PathBuf};
@@ -8,7 +9,7 @@ use gpui::{
     App, BorrowAppContext as _, Bounds, Global, Pixels, Task, Window, WindowBounds, point, px, size,
 };
 use serde::{Deserialize, Serialize};
-use ui::{Appearance, ThemeMode};
+use ui::{Accent, Appearance, CodeTheme, DEFAULT_CODE_FONT_SIZE, Look, ThemeMode};
 use vcs::graph::SortMode;
 
 use crate::changes::LeftTab;
@@ -28,6 +29,12 @@ pub const QUIET_TIME: Duration = Duration::from_millis(500);
 #[serde(default)]
 pub struct Settings {
     pub theme: ThemeMode,
+    /// The main color of the interface.
+    pub accent: Accent,
+    /// The colors source code is drawn in.
+    pub code_theme: CodeTheme,
+    /// The size source code is drawn at.
+    pub code_font_size: f32,
     /// The language of the interface; the system's when unset.
     pub language: Option<Locale>,
     /// The Git program; `git` from the search path when unset.
@@ -49,6 +56,9 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             theme: ThemeMode::System,
+            accent: Accent::default(),
+            code_theme: CodeTheme::default(),
+            code_font_size: DEFAULT_CODE_FONT_SIZE,
             language: None,
             git: None,
             reopen_projects: true,
@@ -393,8 +403,20 @@ pub fn update_project_soon(cx: &mut App, root: &Path, change: impl FnOnce(&mut P
 
 /// Paints `window` in the palette the settings ask for.
 pub fn apply_theme(window: &Window, cx: &mut App) {
-    let theme = get(cx).theme;
-    ui::set_appearance(Appearance::resolve(theme, window.appearance()), cx);
+    let look = get(cx).look(window.appearance());
+    ui::set_look(look, cx);
+}
+
+impl Settings {
+    /// The look the settings ask for, in a window of `appearance`.
+    pub fn look(&self, appearance: gpui::WindowAppearance) -> Look {
+        Look {
+            appearance: Appearance::resolve(self.theme, appearance),
+            accent: self.accent,
+            code_theme: self.code_theme,
+            code_font_size: self.code_font_size,
+        }
+    }
 }
 
 /// The time now, in seconds since 1970.

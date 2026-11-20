@@ -14,9 +14,7 @@ use vcs::diff::{DiffOptions, Whitespace};
 use super::model::{
     self, DiffContent, DiffLayout, DiffRequest, Segment, Source, TextDiff, UnifiedRow, unified_rows,
 };
-use super::paint::{
-    self, CONTROLS_WIDTH, DiffMode, HunkControls, LINE_HEIGHT, PaintInput, SelectEvent,
-};
+use super::paint::{self, CONTROLS_WIDTH, DiffMode, HunkControls, PaintInput, SelectEvent};
 use super::selection::{DiffSelection, Pane, Rows};
 use crate::changes::model::{FileKey, Inclusion, LocalChanges, LocalChangesEvent};
 use crate::i18n::{fill, t};
@@ -441,7 +439,8 @@ impl DiffView {
         };
         self.current = Some(hunk);
         let viewport = self.scroll.bounds().size.height;
-        let target = (LINE_HEIGHT * row as f32 - viewport / 3.).max(px(0.));
+        let line = cx.theme().code_line_height;
+        let target = (line * row as f32 - viewport / 3.).max(px(0.));
         let offset = self.scroll.offset();
         self.scroll.set_offset(point(offset.x, -target));
         cx.notify();
@@ -879,7 +878,8 @@ impl DiffView {
         };
         let controls = self.controls(cx);
         let viewport_width = self.scroll.bounds().size.width;
-        let mut content = paint::content_size(rows, longest, viewport_width);
+        let mut content =
+            paint::content_size(rows, longest, viewport_width, paint::Metrics::of(&theme));
         if controls.is_some() && self.mode == DiffMode::Unified {
             content.width += CONTROLS_WIDTH;
         }

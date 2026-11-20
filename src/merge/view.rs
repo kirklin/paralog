@@ -12,7 +12,7 @@ use ui::{ActiveTheme, Button, IconName, Theme};
 use super::{
     MergeChange, SideState, Versions, applied_text, follow_edit, settle, start, take_whole,
 };
-use crate::diff::paint::{FONT_SIZE, LINE_HEIGHT, band, expand_tabs, paint_icon, styled_runs};
+use crate::diff::paint::{band, expand_tabs, paint_icon, styled_runs};
 use crate::editor::{CodeEditor, CodeEditorEvent, LineMark};
 use crate::format::short_hash;
 use crate::i18n::{fill as fill_text, t};
@@ -534,8 +534,8 @@ fn result_scroll(ready: &Ready, cx: &App) -> Pixels {
 
 /// How far a side is scrolled down so that its lines sit beside the result's: the side's
 /// line beside the result's top line goes at the top.
-fn side_scroll(alignment: &Alignment, ours: bool, scroll: Pixels) -> Pixels {
-    alignment.side_line(ours, scroll / LINE_HEIGHT) * LINE_HEIGHT
+fn side_scroll(alignment: &Alignment, ours: bool, scroll: Pixels, line_height: Pixels) -> Pixels {
+    alignment.side_line(ours, scroll / line_height) * line_height
 }
 
 struct SideLayout {
@@ -543,9 +543,16 @@ struct SideLayout {
     hitbox: Hitbox,
     view: WeakEntity<MergeView>,
     background: Hsla,
+    line_height: Pixels,
 }
 
-fn number_line(number: usize, font: &Font, color: Hsla, window: &Window) -> ShapedLine {
+fn number_line(
+    number: usize,
+    font: &Font,
+    font_size: Pixels,
+    color: Hsla,
+    window: &Window,
+) -> ShapedLine {
     let label: SharedString = number.to_string().into();
     let run = TextRun {
         len: label.len(),
@@ -557,7 +564,7 @@ fn number_line(number: usize, font: &Font, color: Hsla, window: &Window) -> Shap
     };
     window
         .text_system()
-        .shape_line(label, FONT_SIZE, &[run], None)
+        .shape_line(label, font_size, &[run], None)
 }
 
 fn prepaint_side(
@@ -574,15 +581,16 @@ fn prepaint_side(
     };
     let theme = cx.theme().clone();
     let font = gpui::font(theme.mono_font.clone());
+    let line_height = theme.code_line_height;
     let side = if ours { &ready.ours } else { &ready.theirs };
     let alignment = Alignment::of(ready, cx);
-    let top = side_scroll(&alignment, ours, result_scroll(ready, cx));
-    let first = (top / LINE_HEIGHT).floor().max(0.) as usize;
+    let top = side_scroll(&alignment, ours, result_scroll(ready, cx), line_height);
+    let first = (top / line_height).floor().max(0.) as usize;
     let last =
-        (((top + bounds.size.height) / LINE_HEIGHT).ceil().max(0.) as usize).min(side.lines.len());
+        (((top + bounds.size.height) / line_height).ceil().max(0.) as usize).min(side.lines.len());
     let mut lines = Vec::new();
     for line in first..last {
-        let y = LINE_HEIGHT * line as f32 - top;
+        let y = line_height * line as f32 - top;
         let background = ready.changes.iter().find_map(|change| {
             let range = if ours {
                 &change.change.ours
@@ -609,11 +617,17 @@ fn prepaint_side(
         );
         let shaped = window.text_system().shape_line(
             expanded.display.clone().into(),
-            FONT_SIZE,
+            theme.code_font_size,
             &runs,
             None,
         );
-        let number = number_line(line + 1, &font, theme.text_muted, window);
+        let number = number_line(
+            line + 1,
+            &font,
+            theme.code_font_size,
+            theme.line_number,
+            window,
+        );
         lines.push((y, background, shaped, number));
     }
     let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
@@ -621,7 +635,8 @@ fn prepaint_side(
         lines,
         hitbox,
         view: view.clone(),
-        background: theme.panel,
+        background: theme.code_background,
+        line_height,
     })
 }
 
@@ -643,7 +658,7 @@ fn paint_side(
                 window.paint_quad(fill(
                     Bounds::new(
                         point(bounds.origin.x, top),
-                        size(bounds.size.width, LINE_HEIGHT),
+                        size(bounds.size.width, layout.line_height),
                     ),
                     *background,
                 ));
@@ -651,7 +666,7 @@ fn paint_side(
             number
                 .paint(
                     point(bounds.origin.x + gutter - px(10.) - number.width(), top),
-                    LINE_HEIGHT,
+                    layout.line_height,
                     TextAlign::Left,
                     None,
                     window,
@@ -661,7 +676,7 @@ fn paint_side(
             shaped
                 .paint(
                     point(bounds.origin.x + gutter + px(6.), top),
-                    LINE_HEIGHT,
+                    layout.line_height,
                     TextAlign::Left,
                     None,
                     window,
@@ -693,11 +708,12 @@ fn scroll_result(
         return;
     };
     let editor = ready.editor.clone();
-    let delta = event.delta.pixel_delta(LINE_HEIGHT);
+    let line_height = cx.theme().code_line_height;
+    let delta = event.delta.pixel_delta(line_height);
     editor.update(cx, |editor, cx| {
         let scroll = editor.scroll_handle();
         let offset = scroll.offset();
-        let max = LINE_HEIGHT * editor.line_count() as f32;
+        let max = line_height * editor.line_count() as f32;
         let y = (offset.y + delta.y).clamp(-max, px(0.));
         scroll.set_offset(point(offset.x, y));
         cx.notify();
@@ -737,9 +753,10 @@ fn prepaint_divider(
         return None;
     };
     let theme = cx.theme().clone();
+    let line_height = theme.code_line_height;
     let alignment = Alignment::of(ready, cx);
     let scroll = result_scroll(ready, cx);
-    let side_top = side_scroll(&alignment, ours, scroll);
+    let side_top = side_scroll(&alignment, ours, scroll, line_height);
     let top = bounds.origin.y;
     let mut bands = Vec::new();
     let mut buttons = Vec::new();
@@ -756,12 +773,12 @@ fn prepaint_divider(
             continue;
         }
         let side_span = (
-            top + LINE_HEIGHT * side.start as f32 - side_top,
-            top + LINE_HEIGHT * side.end as f32 - side_top,
+            top + line_height * side.start as f32 - side_top,
+            top + line_height * side.end as f32 - side_top,
         );
         let result_span = (
-            top + LINE_HEIGHT * result.start as f32 - scroll,
-            top + LINE_HEIGHT * result.end as f32 - scroll,
+            top + line_height * result.start as f32 - scroll,
+            top + line_height * result.end as f32 - scroll,
         );
         if side_span.1.max(result_span.1) < top || side_span.0.min(result_span.0) > bounds.bottom()
         {

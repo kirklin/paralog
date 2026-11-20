@@ -63,8 +63,8 @@ impl Annotation {
         self.commits.get(commit as usize)
     }
 
-    /// The notes beside the lines: the date and author of each line's commit, warmer for
-    /// newer commits.
+    /// The notes beside the lines: the date and author of each line's commit, tinted more
+    /// strongly for newer commits.
     fn notes(&self) -> Notes {
         let oldest = self.commits.iter().map(|commit| commit.time).min();
         let newest = self.commits.iter().map(|commit| commit.time).max();

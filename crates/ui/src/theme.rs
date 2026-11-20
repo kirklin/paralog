@@ -1,5 +1,7 @@
 use gpui::{App, BoxShadow, Global, Hsla, Pixels, SharedString, WindowAppearance, point, px, rgb};
 
+use crate::look::{CODE_FONT, CodeTheme, DEFAULT_CODE_FONT_SIZE, Look, code_line_height};
+
 /// Which palette the user asked for. `System` follows the window appearance.
 #[derive(
     Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
@@ -37,7 +39,7 @@ impl Appearance {
 }
 
 /// Colors for source code.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct SyntaxColors {
     pub comment: Hsla,
     pub string: Hsla,
@@ -71,6 +73,8 @@ pub struct LabelColors {
 #[derive(Clone, Debug)]
 pub struct Theme {
     pub appearance: Appearance,
+    /// What the palette was made from.
+    pub look: Look,
 
     /// Behind everything, around the panels.
     pub page: Hsla,
@@ -122,6 +126,8 @@ pub struct Theme {
     pub git_ignored: Hsla,
 
     pub code_background: Hsla,
+    /// Code that no kind of code colors.
+    pub code_foreground: Hsla,
     pub line_number: Hsla,
     pub line_number_active: Hsla,
     pub diff_added: Hsla,
@@ -141,6 +147,8 @@ pub struct Theme {
 
     pub font: SharedString,
     pub mono_font: SharedString,
+    pub code_font_size: Pixels,
+    pub code_line_height: Pixels,
     pub radius: Pixels,
     pub radius_large: Pixels,
 }
@@ -161,8 +169,10 @@ fn hex_alpha(value: u32, alpha: f32) -> Hsla {
 impl Theme {
     pub fn light() -> Self {
         let ink = 0x0b0b0b;
+        let code = CodeTheme::Paralog.palette(Appearance::Light);
         Self {
             appearance: Appearance::Light,
+            look: Look::standard(Appearance::Light),
             page: hex(0xf9f9f7),
             panel: hex(0xffffff),
             popover: hex(0xffffff),
@@ -209,9 +219,10 @@ impl Theme {
             git_untracked: hex(0xb4562f),
             git_ignored: hex(0x898781),
 
-            code_background: hex(0xffffff),
-            line_number: hex(0x9a9892),
-            line_number_active: hex(0x52514e),
+            code_background: code.background,
+            code_foreground: code.foreground,
+            line_number: code.line_number,
+            line_number_active: code.line_number_active,
             diff_added: hex_alpha(0x18a46c, 0.13),
             diff_removed: hex_alpha(0xd52c36, 0.11),
             diff_added_word: hex_alpha(0x18a46c, 0.30),
@@ -219,28 +230,7 @@ impl Theme {
             diff_added_marker: hex(0x18a46c),
             diff_removed_marker: hex(0xd52c36),
             diff_modified_marker: hex(0x2a78d6),
-            syntax: SyntaxColors {
-                comment: hex(0x737373),
-                string: hex(0x199f43),
-                escape: hex(0x16a994),
-                regexp: hex(0x17a5af),
-                number: hex(0x1ca1c7),
-                constant: hex(0xd5a910),
-                keyword: hex(0xd32a61),
-                function: hex(0x693acf),
-                r#type: hex(0xa631be),
-                variable_builtin: hex(0xd5901c),
-                parameter: hex(0x636363),
-                property: hex(0xd47628),
-                namespace: hex(0xd5901c),
-                operator: hex(0x08a0c8),
-                punctuation: hex(0x737373),
-                tag: hex(0xd5512f),
-                attribute: hex(0x18a46c),
-                heading: hex(0xd5512f),
-                emphasis: hex(0xd5a910),
-                link: hex(0x693acf),
-            },
+            syntax: code.syntax,
 
             lanes: [
                 hex(BRAND),
@@ -270,15 +260,19 @@ impl Theme {
             },
 
             font: ".SystemUIFont".into(),
-            mono_font: "Kirk Mono".into(),
+            mono_font: CODE_FONT.into(),
+            code_font_size: px(DEFAULT_CODE_FONT_SIZE),
+            code_line_height: code_line_height(DEFAULT_CODE_FONT_SIZE),
             radius: px(6.),
             radius_large: px(12.),
         }
     }
 
     pub fn dark() -> Self {
+        let code = CodeTheme::Paralog.palette(Appearance::Dark);
         Self {
             appearance: Appearance::Dark,
+            look: Look::standard(Appearance::Dark),
             page: hex(0x0b0b0b),
             panel: hex(0x1a1a19),
             popover: hex(0x20201f),
@@ -325,9 +319,10 @@ impl Theme {
             git_untracked: hex(0xe0875a),
             git_ignored: hex(0x898781),
 
-            code_background: hex(0x141413),
-            line_number: hex(0x636360),
-            line_number_active: hex(0xa3a3a0),
+            code_background: code.background,
+            code_foreground: code.foreground,
+            line_number: code.line_number,
+            line_number_active: code.line_number_active,
             diff_added: hex_alpha(0x07c480, 0.11),
             diff_removed: hex_alpha(0xff2e3f, 0.11),
             diff_added_word: hex_alpha(0x07c480, 0.28),
@@ -335,28 +330,7 @@ impl Theme {
             diff_added_marker: hex(0x07c480),
             diff_removed_marker: hex(0xff2e3f),
             diff_modified_marker: hex(0x009fff),
-            syntax: SyntaxColors {
-                comment: hex(0x7a7a78),
-                string: hex(0x5ecc71),
-                escape: hex(0x68cdf2),
-                regexp: hex(0x08c0ef),
-                number: hex(0x68cdf2),
-                constant: hex(0xffd452),
-                keyword: hex(0xff678d),
-                function: hex(0x9d6afb),
-                r#type: hex(0xd568ea),
-                variable_builtin: hex(0xffab16),
-                parameter: hex(0xa3a3a3),
-                property: hex(0xffa359),
-                namespace: hex(0xffab16),
-                operator: hex(0x08c0ef),
-                punctuation: hex(0x8a8a88),
-                tag: hex(0xff855e),
-                attribute: hex(0x60d199),
-                heading: hex(0xff855e),
-                emphasis: hex(0xffd452),
-                link: hex(0x9d6afb),
-            },
+            syntax: code.syntax,
 
             lanes: [
                 hex(BRAND),
@@ -386,7 +360,9 @@ impl Theme {
             },
 
             font: ".SystemUIFont".into(),
-            mono_font: "Kirk Mono".into(),
+            mono_font: CODE_FONT.into(),
+            code_font_size: px(DEFAULT_CODE_FONT_SIZE),
+            code_line_height: code_line_height(DEFAULT_CODE_FONT_SIZE),
             radius: px(6.),
             radius_large: px(12.),
         }
