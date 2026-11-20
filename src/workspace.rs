@@ -42,13 +42,17 @@ use crate::remote::askpass;
 use crate::remote::dialogs::{
     CredentialsDialog, PullDialog, PushRejectedDialog, UpdateChoice, UpdateProjectDialog,
 };
-use crate::remote::push::PushDialog;
+use crate::remote::push::{DefineRemote, PushDialog};
+use crate::remote::remotes::{RemoteRequested, RemotesDialog};
 use crate::settings::dialog::{SettingsApplied, SettingsDialog, restart_question};
 use crate::settings::{self, ProjectState, SavedWindow, SettingsStore, UpdateMethod};
 use crate::stash::StashCommand;
 use crate::stash::dialogs::{StashBranchDialog, StashDialog};
 use crate::stash::panel::{StashPanel, StashPanelEvent};
 use crate::windows::OpenSettings;
+use crate::worktrees::WorktreeCommand;
+use crate::worktrees::dialog::{NewWorktreeDialog, WorktreeChosen};
+use crate::worktrees::view::{WorktreesEvent, WorktreesView};
 
 pub const TITLE_BAR_HEIGHT: gpui::Pixels = px(40.);
 pub const COMMIT_PANEL_WIDTH: Pixels = px(320.);
@@ -84,6 +88,7 @@ pub fn bind_keys(cx: &mut App) {
 pub enum Tab {
     Log,
     Console,
+    Worktrees,
     /// Page number `n` of the open ones.
     Page(usize),
 }
@@ -139,6 +144,7 @@ pub struct Workspace {
     console: Entity<ConsoleView>,
     commit_panel: Entity<CommitPanel>,
     stash_panel: Entity<StashPanel>,
+    worktrees: Entity<WorktreesView>,
     /// What the left column shows: the changes to commit or the stashes.
     left_tab: LeftTab,
     commit_panel_open: bool,
@@ -168,6 +174,7 @@ impl Workspace {
         let console = cx.new(|cx| ConsoleView::new(project.clone(), cx));
         let commit_panel = cx.new(|cx| CommitPanel::new(project.clone(), window, cx));
         let stash_panel = cx.new(|cx| StashPanel::new(project.clone(), cx));
+        let worktrees = cx.new(|cx| WorktreesView::new(project.clone(), cx));
         let toasts = cx.new(|_| Toasts::new());
         let layout = settings::project(cx, project.read(cx).root()).layout;
         let subscriptions = vec![
@@ -218,6 +225,15 @@ impl Workspace {
                 },
             ),
             cx.subscribe_in(
+                &worktrees,
+                window,
+                |this, _, event: &WorktreesEvent, window, cx| match event {
+                    WorktreesEvent::Command(command) => {
+                        this.run_command(command.clone(), window, cx)
+                    }
+                },
+            ),
+            cx.subscribe_in(
                 &stash_panel,
                 window,
                 |this, _, event: &StashPanelEvent, window, cx| match event {
@@ -249,6 +265,7 @@ impl Workspace {
             console,
             commit_panel,
             stash_panel,
+            worktrees,
             left_tab: layout.left_tab,
             commit_panel_open: layout.commit_panel_open,
             commit_panel_width: px(layout.commit_panel_width),
@@ -290,6 +307,97 @@ impl Workspace {
 
     pub fn stash_panel(&self) -> &Entity<StashPanel> {
         &self.stash_panel
+    }
+
+    pub fn worktrees(&self) -> &Entity<WorktreesView> {
+        &self.worktrees
+    }
+
+    /// Does what a command about working trees asks: asks where to add one, asks before
+    /// removing one, opens one in a window of its own, or runs it.
+    pub fn run_worktree_command(
+        &mut self,
+        command: WorktreeCommand,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let project = self.project.clone();
+        match command {
+            WorktreeCommand::New { repo, branch } => {
+                let dialog =
+                    cx.new(|cx| NewWorktreeDialog::new(&project, repo, branch, window, cx));
+                let subscription = cx.subscribe_in(
+                    &dialog,
+                    window,
+                    |this, _, chosen: &WorktreeChosen, window, cx| {
+                        this.run_worktree_command(chosen.0.clone(), window, cx)
+                    },
+                );
+                self.popup = None;
+                self.modal = Some(
+                    Modal::open(dialog, |this: &mut Workspace| &mut this.modal, window, cx)
+                        .keep(subscription),
+                );
+                cx.notify();
+            }
+            WorktreeCommand::Remove {
+                repo,
+                path,
+                force,
+                confirmed: false,
+            } => {
+                let name = crate::worktrees::folder_name(&path);
+                let (title, detail) = if force {
+                    (
+                        fill(t().force_remove_worktree_title, &[("name", &name)]),
+                        t().force_remove_worktree_detail.to_owned(),
+                    )
+                } else {
+                    (
+                        fill(t().remove_worktree_title, &[("name", &name)]),
+                        fill(t().remove_worktree_detail, &[("path", &path.display())]),
+                    )
+                };
+                let command = WorktreeCommand::Remove {
+                    repo,
+                    path,
+                    force,
+                    confirmed: true,
+                };
+                let dialog = cx.new(|cx| {
+                    ConfirmDialog::new(
+                        title,
+                        detail,
+                        t().delete_files,
+                        move |_, cx| {
+                            project.update(cx, |project, cx| {
+                                project.run_operation(
+                                    command.title(),
+                                    move |context| crate::worktrees::run(context, command),
+                                    cx,
+                                );
+                            });
+                        },
+                        cx,
+                    )
+                });
+                self.open_modal(dialog, window, cx);
+            }
+            WorktreeCommand::Open { path } => {
+                if let Err(error) = crate::windows::open_project(&path, cx) {
+                    self.show_error(t().open_in_new_window, format!("{error:#}"), window, cx);
+                }
+            }
+            command => {
+                project.update(cx, |project, cx| {
+                    project.run_operation(
+                        command.title(),
+                        move |context| crate::worktrees::run(context, command),
+                        cx,
+                    );
+                });
+            }
+        }
     }
 
     pub fn left_tab(&self) -> LeftTab {
@@ -591,6 +699,7 @@ impl Workspace {
             Command::History(command) => self.run_history_command(command, window, cx),
             Command::Stash(command) => self.run_stash_command(command, window, cx),
             Command::File(command) => self.run_file_command(command, window, cx),
+            Command::Worktree(command) => self.run_worktree_command(command, window, cx),
         }
     }
 
@@ -842,7 +951,29 @@ impl Workspace {
                 };
                 let dialog =
                     cx.new(|cx| PushDialog::new(project, data, repos, branch, up_to, window, cx));
-                self.open_modal(dialog, window, cx);
+                let subscription = cx.subscribe_in(
+                    &dialog,
+                    window,
+                    |_, _, defined: &DefineRemote, window, cx| {
+                        let repo = defined.0;
+                        cx.defer_in(window, move |this, window, cx| {
+                            this.run_remote_command(
+                                RemoteCommand::ManageRemotes {
+                                    repo: Some(repo),
+                                    adding: true,
+                                },
+                                window,
+                                cx,
+                            )
+                        });
+                    },
+                );
+                self.popup = None;
+                self.modal = Some(
+                    Modal::open(dialog, |this: &mut Workspace| &mut this.modal, window, cx)
+                        .keep(subscription),
+                );
+                cx.notify();
             }
             RemoteCommand::ResolveRejected(pushes) => {
                 let elsewhere = crate::remote::operations::rejected_elsewhere(
@@ -859,6 +990,28 @@ impl Workspace {
             RemoteCommand::Pull { repos } => {
                 let dialog = cx.new(|cx| PullDialog::new(project, repos, cx));
                 self.open_modal(dialog, window, cx);
+            }
+            RemoteCommand::ManageRemotes { repo, adding } => {
+                let dialog = cx.new(|cx| {
+                    RemotesDialog::new(project.clone(), repo.unwrap_or(0), adding, window, cx)
+                });
+                let subscription =
+                    cx.subscribe(&dialog, move |_, _, requested: &RemoteRequested, cx| {
+                        let command = requested.0.clone();
+                        project.update(cx, |project, cx| {
+                            project.run_operation(
+                                command.title(),
+                                move |context| crate::remote::operations::run(context, command),
+                                cx,
+                            );
+                        });
+                    });
+                self.popup = None;
+                self.modal = Some(
+                    Modal::open(dialog, |this: &mut Workspace| &mut this.modal, window, cx)
+                        .keep(subscription),
+                );
+                cx.notify();
             }
             RemoteCommand::UpdateProject {
                 repos,
@@ -1004,7 +1157,7 @@ impl Workspace {
     fn active_page(&self) -> Option<&PageView> {
         match self.active_tab {
             Tab::Page(index) => Some(&self.pages.get(index)?.view),
-            Tab::Log | Tab::Console => None,
+            Tab::Log | Tab::Console | Tab::Worktrees => None,
         }
     }
 
@@ -1454,6 +1607,7 @@ impl Workspace {
         match tab {
             Tab::Log => window.focus(&self.log.focus_handle(cx), cx),
             Tab::Console => window.focus(&self.console.focus_handle(cx), cx),
+            Tab::Worktrees => window.focus(&self.worktrees.focus_handle(cx), cx),
             Tab::Page(index) => {
                 if let Some(page) = self.pages.get(index) {
                     window.focus(&page.view.focus_handle(cx), cx);
@@ -1690,6 +1844,15 @@ impl Workspace {
                     cx.listener(|this, _, window, cx| this.activate(Tab::Console, window, cx)),
                 )
                 .into_any_element(),
+            Button::new("tab-worktrees")
+                .ghost()
+                .small()
+                .label(t().worktrees_tab)
+                .selected(self.active_tab == Tab::Worktrees)
+                .on_click(
+                    cx.listener(|this, _, window, cx| this.activate(Tab::Worktrees, window, cx)),
+                )
+                .into_any_element(),
         ];
         for (index, tab) in self.pages.iter().enumerate() {
             let active = self.active_tab == Tab::Page(index);
@@ -1757,6 +1920,7 @@ impl Render for Workspace {
         let content: AnyElement = match self.active_tab {
             Tab::Log => self.log.clone().into_any_element(),
             Tab::Console => self.console.clone().into_any_element(),
+            Tab::Worktrees => self.worktrees.clone().into_any_element(),
             Tab::Page(index) => match self.pages.get(index) {
                 Some(page) => page.view.element(),
                 None => self.log.clone().into_any_element(),

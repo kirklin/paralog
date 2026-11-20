@@ -1,6 +1,7 @@
 pub mod annotate;
 pub mod branches;
 pub mod changes;
+pub mod clone;
 pub mod commands;
 pub mod console;
 pub mod diff;
@@ -20,6 +21,7 @@ pub mod stash;
 pub mod welcome;
 pub mod windows;
 pub mod workspace;
+pub mod worktrees;
 
 use std::path::PathBuf;
 

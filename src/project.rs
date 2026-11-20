@@ -715,9 +715,11 @@ fn load_all(
     let mut repos = Vec::with_capacity(previous.len());
     let mut done = 0usize;
     for state in previous {
-        let refs = refs::read(&state.repo.gix())?;
+        // Opened again, the repository shows changes to its configuration, such as remotes.
+        let repo = Arc::new(state.repo.reopen()?);
+        let refs = refs::read(&repo.gix())?;
         let mut store = Arc::unwrap_or_clone(state.store);
-        let read = store.load(&state.repo, &refs.tips(), cancel, |read| {
+        let read = store.load(&repo, &refs.tips(), cancel, |read| {
             counter.store(done + read, Ordering::Relaxed);
         })?;
         let Some(read) = read else {
@@ -725,7 +727,7 @@ fn load_all(
         };
         done += read;
         repos.push(RepoState {
-            repo: state.repo,
+            repo,
             refs: Arc::new(refs),
             store: Arc::new(store),
         });

@@ -784,6 +784,135 @@ fn main() {
         }
     }
 
+    if wanted("worktrees") {
+        for variant in &VARIANTS[..2] {
+            let (fixture, _origin) = Fixture::with_origin();
+            let root = fixture.path().canonicalize().unwrap();
+            let name = root.file_name().unwrap().to_string_lossy().into_owned();
+            let beside = |branch: &str| {
+                root.parent()
+                    .unwrap()
+                    .join(format!("{name}-{}", branch.replace('/', "-")))
+            };
+            let (cart, hotfix, gone) = (beside("feat/cart"), beside("hotfix"), beside("old"));
+            fixture.git(&[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "feat/cart",
+                cart.to_str().unwrap(),
+            ]);
+            fixture.git(&[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "hotfix",
+                hotfix.to_str().unwrap(),
+            ]);
+            fixture.git(&["worktree", "add", "-q", "-b", "old", gone.to_str().unwrap()]);
+            fixture.git(&["worktree", "lock", hotfix.to_str().unwrap()]);
+            std::fs::remove_dir_all(&gone).unwrap();
+            let window = harness.open(fixture.path(), variant);
+            harness
+                .cx
+                .update(|cx| {
+                    window.update(cx, |workspace, window, cx| {
+                        workspace.activate(Tab::Worktrees, window, cx)
+                    })
+                })
+                .expect("the window is open");
+            harness.settle(Duration::from_secs(10), |cx| {
+                window
+                    .read(cx)
+                    .is_ok_and(|workspace| !workspace.worktrees().read(cx).is_loading())
+            });
+            harness.capture(window, "scratch");
+            harness.capture(window, &format!("worktrees-{}", variant.suffix));
+            harness
+                .cx
+                .update(|cx| {
+                    window.update(cx, |workspace, window, cx| {
+                        workspace.run_worktree_command(
+                            paralog::worktrees::WorktreeCommand::New {
+                                repo: 0,
+                                branch: None,
+                            },
+                            window,
+                            cx,
+                        )
+                    })
+                })
+                .expect("the window is open");
+            harness.cx.run_until_parked();
+            harness.capture(window, "scratch");
+            harness.capture(window, &format!("worktree-new-{}", variant.suffix));
+            harness.close(window);
+            for path in [cart, hotfix] {
+                std::fs::remove_dir_all(path).ok();
+            }
+
+            let window = harness.open(fixture.path(), variant);
+            harness
+                .cx
+                .update(|cx| {
+                    window.update(cx, |workspace, window, cx| {
+                        workspace.run_remote_command(
+                            RemoteCommand::ManageRemotes {
+                                repo: None,
+                                adding: false,
+                            },
+                            window,
+                            cx,
+                        )
+                    })
+                })
+                .expect("the window is open");
+            harness.cx.run_until_parked();
+            harness.capture(window, "scratch");
+            harness.capture(window, &format!("remotes-{}", variant.suffix));
+            harness
+                .cx
+                .update(|cx| {
+                    window.update(cx, |workspace, window, cx| {
+                        let dialog = workspace
+                            .modal_view::<paralog::remote::remotes::RemotesDialog>()
+                            .unwrap();
+                        dialog.update(cx, |dialog, cx| dialog.edit(None, window, cx));
+                    })
+                })
+                .expect("the window is open");
+            harness.cx.run_until_parked();
+            harness.capture(window, "scratch");
+            harness.capture(window, &format!("remote-add-{}", variant.suffix));
+            harness.close(window);
+        }
+    }
+
+    if wanted("clone") {
+        for variant in &VARIANTS[..2] {
+            harness.cx.update(|cx| {
+                cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                    "https://example.com/acme/shop.git".to_owned(),
+                ))
+            });
+            let window = harness.open_welcome(variant);
+            harness
+                .cx
+                .update(|cx| {
+                    window.update(cx, |welcome, window, cx| {
+                        welcome.open_clone_dialog(window, cx)
+                    })
+                })
+                .expect("the window is open");
+            harness.cx.run_until_parked();
+            harness.capture(window, "scratch");
+            harness.capture(window, &format!("clone-{}", variant.suffix));
+            harness.close(window);
+        }
+    }
+
     if wanted("merge") {
         for variant in &VARIANTS[..2] {
             let fixture = Fixture::stopped_merge();

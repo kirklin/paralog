@@ -314,3 +314,117 @@ fn customize_changes_the_theme_at_once(cx: &mut TestAppContext) {
         Appearance::Light
     );
 }
+
+/// A repository named `shop.git` on a stand-in server, with one commit, and the folder clones
+/// go into.
+struct Server {
+    _dir: TempDir,
+    _fixture: Fixture,
+    url: String,
+    clones: PathBuf,
+}
+
+fn server() -> Server {
+    let fixture = Fixture::empty();
+    fixture.commit("notes.txt", "first", "docs: start the notes");
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().canonicalize().unwrap();
+    let bare = base.join("shop.git");
+    fixture.git(&["init", "-q", "--bare", "-b", "main", bare.to_str().unwrap()]);
+    fixture.git(&["push", "-q", bare.to_str().unwrap(), "main"]);
+    let clones = base.join("clones");
+    std::fs::create_dir(&clones).unwrap();
+    Server {
+        _dir: dir,
+        _fixture: fixture,
+        url: bare.display().to_string(),
+        clones,
+    }
+}
+
+fn clone_dialog(
+    welcome: &Entity<Welcome>,
+    cx: &mut VisualTestContext,
+) -> Entity<paralog::clone::CloneDialog> {
+    welcome.update_in(cx, |welcome, window, cx| {
+        welcome.open_clone_dialog(window, cx)
+    });
+    welcome
+        .read_with(cx, |welcome, _| {
+            welcome.modal_view::<paralog::clone::CloneDialog>()
+        })
+        .expect("the clone dialog is open")
+}
+
+#[gpui::test]
+fn clones_a_repository_into_a_folder_named_after_it_and_opens_it(cx: &mut TestAppContext) {
+    let app = App::start(cx);
+    let server = server();
+    let clones = server.clones.clone();
+    cx.update(|cx| paralog::settings::update(cx, |settings| settings.clone_folder = Some(clones)));
+    cx.write_to_clipboard(gpui::ClipboardItem::new_string(server.url.clone()));
+    let (welcome, mut window) = show_welcome(cx);
+    let window = &mut window;
+
+    let dialog = clone_dialog(&welcome, window);
+    let (url, folder) = dialog.read_with(window, |dialog, cx| {
+        (
+            dialog.url().read(cx).text().to_string(),
+            dialog.folder().read(cx).text().to_string(),
+        )
+    });
+    assert_eq!(url, server.url, "the copied address comes in");
+    let target = server.clones.join("shop");
+    assert_eq!(PathBuf::from(folder), target);
+    std::fs::create_dir(&target).unwrap();
+    std::fs::write(target.join("note.txt"), "here first").unwrap();
+    assert_eq!(
+        dialog.read_with(window, |dialog, cx| dialog.problem(cx)),
+        Some(format!("文件夹“{}”已存在且不是空的", target.display()).into())
+    );
+    std::fs::remove_dir_all(&target).unwrap();
+
+    click("button-clone-confirm", window);
+    cx.run_until_parked();
+    assert!(target.join(".git").is_dir());
+    assert_eq!(open_projects(cx), std::slice::from_ref(&target));
+    assert!(
+        !has_welcome(cx),
+        "the welcome window gives way to the project"
+    );
+    assert_eq!(app.written().clone_folder, Some(server.clones.clone()));
+}
+
+#[gpui::test]
+fn tells_when_a_clone_fails_and_stops_one_when_asked(cx: &mut TestAppContext) {
+    let _app = App::start(cx);
+    let server = server();
+    let (welcome, mut window) = show_welcome(cx);
+    let window = &mut window;
+
+    let missing = server.clones.join("missing");
+    welcome.update_in(window, |welcome, window, cx| {
+        welcome.start_clone(
+            "/nowhere/missing.git".to_owned(),
+            missing.clone(),
+            window,
+            cx,
+        )
+    });
+    window.run_until_parked();
+    let titles = welcome.read_with(window, |welcome, cx| welcome.toasts().read(cx).titles());
+    assert!(titles.contains(&"无法克隆 missing".into()));
+    assert!(!missing.exists());
+
+    let stopped = server.clones.join("stopped");
+    welcome.update_in(window, |welcome, window, cx| {
+        welcome.start_clone(server.url.clone(), stopped.clone(), window, cx);
+        assert!(welcome.clone_progress().is_some());
+        welcome.cancel_clone(cx);
+    });
+    window.run_until_parked();
+    let titles = welcome.read_with(window, |welcome, cx| welcome.toasts().read(cx).titles());
+    assert!(titles.contains(&"已取消克隆".into()));
+    assert!(!stopped.exists(), "a stopped clone leaves no folder behind");
+    assert!(welcome.read_with(window, |welcome, _| welcome.clone_progress().is_none()));
+}

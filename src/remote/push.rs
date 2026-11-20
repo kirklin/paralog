@@ -76,6 +76,13 @@ pub struct PushDialog {
 
 impl EventEmitter<DismissEvent> for PushDialog {}
 
+/// The user asked to add a remote to a repository that has none to push to; it holds the
+/// repository's index.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DefineRemote(pub usize);
+
+impl EventEmitter<DefineRemote> for PushDialog {}
+
 impl Focusable for PushDialog {
     fn focus_handle(&self, _: &App) -> FocusHandle {
         self.focus_handle.clone()
@@ -376,9 +383,11 @@ impl PushDialog {
             .collect()
     }
 
-    fn render_repo(&self, index: usize, theme: &Theme, cx: &App) -> AnyElement {
+    fn render_repo(&self, index: usize, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let plan = &self.plans[index];
         let new = plan.problem.is_none() && plan.is_new(self.project.read(cx), cx);
+        let missing_remote = plan.remote.is_empty();
+        let repo = plan.repo;
         div()
             .size_full()
             .flex()
@@ -409,6 +418,18 @@ impl PushDialog {
                         .text_size(px(12.))
                         .text_color(theme.danger_text)
                         .child(problem),
+                )
+            })
+            .when(missing_remote, |this| {
+                this.child(
+                    Button::new(("push-define-remote", index))
+                        .ghost()
+                        .small()
+                        .label(t().define_remote)
+                        .on_click(cx.listener(move |_, _, _, cx| {
+                            cx.emit(DefineRemote(repo));
+                            cx.emit(DismissEvent);
+                        })),
                 )
             })
             .when(plan.problem.is_none(), |this| {

@@ -2,6 +2,7 @@ pub mod askpass;
 pub mod dialogs;
 pub mod operations;
 pub mod push;
+pub mod remotes;
 
 use vcs::ObjectId;
 
@@ -77,6 +78,28 @@ pub enum RemoteCommand {
         repos: Vec<usize>,
         rebase: Option<bool>,
     },
+    /// Opens the list of remotes of repository `repo`, the first one when absent, adding one
+    /// right away when `adding`.
+    ManageRemotes {
+        repo: Option<usize>,
+        adding: bool,
+    },
+    AddRemote {
+        repo: usize,
+        name: String,
+        url: String,
+    },
+    /// Renames remote `old_name` to `name` and points it at `url`.
+    EditRemote {
+        repo: usize,
+        old_name: String,
+        name: String,
+        url: String,
+    },
+    RemoveRemote {
+        repo: usize,
+        name: String,
+    },
 }
 
 impl RemoteCommand {
@@ -95,6 +118,12 @@ impl RemoteCommand {
             RemoteCommand::PullNow(pull) => fill(t().pulling, &[("name", &pull.remote)]),
             RemoteCommand::Fetch { .. } => t().fetching.to_owned(),
             RemoteCommand::UpdateProject { .. } => t().updating_project.to_owned(),
+            RemoteCommand::ManageRemotes { .. } => t().manage_remotes.to_owned(),
+            RemoteCommand::AddRemote { name, .. } => fill(t().adding_remote, &[("name", name)]),
+            RemoteCommand::EditRemote { name, .. } => fill(t().saving_remote, &[("name", name)]),
+            RemoteCommand::RemoveRemote { name, .. } => {
+                fill(t().removing_remote, &[("name", name)])
+            }
         }
     }
 }

@@ -41,6 +41,8 @@ pub struct Settings {
     pub open_projects: Vec<PathBuf>,
     /// The projects opened, most recent first.
     pub projects: Vec<RecentProject>,
+    /// The folder the last clone went into.
+    pub clone_folder: Option<PathBuf>,
 }
 
 impl Default for Settings {
@@ -53,6 +55,7 @@ impl Default for Settings {
             reopen_once: false,
             open_projects: Vec::new(),
             projects: Vec::new(),
+            clone_folder: None,
         }
     }
 }

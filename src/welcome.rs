@@ -1,12 +1,15 @@
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, LazyLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::Duration;
 
+use anyhow::Context as _;
 use gpui::{
-    AnyElement, App, AppContext as _, ClipboardItem, Context, Entity, FocusHandle, Focusable,
-    FontWeight, Image, ImageFormat, IntoElement, KeyBinding, KeyContext, MouseButton,
-    MouseDownEvent, Pixels, Point, Render, SharedString, Subscription, Task,
-    UniformListScrollHandle, Window, div, img, prelude::*, px, uniform_list,
+    Animation, AnimationExt as _, AnyElement, App, AppContext as _, ClipboardItem, Context, Entity,
+    FocusHandle, Focusable, FontWeight, Image, ImageFormat, IntoElement, KeyBinding, KeyContext,
+    MouseButton, MouseDownEvent, Pixels, Point, Render, SharedString, Subscription, Task,
+    UniformListScrollHandle, Window, div, img, prelude::*, pulsating_between, px, uniform_list,
 };
 use rustc_hash::FxHashMap;
 use ui::{
@@ -17,8 +20,10 @@ use vcs::command::{Console, GitCommand};
 use vcs::refs::Head;
 
 use crate::branches::dialogs::ConfirmDialog;
+use crate::clone::{CloneDialog, CloneRequested};
 use crate::i18n::{self, Locale, fill, t};
 use crate::project::NoRepository;
+use crate::remote::dialogs::CredentialsDialog;
 use crate::settings::dialog::{SettingsApplied, SettingsDialog, restart_question};
 use crate::settings::{self, SettingsStore};
 use crate::windows::OpenSettings;
@@ -96,10 +101,24 @@ pub struct Welcome {
     toasts: Entity<Toasts>,
     modal: Option<Modal>,
     popup: Option<Popup>,
+    /// The clone running now.
+    cloning: Option<Cloning>,
     focus_handle: FocusHandle,
     _subscriptions: Vec<Subscription>,
     _read_checkouts: Option<Task<()>>,
     _create: Option<Task<()>>,
+    _credentials: Task<()>,
+}
+
+/// A clone on its way: what it clones, how far it got, and the way to stop it.
+struct Cloning {
+    /// The name of the repository being cloned.
+    name: String,
+    /// The last progress line git printed, written by the thread reading its output.
+    progress: Arc<Mutex<String>>,
+    cancel: Arc<AtomicBool>,
+    _task: Task<()>,
+    _refresh: Task<()>,
 }
 
 impl Focusable for Welcome {
@@ -131,6 +150,19 @@ impl Welcome {
             }),
             cx.observe_window_appearance(window, |_, window, cx| settings::apply_theme(window, cx)),
         ];
+        // Git asks for passwords from threads of its own, as when cloning; the prompts are
+        // picked up here.
+        let credentials = cx.spawn_in(window, async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(150))
+                    .await;
+                let asked = this.update_in(cx, |this, window, cx| this.ask_credentials(window, cx));
+                if asked.is_err() {
+                    break;
+                }
+            }
+        });
         let mut welcome = Self {
             page: Page::Projects,
             search,
@@ -142,10 +174,12 @@ impl Welcome {
             toasts: cx.new(|_| Toasts::new()),
             modal: None,
             popup: None,
+            cloning: None,
             focus_handle: cx.focus_handle(),
             _subscriptions: subscriptions,
             _read_checkouts: None,
             _create: None,
+            _credentials: credentials,
         };
         settings::apply_theme(window, cx);
         welcome.relist(cx);
@@ -383,6 +417,223 @@ impl Welcome {
             )
         });
         self.open_modal(dialog, window, cx);
+    }
+
+    /// Asks for what git needs to go on, such as a password, when it waits for it.
+    fn ask_credentials(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.modal.is_some() {
+            return;
+        }
+        let Some(request) = crate::remote::askpass::next_request() else {
+            return;
+        };
+        let dialog = cx.new(|cx| CredentialsDialog::new(request, window, cx));
+        self.open_modal(dialog, window, cx);
+    }
+
+    /// Asks for a repository to clone and the folder to clone it into.
+    pub fn open_clone_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let parent = crate::clone::default_parent(cx);
+        let dialog = cx.new(|cx| CloneDialog::new(parent, window, cx));
+        let subscription = cx.subscribe_in(
+            &dialog,
+            window,
+            |this, _, requested: &CloneRequested, window, cx| {
+                this.start_clone(requested.url.clone(), requested.folder.clone(), window, cx)
+            },
+        );
+        self.popup = None;
+        self.modal = Some(
+            Modal::open(dialog, |this: &mut Welcome| &mut this.modal, window, cx)
+                .keep(subscription),
+        );
+        cx.notify();
+    }
+
+    /// Whether a clone runs, and the last progress line it printed.
+    pub fn clone_progress(&self) -> Option<String> {
+        let cloning = self.cloning.as_ref()?;
+        Some(
+            cloning
+                .progress
+                .lock()
+                .expect("the progress of the clone is intact")
+                .clone(),
+        )
+    }
+
+    /// Clones the repository at `url` into `folder`, then opens it. The folder the clone
+    /// goes into is kept for the next one.
+    pub fn start_clone(
+        &mut self,
+        url: String,
+        folder: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let parent = folder
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| folder.clone());
+        let kept = parent.clone();
+        settings::update(cx, move |settings| settings.clone_folder = Some(kept));
+        let existed = folder.exists();
+        let progress: Arc<Mutex<String>> = Arc::default();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let reported = progress.clone();
+        let stop = cancel.clone();
+        let (cloned_url, cloned_folder) = (url.clone(), folder.clone());
+        let cloned = cx.background_spawn(async move {
+            std::fs::create_dir_all(&parent)
+                .with_context(|| format!("{} can be created", parent.display()))?;
+            let command = GitCommand::new(&parent)
+                .args(["clone", "--progress", "--", &cloned_url])
+                .arg(&cloned_folder);
+            let report: vcs::command::Progress = Arc::new(move |line: &str| {
+                *reported
+                    .lock()
+                    .expect("the progress of the clone is intact") = line.to_owned()
+            });
+            let name = crate::clone::name_of(&cloned_url);
+            vcs::command::run_with_progress(&command, &name, &Console::default(), report, &stop)
+        });
+        let name = crate::clone::name_of(&url);
+        let task = cx.spawn_in(window, async move |this, cx| {
+            let result = cloned.await;
+            this.update_in(cx, |this, window, cx| {
+                this.cloning = None;
+                this.clone_finished(&url, folder, existed, result, window, cx);
+                cx.notify();
+            })
+            .ok();
+        });
+        let refresh = cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(150))
+                    .await;
+                if this.update(cx, |_, cx| cx.notify()).is_err() {
+                    break;
+                }
+            }
+        });
+        self.cloning = Some(Cloning {
+            name,
+            progress,
+            cancel,
+            _task: task,
+            _refresh: refresh,
+        });
+        cx.notify();
+    }
+
+    /// Stops the clone that runs now.
+    pub fn cancel_clone(&mut self, cx: &mut Context<Self>) {
+        if let Some(cloning) = &self.cloning {
+            cloning.cancel.store(true, Ordering::Relaxed);
+        }
+        cx.notify();
+    }
+
+    /// Opens what a clone brought, or tells why it didn't come; a stopped clone takes away
+    /// the folder it started.
+    fn clone_finished(
+        &mut self,
+        url: &str,
+        folder: PathBuf,
+        existed: bool,
+        result: anyhow::Result<Option<vcs::command::Output>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let failed = |detail: String, this: &mut Self, cx: &mut Context<Self>| {
+            let title = fill(t().clone_failed, &[("name", &crate::clone::name_of(url))]);
+            this.toasts.update(cx, |toasts, cx| {
+                toasts.show(ToastKind::Error, title, Some(detail.into()), Vec::new(), cx)
+            });
+        };
+        match result {
+            Ok(Some(output)) if output.success() => self.open_path(folder, window, cx),
+            Ok(Some(output)) => failed(output.stderr.trim().to_owned(), self, cx),
+            Ok(None) => {
+                if !existed && folder.exists() {
+                    std::fs::remove_dir_all(&folder).unwrap_or_else(|error| {
+                        panic!("{} can be removed: {error}", folder.display())
+                    });
+                }
+                self.toasts.update(cx, |toasts, cx| {
+                    toasts.show(ToastKind::Info, t().clone_cancelled, None, Vec::new(), cx)
+                });
+            }
+            Err(error) => failed(format!("{error:#}"), self, cx),
+        }
+    }
+
+    fn render_cloning(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let cloning = self.cloning.as_ref()?;
+        let theme = cx.theme().clone();
+        let progress = self.clone_progress().unwrap_or_default();
+        Some(
+            div()
+                .debug_selector(|| "welcome-cloning".to_owned())
+                .mx(px(16.))
+                .mb(px(8.))
+                .flex()
+                .items_center()
+                .gap(px(10.))
+                .px(px(12.))
+                .py(px(9.))
+                .rounded(theme.radius_large)
+                .border_1()
+                .border_color(theme.border)
+                .bg(theme.page)
+                .child(
+                    div()
+                        .flex_none()
+                        .size(px(8.))
+                        .rounded_full()
+                        .bg(theme.brand)
+                        .with_animation(
+                            "clone-pulse",
+                            Animation::new(Duration::from_millis(1400))
+                                .repeat()
+                                .with_easing(pulsating_between(0.3, 1.)),
+                            |dot, delta| dot.opacity(delta),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.))
+                        .child(
+                            div()
+                                .truncate()
+                                .font_weight(FontWeight::MEDIUM)
+                                .child(fill(t().cloning, &[("name", &cloning.name)])),
+                        )
+                        .child(
+                            div()
+                                .truncate()
+                                .text_size(px(12.))
+                                .text_color(theme.text_muted)
+                                .child(if progress.is_empty() {
+                                    t().connecting.to_owned()
+                                } else {
+                                    progress
+                                }),
+                        ),
+                )
+                .child(
+                    Button::new("welcome-cancel-clone")
+                        .small()
+                        .label(t().cancel)
+                        .on_click(cx.listener(|this, _, _, cx| this.cancel_clone(cx))),
+                )
+                .into_any_element(),
+        )
     }
 
     /// Opens the settings, offering to restart when the language changes.
@@ -698,37 +949,58 @@ impl Welcome {
 
     fn render_projects(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme().clone();
+        let cloning = self.render_cloning(cx);
         if self.listed.is_empty() {
             return div()
                 .size_full()
                 .flex()
                 .flex_col()
-                .items_center()
-                .justify_center()
-                .gap(px(12.))
-                .child(logo(px(56.)))
                 .child(
                     div()
-                        .pt(px(6.))
-                        .text_size(px(20.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(t().welcome_title),
+                        .flex_1()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(12.))
+                        .child(logo(px(56.)))
+                        .child(
+                            div()
+                                .pt(px(6.))
+                                .text_size(px(20.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(t().welcome_title),
+                        )
+                        .child(
+                            div()
+                                .text_color(theme.text_secondary)
+                                .child(t().welcome_detail),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .gap(px(10.))
+                                .pt(px(10.))
+                                .child(
+                                    Button::new("welcome-open")
+                                        .primary()
+                                        .icon(IconName::FolderOpen)
+                                        .label(t().open_project)
+                                        .shortcut("⌘O")
+                                        .on_click(|_, _, cx| crate::windows::choose_folder(cx)),
+                                )
+                                .child(
+                                    Button::new("welcome-clone")
+                                        .icon(IconName::GitPullRequestArrow)
+                                        .label(t().clone)
+                                        .disabled(self.cloning.is_some())
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.open_clone_dialog(window, cx)
+                                        })),
+                                ),
+                        ),
                 )
-                .child(
-                    div()
-                        .text_color(theme.text_secondary)
-                        .child(t().welcome_detail),
-                )
-                .child(
-                    div().pt(px(10.)).child(
-                        Button::new("welcome-open")
-                            .primary()
-                            .icon(IconName::FolderOpen)
-                            .label(t().open_project)
-                            .shortcut("⌘O")
-                            .on_click(|_, _, cx| crate::windows::choose_folder(cx)),
-                    ),
-                )
+                .children(cloning)
                 .into_any_element();
         }
         let scroll_handle = self.scroll.0.borrow().base_handle.clone();
@@ -790,8 +1062,19 @@ impl Welcome {
                             .tooltip(t().open_project_tooltip)
                             .shortcut("⌘O")
                             .on_click(|_, _, cx| crate::windows::choose_folder(cx)),
+                    )
+                    .child(
+                        Button::new("welcome-clone")
+                            .icon(IconName::GitPullRequestArrow)
+                            .label(t().clone)
+                            .tooltip(t().clone_tooltip)
+                            .disabled(self.cloning.is_some())
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_clone_dialog(window, cx)
+                            })),
                     ),
             )
+            .children(cloning)
             .child(list)
             .into_any_element()
     }

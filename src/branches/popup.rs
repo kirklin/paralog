@@ -69,15 +69,17 @@ enum PopupAction {
     NewTag,
     Fetch,
     Pull,
+    ManageRemotes,
 }
 
 impl PopupAction {
-    const ALWAYS: [PopupAction; 5] = [
+    const ALWAYS: [PopupAction; 6] = [
         PopupAction::NewBranch,
         PopupAction::CheckoutRevision,
         PopupAction::NewTag,
         PopupAction::Fetch,
         PopupAction::Pull,
+        PopupAction::ManageRemotes,
     ];
 
     fn icon(self) -> IconName {
@@ -91,6 +93,7 @@ impl PopupAction {
             PopupAction::NewTag => IconName::Tag,
             PopupAction::Fetch => IconName::RefreshCw,
             PopupAction::Pull => IconName::ArrowDownToLine,
+            PopupAction::ManageRemotes => IconName::Cloud,
         }
     }
 }
@@ -328,6 +331,7 @@ impl BranchPopup {
             PopupAction::NewTag => t().new_tag_action.to_owned(),
             PopupAction::Fetch => t().fetch_action.to_owned(),
             PopupAction::Pull => t().pull_action.to_owned(),
+            PopupAction::ManageRemotes => t().manage_remotes_action.to_owned(),
         }
     }
 
@@ -492,6 +496,13 @@ impl BranchPopup {
             PopupRow::Action(PopupAction::Pull) => self.emit(
                 RemoteCommand::Pull {
                     repos: self.repos.clone(),
+                },
+                cx,
+            ),
+            PopupRow::Action(PopupAction::ManageRemotes) => self.emit(
+                RemoteCommand::ManageRemotes {
+                    repo: self.repos.first().copied(),
+                    adding: false,
                 },
                 cx,
             ),

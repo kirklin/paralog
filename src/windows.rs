@@ -168,6 +168,18 @@ pub fn open_or_explain(folder: PathBuf, cx: &mut App) {
     }
 }
 
+/// Asks in the welcome window for a repository to clone.
+pub fn clone_repository(cx: &mut App) {
+    let welcome = show_welcome(cx);
+    cx.defer(move |cx| {
+        welcome
+            .update(cx, |welcome, window, cx| {
+                welcome.open_clone_dialog(window, cx)
+            })
+            .expect("the welcome window is open");
+    });
+}
+
 /// Shows the welcome window, opening it when it is not open.
 pub fn show_welcome(cx: &mut App) -> WindowHandle<Welcome> {
     if let Some(handle) = cx.global::<Windows>().welcome {

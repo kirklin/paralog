@@ -8,6 +8,7 @@ use crate::commands::Command;
 use crate::i18n::{fill, t};
 use crate::log::model::RefKind;
 use crate::remote::RemoteCommand;
+use crate::worktrees::WorktreeCommand;
 
 /// Runs a command picked from a menu.
 pub type CommandHandler = Rc<dyn Fn(Command, &mut Window, &mut App)>;
@@ -62,6 +63,23 @@ pub fn ref_menu(menu: MenuBuilder, info: RefMenu, emit: CommandHandler) -> MenuB
                 target: target.clone(),
                 mode: Mode::Plain,
             }),
+        );
+    }
+    if target.kind == RefKind::Local
+        && let Some(repo) = target.repos.first()
+    {
+        menu = menu.entry_with(
+            t().new_worktree_action,
+            Some(IconName::FolderTree),
+            None,
+            false,
+            run_command(
+                WorktreeCommand::New {
+                    repo: *repo,
+                    branch: Some(name.to_owned()),
+                }
+                .into(),
+            ),
         );
     }
     if !is_current {

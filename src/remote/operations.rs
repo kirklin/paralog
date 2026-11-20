@@ -333,6 +333,31 @@ pub fn run(context: &OperationContext, command: RemoteCommand) -> Result<Report>
             repos,
             rebase: Some(rebase),
         } => update_project(context, repos, *rebase),
+        RemoteCommand::AddRemote { repo, name, url } => {
+            context.git(*repo, |git| git.args(["remote", "add", "--", name, url]))?;
+            Ok(Notice::new(fill(t().remote_added, &[("name", name)]))
+                .action(
+                    t().fetch_action,
+                    RemoteCommand::Fetch { repos: vec![*repo] },
+                )
+                .into())
+        }
+        RemoteCommand::EditRemote {
+            repo,
+            old_name,
+            name,
+            url,
+        } => {
+            if old_name != name {
+                context.git(*repo, |git| git.args(["remote", "rename", old_name, name]))?;
+            }
+            context.git(*repo, |git| git.args(["remote", "set-url", name, url]))?;
+            Ok(Notice::new(fill(t().remote_saved, &[("name", name)])).into())
+        }
+        RemoteCommand::RemoveRemote { repo, name } => {
+            context.git(*repo, |git| git.args(["remote", "remove", name]))?;
+            Ok(Notice::new(fill(t().remote_removed, &[("name", name)])).into())
+        }
         other => bail!("{other:?} needs the user's input first"),
     }
 }
