@@ -163,6 +163,7 @@ impl LogView {
                     requests: requests.clone(),
                     index: *index,
                 }),
+                DetailsEvent::Command(command) => cx.emit(LogViewEvent::Command(command.clone())),
             }),
         ];
         let layout = crate::settings::project(cx, project.read(cx).root()).layout;

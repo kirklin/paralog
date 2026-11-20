@@ -1,9 +1,11 @@
+pub mod annotate;
 pub mod branches;
 pub mod changes;
 pub mod commands;
 pub mod console;
 pub mod diff;
 pub mod editor;
+pub mod file_history;
 pub mod file_icon;
 pub mod format;
 pub mod history;

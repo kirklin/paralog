@@ -20,6 +20,7 @@ use super::model::{FileKey, Inclusion, LocalChanges, LocalChangesEvent};
 use super::{LeftTab, TabHandler, left_tabs};
 use crate::commands::Command;
 use crate::diff::{DiffRequest, Source};
+use crate::file_history::FileCommand;
 use crate::file_icon::icon_for;
 use crate::history::HistoryCommand;
 use crate::i18n::{fill, t};
@@ -266,6 +267,11 @@ impl CommitPanel {
 
     pub fn history(&self) -> &[String] {
         &self.history
+    }
+
+    /// The menu open over the panel, when one is.
+    pub fn context_menu(&self) -> Option<Entity<Menu>> {
+        self.popup.as_ref()?.view::<Menu>()
     }
 
     /// Keeps the message being written for the next time the project opens.
@@ -990,6 +996,11 @@ impl CommitPanel {
                 entry.key.path.clone(),
             )
         });
+        // A tracked file alone has a past to show.
+        let past = (entries.len() == 1)
+            .then(|| &self.entries[entries[0]])
+            .filter(|entry| entry.group == Group::Changes)
+            .map(|entry| (entry.key.repo, entry.key.path.clone()));
         let panel = cx.entity().downgrade();
         let project = self.project.clone();
         let menu = Menu::build(window, cx, |mut menu| {
@@ -1019,6 +1030,49 @@ impl CommitPanel {
                             .ok();
                     },
                 );
+            }
+            if let Some((repo, path)) = past.clone() {
+                let exists = single.as_ref().is_some_and(|(full, _)| full.exists());
+                let (history, annotate) = (panel.clone(), panel.clone());
+                let annotated = path.clone();
+                menu = menu
+                    .separator()
+                    .entry_with(
+                        t().show_history,
+                        Some(IconName::History),
+                        None,
+                        false,
+                        move |_, cx| {
+                            let command = FileCommand::ShowHistory {
+                                repo,
+                                path: path.clone(),
+                            };
+                            history
+                                .update(cx, |_, cx| {
+                                    cx.emit(CommitPanelEvent::Command(command.into()))
+                                })
+                                .ok();
+                        },
+                    )
+                    .entry_with(
+                        t().annotate,
+                        Some(IconName::TextSearch),
+                        None,
+                        !exists,
+                        move |_, cx| {
+                            let command = FileCommand::Annotate {
+                                repo,
+                                path: annotated.clone(),
+                                revision: None,
+                                line: None,
+                            };
+                            annotate
+                                .update(cx, |_, cx| {
+                                    cx.emit(CommitPanelEvent::Command(command.into()))
+                                })
+                                .ok();
+                        },
+                    );
             }
             if !untracked.is_empty() {
                 let add = untracked.clone();

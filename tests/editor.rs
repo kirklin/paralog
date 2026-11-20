@@ -26,8 +26,8 @@ fn open<'a>(
     let edits = Rc::new(RefCell::new(Vec::new()));
     let recorded = edits.clone();
     cx.update(|_, cx| {
-        cx.subscribe(&editor, move |_, event: &CodeEditorEvent, _| match event {
-            CodeEditorEvent::Edited { old, new_len } => {
+        cx.subscribe(&editor, move |_, event: &CodeEditorEvent, _| {
+            if let CodeEditorEvent::Edited { old, new_len } = event {
                 recorded.borrow_mut().push((old.clone(), *new_len))
             }
         })

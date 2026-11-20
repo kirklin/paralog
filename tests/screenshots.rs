@@ -8,6 +8,7 @@ use gpui::{AnyWindowHandle, AppContext as _, HeadlessAppContext, WindowHandle, p
 use paralog::branches::dialogs::{BlockedDialog, NewBranchDialog};
 use paralog::branches::{BranchCommand, Mode, RefTarget};
 use paralog::changes::LeftTab;
+use paralog::file_history::FileCommand;
 use paralog::history::dialogs::{MessageDialog, ResetDialog};
 use paralog::history::rebase_dialog::RebaseDialog;
 use paralog::history::{HistoryCommand, RebaseAction};
@@ -697,6 +698,88 @@ fn main() {
             });
             harness.capture(window, "scratch");
             harness.capture(window, &format!("settings-git-{}", variant.suffix));
+            harness.close(window);
+        }
+    }
+
+    if wanted("file-history") {
+        for variant in &VARIANTS[..2] {
+            let fixture = Fixture::project();
+            let window = harness.open(fixture.path(), variant);
+            harness
+                .cx
+                .update(|cx| {
+                    window.update(cx, |workspace, window, cx| {
+                        workspace.run_file_command(
+                            FileCommand::ShowHistory {
+                                repo: 0,
+                                path: "src/main.rs".into(),
+                            },
+                            window,
+                            cx,
+                        )
+                    })
+                })
+                .expect("the window is open");
+            harness.settle(Duration::from_secs(20), |cx| {
+                window.read(cx).is_ok_and(|workspace| {
+                    workspace.active_file_history().is_some_and(|view| {
+                        let view = view.read(cx);
+                        !view.is_loading()
+                            && view
+                                .preview()
+                                .is_some_and(|preview| !preview.read(cx).is_loading())
+                    })
+                })
+            });
+            harness.capture(window, "scratch");
+            harness.capture(window, &format!("file-history-{}", variant.suffix));
+
+            harness
+                .cx
+                .update(|cx| {
+                    window.update(cx, |workspace, window, cx| {
+                        workspace.run_file_command(
+                            FileCommand::Annotate {
+                                repo: 0,
+                                path: "src/main.rs".into(),
+                                revision: None,
+                                line: None,
+                            },
+                            window,
+                            cx,
+                        )
+                    })
+                })
+                .expect("the window is open");
+            harness.settle(Duration::from_secs(20), |cx| {
+                window.read(cx).is_ok_and(|workspace| {
+                    workspace
+                        .active_annotate()
+                        .is_some_and(|view| view.read(cx).annotation().is_some())
+                })
+            });
+            harness
+                .cx
+                .update(|cx| {
+                    window.update(cx, |workspace, _, cx| {
+                        let view = workspace.active_annotate().unwrap().clone();
+                        view.update(cx, |view, cx| {
+                            view.toggle_highlight(2, cx);
+                            view.hover(Some((2, point(px(560.), px(176.)))), cx);
+                        });
+                    })
+                })
+                .expect("the window is open");
+            harness.settle(Duration::from_secs(5), |cx| {
+                window.read(cx).is_ok_and(|workspace| {
+                    workspace
+                        .active_annotate()
+                        .is_some_and(|view| view.read(cx).shows_card())
+                })
+            });
+            harness.capture(window, "scratch");
+            harness.capture(window, &format!("annotate-{}", variant.suffix));
             harness.close(window);
         }
     }

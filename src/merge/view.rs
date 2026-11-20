@@ -198,7 +198,9 @@ impl MergeView {
         let language = self.language;
         let editor = cx.new(|cx| CodeEditor::new(text, language, window, cx));
         let subscription = cx.subscribe(&editor, |this, _, event: &CodeEditorEvent, cx| {
-            let CodeEditorEvent::Edited { old, new_len } = event;
+            let CodeEditorEvent::Edited { old, new_len } = event else {
+                return;
+            };
             if let State::Ready(ready) = &mut this.state {
                 if ready.skipped_edits > 0 {
                     ready.skipped_edits -= 1;

@@ -3,18 +3,21 @@ use std::sync::Arc;
 use chrono::Local;
 use gpui::{
     AnyElement, App, ClipboardItem, Context, Entity, EventEmitter, FocusHandle, Focusable,
-    FontWeight, IntoElement, KeyContext, Length, Pixels, Render, ScrollHandle, SharedString, Task,
-    UniformListScrollHandle, Window, canvas, div, prelude::*, px, relative, uniform_list,
+    FontWeight, IntoElement, KeyContext, Length, MouseButton, MouseDownEvent, Pixels, Point,
+    Render, ScrollHandle, SharedString, Task, UniformListScrollHandle, Window, canvas, div,
+    prelude::*, px, relative, uniform_list,
 };
 use rustc_hash::FxHashSet;
-use ui::{ActiveTheme, Button, Icon, IconName, Pill, Theme};
+use ui::{ActiveTheme, Button, Icon, IconName, Menu, Pill, Popup, Theme};
 use vcs::ObjectId;
 use vcs::changes::{self, ChangeKind, FileChange};
 use vcs::history::{self, CommitDetails};
 
 use super::model::{LogData, RefKind, RefLabel};
 use super::view::CommitKey;
+use crate::commands::Command;
 use crate::diff::{DiffRequest, Source};
+use crate::file_history::FileCommand;
 use crate::file_icon::{change_color, icon_for};
 use crate::format::{absolute_time, short_hash};
 use crate::i18n::{fill, t};
@@ -51,6 +54,8 @@ pub enum DetailsEvent {
         requests: Vec<DiffRequest>,
         index: usize,
     },
+    /// The user picked a command for a file of the commit.
+    Command(Command),
 }
 
 /// The commit a listed file changed in.
@@ -77,6 +82,7 @@ pub struct DetailsPanel {
     resize_from: Pixels,
     /// How tall the panel was when last laid out.
     panel_height: Pixels,
+    popup: Option<Popup>,
     focus_handle: FocusHandle,
     loading: Option<Task<()>>,
 }
@@ -104,9 +110,139 @@ impl DetailsPanel {
             files_height: None,
             resize_from: px(0.),
             panel_height: px(0.),
+            popup: None,
             focus_handle: cx.focus_handle(),
             loading: None,
         }
+    }
+
+    pub fn context_menu(&self) -> Option<Entity<Menu>> {
+        self.popup.as_ref()?.view::<Menu>()
+    }
+
+    /// Opens the menu of the file listed in tree row `row`: compare it, compare its version
+    /// with the working tree, blame or restore its version, show its history, or copy its
+    /// path.
+    pub fn open_file_menu(
+        &mut self,
+        row: usize,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(PathRow::File { index: file, .. }) = self.rows.get(row) else {
+            return;
+        };
+        let file = *file;
+        self.selected_row = Some(row);
+        let change = self.files[file].clone();
+        let origin = self.file_origins[file];
+        let repo = origin.repo;
+        let deleted = change.new.is_none();
+        let panel = cx.entity().downgrade();
+        let menu = Menu::build(window, cx, |menu| {
+            let (diff, local, annotate, restore, history) = (
+                panel.clone(),
+                panel.clone(),
+                panel.clone(),
+                panel.clone(),
+                panel.clone(),
+            );
+            let compared = DiffRequest {
+                repo,
+                path: change.path.clone(),
+                old_path: change.path.clone(),
+                old: change
+                    .new
+                    .map_or(Source::Empty, |version| Source::Blob(version.id)),
+                new: Source::Worktree,
+                old_label: short_hash(&origin.commit, 8).into(),
+                new_label: t().local.into(),
+            };
+            let annotated = FileCommand::Annotate {
+                repo,
+                path: change.path.clone(),
+                revision: Some(origin.commit),
+                line: None,
+            };
+            let restored = FileCommand::Restore {
+                repo,
+                commit: origin.commit,
+                path_then: change.path.clone(),
+                path: change.path.clone(),
+            };
+            let shown = FileCommand::ShowHistory {
+                repo,
+                path: change.path.clone(),
+            };
+            let copied = change.path.clone();
+            let emit = |panel: gpui::WeakEntity<DetailsPanel>, command: FileCommand| {
+                move |_: &mut Window, cx: &mut App| {
+                    let command = command.clone();
+                    panel
+                        .update(cx, |_, cx| cx.emit(DetailsEvent::Command(command.into())))
+                        .ok();
+                }
+            };
+            menu.entry_with(
+                t().show_diff,
+                Some(IconName::FileDiff),
+                None,
+                false,
+                move |_, cx| {
+                    diff.update(cx, |this, cx| this.open_row(row, cx)).ok();
+                },
+            )
+            .entry_with(t().compare_with_local, None, None, deleted, move |_, cx| {
+                let compared = compared.clone();
+                local
+                    .update(cx, |_, cx| {
+                        cx.emit(DetailsEvent::OpenDiff {
+                            requests: vec![compared],
+                            index: 0,
+                        })
+                    })
+                    .ok();
+            })
+            .separator()
+            .entry_with(
+                t().annotate_revision,
+                Some(IconName::TextSearch),
+                None,
+                deleted,
+                emit(annotate, annotated),
+            )
+            .entry_with(
+                t().show_history,
+                Some(IconName::History),
+                None,
+                false,
+                emit(history, shown),
+            )
+            .entry_with(
+                t().restore_revision,
+                None,
+                None,
+                deleted,
+                emit(restore, restored),
+            )
+            .separator()
+            .entry_with(
+                t().copy_path,
+                Some(IconName::Copy),
+                None,
+                false,
+                move |_, cx| cx.write_to_clipboard(ClipboardItem::new_string(copied.clone())),
+            )
+        });
+        self.popup = Some(Popup::at(
+            menu,
+            position,
+            |this: &mut DetailsPanel| &mut this.popup,
+            window,
+            cx,
+        ));
+        cx.notify();
     }
 
     pub fn files(&self) -> &[FileChange] {
@@ -329,6 +465,13 @@ impl DetailsPanel {
                                 this.open_row(index, cx);
                             }
                             cx.notify();
+                        }),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                            window.focus(&this.focus_handle, cx);
+                            this.open_file_menu(index, event.position, window, cx)
                         }),
                     )
                     .into_any_element()
@@ -678,6 +821,7 @@ impl Render for DetailsPanel {
                     .track_scroll(&self.message_scroll)
                     .children(message),
             )
+            .children(self.popup.as_ref().map(|popup| popup.render()))
             .into_any_element()
     }
 }

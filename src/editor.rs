@@ -23,6 +23,8 @@ use crate::diff::paint::{Expanded, FONT_SIZE, LINE_HEIGHT, expand_tabs, styled_r
 const BLINK_INTERVAL: Duration = Duration::from_millis(500);
 const MAX_UNDO: usize = 200;
 const TEXT_PADDING: Pixels = px(8.);
+/// Room on either side of a note.
+const NOTE_PADDING: Pixels = px(10.);
 /// Lines left to scroll past the end, so the last line need not sit at the bottom edge.
 const OVERSCROLL_LINES: f32 = 3.;
 
@@ -42,10 +44,45 @@ pub struct LineMark {
     pub background: Hsla,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// A note shown beside lines, such as who last changed them.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Note {
+    pub text: SharedString,
+    /// How recent what the note tells is, from 0 for the oldest to 1 for the newest; newer
+    /// notes sit on a warmer background.
+    pub heat: f32,
+}
+
+/// Notes in a column left of the line numbers.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Notes {
+    pub notes: Vec<Note>,
+    /// For each line, the note beside it, as an index into `notes`.
+    pub lines: Vec<Option<u32>>,
+}
+
+impl Notes {
+    fn of_line(&self, line: usize) -> Option<&Note> {
+        let note = (*self.lines.get(line)?)?;
+        self.notes.get(note as usize)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub enum CodeEditorEvent {
     /// Bytes `old` of the text became the `new_len` bytes now at `old.start`.
     Edited { old: Range<usize>, new_len: usize },
+    /// The pointer moved onto the note beside line `line`, or off the notes.
+    NoteHovered {
+        line: Option<usize>,
+        position: Point<Pixels>,
+    },
+    /// The note beside line `line` was clicked.
+    NoteClicked {
+        line: usize,
+        position: Point<Pixels>,
+        button: MouseButton,
+    },
 }
 
 #[derive(Clone)]
@@ -83,6 +120,13 @@ pub struct CodeEditor {
     /// Typing that goes on from the last insertion joins its undo step.
     typing: bool,
     marks: Vec<LineMark>,
+    /// Whether the text can only be read, selected and copied.
+    read_only: bool,
+    notes: Option<Notes>,
+    /// How wide the notes column is, once measured.
+    notes_width: Option<Pixels>,
+    /// The line whose note the pointer is on.
+    hovered_note: Option<usize>,
     scroll: ScrollHandle,
     /// Scroll the caret into view on the next frame.
     autoscroll: bool,
@@ -134,6 +178,10 @@ impl CodeEditor {
             redo_stack: Vec::new(),
             typing: false,
             marks: Vec::new(),
+            read_only: false,
+            notes: None,
+            notes_width: None,
+            hovered_note: None,
             scroll: ScrollHandle::new(),
             autoscroll: false,
             selecting: false,
@@ -146,6 +194,20 @@ impl CodeEditor {
         editor.text = text.into();
         editor.reindex();
         editor
+    }
+
+    /// Makes the text one to read, select and copy only.
+    pub fn read_only(mut self) -> Self {
+        self.read_only = true;
+        self
+    }
+
+    /// Shows `notes` left of the line numbers, replacing the notes given before.
+    pub fn set_notes(&mut self, notes: Notes, cx: &mut Context<Self>) {
+        self.notes = Some(notes);
+        self.notes_width = None;
+        self.hovered_note = None;
+        cx.notify();
     }
 
     pub fn text(&self) -> &str {
@@ -397,6 +459,9 @@ impl CodeEditor {
 
     /// Replaces bytes `range` with `new_text`, keeping a step to undo and telling who listens.
     fn edit(&mut self, range: Range<usize>, new_text: &str, cx: &mut Context<Self>) {
+        if self.read_only {
+            return;
+        }
         if !self.typing {
             self.push_undo();
         }
@@ -823,12 +888,41 @@ impl CodeEditor {
         self.selection = start..start + replaced.len();
     }
 
+    /// The line whose note sits under `position`, a point in the window.
+    fn note_line_at(&self, position: Point<Pixels>) -> Option<usize> {
+        let frame = self.frame?;
+        let width = self.notes_width?;
+        let notes = self.notes.as_ref()?;
+        let bounds = frame.bounds;
+        if position.x < bounds.origin.x
+            || position.x >= bounds.origin.x + width
+            || position.y < bounds.origin.y
+            || position.y >= bounds.origin.y + bounds.size.height
+        {
+            return None;
+        }
+        let y = position.y - bounds.origin.y - frame.scroll.y;
+        let line = (y / LINE_HEIGHT).floor() as usize;
+        notes.of_line(line).map(|_| line)
+    }
+
     fn on_mouse_down(
         &mut self,
         event: &MouseDownEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some(line) = self.note_line_at(event.position) {
+            cx.emit(CodeEditorEvent::NoteClicked {
+                line,
+                position: event.position,
+                button: event.button,
+            });
+            return;
+        }
+        if event.button != MouseButton::Left {
+            return;
+        }
         window.focus(&self.focus_handle, cx);
         let offset = self.offset_for_point(event.position, window, cx);
         self.goal_x = None;
@@ -864,6 +958,18 @@ impl CodeEditor {
         if self.selecting && event.pressed_button == Some(MouseButton::Left) {
             let offset = self.offset_for_point(event.position, window, cx);
             self.select_to(offset, cx);
+            return;
+        }
+        if self.notes.is_some() {
+            let hovered = self.note_line_at(event.position);
+            if hovered != self.hovered_note {
+                self.hovered_note = hovered;
+                cx.emit(CodeEditorEvent::NoteHovered {
+                    line: hovered,
+                    position: event.position,
+                });
+                cx.notify();
+            }
         }
     }
 
@@ -879,10 +985,45 @@ impl CodeEditor {
         offset_from_utf16(&self.text, range.start)..offset_from_utf16(&self.text, range.end)
     }
 
-    /// The width of the line numbers, wide enough for the last one.
-    fn gutter_width(&self, advance: Pixels) -> Pixels {
+    /// The width of the notes and the line numbers, wide enough for the widest note and the
+    /// last line number.
+    fn gutter_width(&mut self, advance: Pixels, font: &Font, window: &Window) -> Pixels {
         let digits = self.line_count().to_string().len().max(2);
-        advance * digits as f32 + px(20.)
+        advance * digits as f32 + px(20.) + self.notes_width(font, window)
+    }
+
+    /// How wide the notes column is: as wide as its widest note, within limits.
+    fn notes_width(&mut self, font: &Font, window: &Window) -> Pixels {
+        let Some(notes) = &self.notes else {
+            return px(0.);
+        };
+        if let Some(width) = self.notes_width {
+            return width;
+        }
+        let widest = notes
+            .notes
+            .iter()
+            .map(|note| {
+                window
+                    .text_system()
+                    .shape_line(note.text.clone(), FONT_SIZE, &[text_run(note, font)], None)
+                    .width()
+            })
+            .fold(px(0.), Pixels::max);
+        let width = (widest + NOTE_PADDING * 2.).clamp(px(60.), px(300.));
+        self.notes_width = Some(width);
+        width
+    }
+}
+
+fn text_run(note: &Note, font: &Font) -> gpui::TextRun {
+    gpui::TextRun {
+        len: note.text.len(),
+        font: font.clone(),
+        color: gpui::black(),
+        background_color: None,
+        underline: None,
+        strikethrough: None,
     }
 }
 
@@ -1011,6 +1152,11 @@ struct Layout {
     selection: Vec<Bounds<Pixels>>,
     caret: Option<Bounds<Pixels>>,
     numbers: Vec<(usize, ShapedLine)>,
+    /// The notes column, where the pointer turns into a hand.
+    notes_hitbox: Option<Hitbox>,
+    notes_width: Pixels,
+    /// The note of each line on screen, with how warm its background is.
+    notes: Vec<(usize, ShapedLine, f32)>,
 }
 
 impl Render for CodeEditor {
@@ -1023,7 +1169,8 @@ impl Render for CodeEditor {
             .advance(font_id, FONT_SIZE, '0')
             .map(|size| size.width)
             .unwrap_or(px(7.5));
-        let gutter = self.gutter_width(advance);
+        let gutter = self.gutter_width(advance, &font, window);
+        let notes_width = self.notes_width(&font, window);
         let content = size(
             gutter + TEXT_PADDING * 2. + advance * self.widest as f32,
             LINE_HEIGHT * (self.line_count() as f32 + OVERSCROLL_LINES),
@@ -1047,7 +1194,9 @@ impl Render for CodeEditor {
             window,
             cx,
         );
+        let selector = entity.entity_id().as_u64();
         div()
+            .debug_selector(move || format!("code-editor-{selector}"))
             .key_context(context)
             .track_focus(&self.focus_handle)
             .relative()
@@ -1098,7 +1247,9 @@ impl Render for CodeEditor {
             )
             .child(
                 canvas(
-                    move |bounds, window, cx| prepaint(&entity, bounds, gutter, window, cx),
+                    move |bounds, window, cx| {
+                        prepaint(&entity, bounds, gutter, notes_width, window, cx)
+                    },
                     move |bounds, layout, window, cx| {
                         paint(&paint_entity, &focus, bounds, layout, window, cx)
                     },
@@ -1117,12 +1268,19 @@ fn prepaint(
     entity: &Entity<CodeEditor>,
     bounds: Bounds<Pixels>,
     gutter: Pixels,
+    notes_width: Pixels,
     window: &mut Window,
     cx: &mut App,
 ) -> Layout {
     let theme = cx.theme().clone();
     let font = gpui::font(theme.mono_font.clone());
     let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
+    let notes_hitbox = (notes_width > px(0.)).then(|| {
+        window.insert_hitbox(
+            Bounds::new(bounds.origin, size(notes_width, bounds.size.height)),
+            HitboxBehavior::Normal,
+        )
+    });
     // Bring the caret into view when it moved since the last frame.
     let text_left = bounds.origin.x + gutter + TEXT_PADDING;
     entity.update(cx, |editor, cx| {
@@ -1227,6 +1385,23 @@ fn prepaint(
             )
         })
         .collect();
+    let notes = match &editor.notes {
+        Some(notes) => (first..last)
+            .filter_map(|line| {
+                let note = notes.of_line(line)?;
+                let run = gpui::TextRun {
+                    color: theme.text_secondary,
+                    ..text_run(note, &font)
+                };
+                let shaped =
+                    window
+                        .text_system()
+                        .shape_line(note.text.clone(), FONT_SIZE, &[run], None);
+                Some((line, shaped, note.heat))
+            })
+            .collect(),
+        None => Vec::new(),
+    };
     let layout = Layout {
         hitbox,
         gutter,
@@ -1234,6 +1409,9 @@ fn prepaint(
         selection,
         caret,
         numbers,
+        notes_hitbox,
+        notes_width,
+        notes,
     };
     entity.update(cx, |editor, _| {
         editor.frame = Some(Frame {
@@ -1260,6 +1438,19 @@ fn paint(
     let cursor_line = editor.line_of(editor.cursor());
     let cursor_visible = editor.cursor_visible;
     let marks = editor.marks.clone();
+    let read_only = editor.read_only;
+    let note_of = |line: usize| {
+        editor
+            .notes
+            .as_ref()
+            .and_then(|notes| notes.lines.get(line).copied().flatten())
+    };
+    let hovered_note = editor.hovered_note.and_then(note_of);
+    let note_rows: Vec<Option<u32>> = layout
+        .notes
+        .iter()
+        .map(|(line, ..)| note_of(*line))
+        .collect();
     let line_top = |line: usize| bounds.origin.y + scroll.y + LINE_HEIGHT * line as f32;
     window.with_content_mask(Some(gpui::ContentMask { bounds }), |window| {
         for (line, _, _) in &layout.lines {
@@ -1311,6 +1502,37 @@ fn paint(
         );
         let gutter = Bounds::new(bounds.origin, size(layout.gutter, bounds.size.height));
         window.paint_quad(fill(gutter, theme.panel));
+        for ((line, shaped, heat), note) in layout.notes.iter().zip(&note_rows) {
+            let row = Bounds::new(
+                point(bounds.origin.x, line_top(*line)),
+                size(layout.notes_width, LINE_HEIGHT),
+            );
+            window.paint_quad(fill(row, theme.brand.opacity(0.05 + 0.27 * heat)));
+            if hovered_note.is_some() && *note == hovered_note {
+                window.paint_quad(fill(row, theme.hover));
+            }
+            window.with_content_mask(Some(gpui::ContentMask { bounds: row }), |window| {
+                shaped
+                    .paint(
+                        point(bounds.origin.x + NOTE_PADDING, line_top(*line)),
+                        LINE_HEIGHT,
+                        TextAlign::Left,
+                        None,
+                        window,
+                        cx,
+                    )
+                    .ok();
+            });
+        }
+        if layout.notes_width > px(0.) {
+            window.paint_quad(fill(
+                Bounds::new(
+                    point(bounds.origin.x + layout.notes_width, bounds.origin.y),
+                    size(px(1.), bounds.size.height),
+                ),
+                theme.border,
+            ));
+        }
         for (line, number) in &layout.numbers {
             let x = bounds.origin.x + layout.gutter - px(12.) - number.width();
             number
@@ -1326,16 +1548,16 @@ fn paint(
         }
     });
     window.set_cursor_style(CursorStyle::IBeam, &layout.hitbox);
-    if focused {
+    if let Some(notes) = &layout.notes_hitbox {
+        window.set_cursor_style(CursorStyle::PointingHand, notes);
+    }
+    if focused && !read_only {
         window.handle_input(focus, ElementInputHandler::new(bounds, entity.clone()), cx);
     }
     let hitbox = layout.hitbox.clone();
     let down = entity.clone();
     window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
-        if phase == DispatchPhase::Bubble
-            && event.button == MouseButton::Left
-            && hitbox.is_hovered(window)
-        {
+        if phase == DispatchPhase::Bubble && hitbox.is_hovered(window) {
             down.update(cx, |editor, cx| editor.on_mouse_down(event, window, cx));
         }
     });

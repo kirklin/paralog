@@ -1,4 +1,5 @@
 use crate::branches::BranchCommand;
+use crate::file_history::FileCommand;
 use crate::history::HistoryCommand;
 use crate::remote::RemoteCommand;
 use crate::stash::StashCommand;
@@ -11,6 +12,13 @@ pub enum Command {
     Remote(RemoteCommand),
     History(HistoryCommand),
     Stash(StashCommand),
+    File(FileCommand),
+}
+
+impl From<FileCommand> for Command {
+    fn from(command: FileCommand) -> Self {
+        Command::File(command)
+    }
 }
 
 impl From<BranchCommand> for Command {

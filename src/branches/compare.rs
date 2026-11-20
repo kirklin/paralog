@@ -16,6 +16,7 @@ use vcs::refs::Refs;
 use vcs::status::Status;
 
 use super::RefTarget;
+use crate::commands::Command;
 use crate::diff::{DiffRequest, Source};
 use crate::format::{relative_time, short_hash};
 use crate::i18n::{fill, t};
@@ -57,6 +58,8 @@ pub enum CompareEvent {
         requests: Vec<DiffRequest>,
         index: usize,
     },
+    /// The user picked a command for a file of the selected commit.
+    Command(Command),
 }
 
 /// The commits a branch has that the current branch lacks, and the other way round, with
@@ -96,6 +99,7 @@ impl CompareView {
                 requests: requests.clone(),
                 index: *index,
             }),
+            DetailsEvent::Command(command) => cx.emit(CompareEvent::Command(command.clone())),
         });
         let mut rows = Vec::new();
         for (index, (_, nodes)) in sections.iter().enumerate() {
@@ -384,6 +388,7 @@ pub fn open_compare(
             CompareEvent::OpenDiff { requests, index } => {
                 this.open_diff(requests.clone(), *index, window, cx)
             }
+            CompareEvent::Command(command) => this.run_command(command.clone(), window, cx),
         },
     );
     workspace.open_page(

@@ -8,6 +8,7 @@ use gpui::{
 };
 use ui::{ActiveTheme, Button, Icon, IconName, Modal, Popup, ToastAction, ToastKind, Toasts};
 
+use crate::annotate::{AnnotateEvent, AnnotateView};
 use crate::branches::compare::CompareView;
 use crate::branches::dialogs::{
     BlockedDialog, CheckoutRevisionDialog, ConfirmDialog, NewBranchDialog, NewTagDialog,
@@ -22,6 +23,8 @@ use crate::commands::Command;
 use crate::console::ConsoleView;
 use crate::diff::view::{DiffViewEvent, title_of};
 use crate::diff::{DiffRequest, DiffView};
+use crate::file_history::FileCommand;
+use crate::file_history::view::{FileHistoryEvent, FileHistoryView};
 use crate::history::HistoryCommand;
 use crate::history::dialogs::{MessageDialog, MessageFor, ResetDialog};
 use crate::history::menu::Selection;
@@ -94,6 +97,10 @@ pub enum PageView {
     Compare(Entity<CompareView>),
     /// A conflicted file being merged.
     Merge(Entity<MergeView>),
+    /// The commits that changed a file.
+    FileHistory(Entity<FileHistoryView>),
+    /// A file with who last changed each line.
+    Annotate(Entity<AnnotateView>),
 }
 
 impl PageView {
@@ -102,6 +109,8 @@ impl PageView {
             PageView::Diff(view) => view.focus_handle(cx),
             PageView::Compare(view) => view.focus_handle(cx),
             PageView::Merge(view) => view.focus_handle(cx),
+            PageView::FileHistory(view) => view.focus_handle(cx),
+            PageView::Annotate(view) => view.focus_handle(cx),
         }
     }
 
@@ -110,6 +119,8 @@ impl PageView {
             PageView::Diff(view) => view.clone().into_any_element(),
             PageView::Compare(view) => view.clone().into_any_element(),
             PageView::Merge(view) => view.clone().into_any_element(),
+            PageView::FileHistory(view) => view.clone().into_any_element(),
+            PageView::Annotate(view) => view.clone().into_any_element(),
         }
     }
 }
@@ -579,6 +590,7 @@ impl Workspace {
             Command::Remote(command) => self.run_remote_command(command, window, cx),
             Command::History(command) => self.run_history_command(command, window, cx),
             Command::Stash(command) => self.run_stash_command(command, window, cx),
+            Command::File(command) => self.run_file_command(command, window, cx),
         }
     }
 
@@ -988,37 +1000,205 @@ impl Workspace {
         self.active_tab
     }
 
+    /// What the active tab shows, when it is one of the extra tabs.
+    fn active_page(&self) -> Option<&PageView> {
+        match self.active_tab {
+            Tab::Page(index) => Some(&self.pages.get(index)?.view),
+            Tab::Log | Tab::Console => None,
+        }
+    }
+
     /// The comparison shown in the active tab.
     pub fn active_diff(&self) -> Option<&Entity<DiffView>> {
-        match self.active_tab {
-            Tab::Page(index) => match &self.pages.get(index)?.view {
-                PageView::Diff(view) => Some(view),
-                PageView::Compare(_) | PageView::Merge(_) => None,
-            },
-            Tab::Log | Tab::Console => None,
+        match self.active_page()? {
+            PageView::Diff(view) => Some(view),
+            _ => None,
         }
     }
 
     /// The comparison of branches shown in the active tab.
     pub fn active_compare(&self) -> Option<&Entity<CompareView>> {
-        match self.active_tab {
-            Tab::Page(index) => match &self.pages.get(index)?.view {
-                PageView::Compare(view) => Some(view),
-                PageView::Diff(_) | PageView::Merge(_) => None,
-            },
-            Tab::Log | Tab::Console => None,
+        match self.active_page()? {
+            PageView::Compare(view) => Some(view),
+            _ => None,
         }
     }
 
     /// The merge shown in the active tab.
     pub fn active_merge(&self) -> Option<&Entity<MergeView>> {
-        match self.active_tab {
-            Tab::Page(index) => match &self.pages.get(index)?.view {
-                PageView::Merge(view) => Some(view),
-                PageView::Diff(_) | PageView::Compare(_) => None,
-            },
-            Tab::Log | Tab::Console => None,
+        match self.active_page()? {
+            PageView::Merge(view) => Some(view),
+            _ => None,
         }
+    }
+
+    /// The file history shown in the active tab.
+    pub fn active_file_history(&self) -> Option<&Entity<FileHistoryView>> {
+        match self.active_page()? {
+            PageView::FileHistory(view) => Some(view),
+            _ => None,
+        }
+    }
+
+    /// The blamed file shown in the active tab.
+    pub fn active_annotate(&self) -> Option<&Entity<AnnotateView>> {
+        match self.active_page()? {
+            PageView::Annotate(view) => Some(view),
+            _ => None,
+        }
+    }
+
+    /// Does what a command about a file asks: shows its history or who changed its lines,
+    /// finds a commit in the log, or restores an earlier version of the file.
+    pub fn run_file_command(
+        &mut self,
+        command: FileCommand,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match command {
+            FileCommand::ShowHistory { repo, path } => {
+                self.open_file_history(repo, path, window, cx)
+            }
+            FileCommand::Annotate {
+                repo,
+                path,
+                revision,
+                line,
+            } => self.open_annotate(repo, path, revision, line, window, cx),
+            FileCommand::ShowInLog { repo, commit } => {
+                self.log
+                    .update(cx, |log, cx| log.go_to(CommitKey { repo, id: commit }, cx));
+                self.activate(Tab::Log, window, cx);
+            }
+            FileCommand::Restore {
+                repo,
+                commit,
+                path_then,
+                path,
+            } => {
+                let title = FileCommand::Restore {
+                    repo,
+                    commit,
+                    path_then: path_then.clone(),
+                    path: path.clone(),
+                }
+                .title();
+                self.project.update(cx, |project, cx| {
+                    project.run_operation(
+                        title,
+                        move |context| {
+                            crate::file_history::restore(context, repo, commit, &path_then, &path)
+                        },
+                        cx,
+                    );
+                });
+            }
+        }
+    }
+
+    /// Shows the commits that changed file `path` of repository `repo` in a tab, reusing the
+    /// tab that shows them already.
+    pub fn open_file_history(
+        &mut self,
+        repo: usize,
+        path: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let existing = self.pages.iter().position(|page| match &page.view {
+            PageView::FileHistory(view) => {
+                let view = view.read(cx);
+                view.repo() == repo && view.path() == path
+            }
+            _ => false,
+        });
+        if let Some(position) = existing {
+            self.activate(Tab::Page(position), window, cx);
+            return;
+        }
+        let project = self.project.clone();
+        let name = file_name(&path);
+        let view = cx.new(|cx| FileHistoryView::new(project, repo, path, cx));
+        let subscription = cx.subscribe_in(
+            &view,
+            window,
+            |this, _, event: &FileHistoryEvent, window, cx| match event {
+                FileHistoryEvent::OpenDiff { requests, index } => {
+                    this.open_diff(requests.clone(), *index, window, cx)
+                }
+                FileHistoryEvent::Command(command) => this.run_command(command.clone(), window, cx),
+                FileHistoryEvent::Failed { title, error } => {
+                    this.report(title, &Err(error.clone()), window, cx)
+                }
+            },
+        );
+        self.open_page(
+            PageView::FileHistory(view),
+            fill(t().history_tab, &[("name", &name)]).into(),
+            IconName::History,
+            subscription,
+            window,
+            cx,
+        );
+    }
+
+    /// Shows who last changed each line of file `path` of repository `repo`, as commit
+    /// `revision` or the working tree has it, in a tab, reusing the tab that shows it already.
+    pub fn open_annotate(
+        &mut self,
+        repo: usize,
+        path: String,
+        revision: Option<vcs::ObjectId>,
+        line: Option<u32>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let existing = self.pages.iter().position(|page| match &page.view {
+            PageView::Annotate(view) => {
+                let view = view.read(cx);
+                view.repo() == repo && view.path() == path && view.revision() == revision
+            }
+            _ => false,
+        });
+        if let Some(position) = existing {
+            if let (Some(line), PageView::Annotate(view)) = (line, &self.pages[position].view) {
+                view.update(cx, |view, cx| view.reveal_line(line, cx));
+            }
+            self.activate(Tab::Page(position), window, cx);
+            return;
+        }
+        let project = self.project.clone();
+        let name = file_name(&path);
+        let title = match revision {
+            Some(revision) => fill(
+                t().annotate_revision_tab,
+                &[
+                    ("name", &name),
+                    ("hash", &crate::format::short_hash(&revision, 8)),
+                ],
+            ),
+            None => fill(t().annotate_tab, &[("name", &name)]),
+        };
+        let view = cx.new(|cx| AnnotateView::new(project, repo, path, revision, line, window, cx));
+        let subscription = cx.subscribe_in(
+            &view,
+            window,
+            |this, _, event: &AnnotateEvent, window, cx| match event {
+                AnnotateEvent::OpenDiff { requests, index } => {
+                    this.open_diff(requests.clone(), *index, window, cx)
+                }
+                AnnotateEvent::Command(command) => this.run_command(command.clone(), window, cx),
+            },
+        );
+        self.open_page(
+            PageView::Annotate(view),
+            title.into(),
+            IconName::TextSearch,
+            subscription,
+            window,
+            cx,
+        );
     }
 
     /// Opens conflicted file `path` of repository `repo` in a merge tab, or shows the one
@@ -1035,7 +1215,7 @@ impl Workspace {
                 let view = view.read(cx);
                 view.repo() == repo && view.path() == path
             }
-            PageView::Diff(_) | PageView::Compare(_) => false,
+            _ => false,
         });
         if let Some(position) = existing {
             self.activate(Tab::Page(position), window, cx);
@@ -1231,7 +1411,7 @@ impl Workspace {
                 .read(cx)
                 .request()
                 .is_some_and(|shown| *shown == request),
-            PageView::Compare(_) | PageView::Merge(_) => false,
+            _ => false,
         });
         if let Some(position) = existing {
             self.activate(Tab::Page(position), window, cx);
@@ -1720,6 +1900,11 @@ fn run_history_operation(project: &Entity<Project>, command: HistoryCommand, cx:
             cx,
         );
     });
+}
+
+/// The last part of a path from the root of the working tree.
+fn file_name(path: &str) -> String {
+    path.rsplit('/').next().unwrap_or(path).to_owned()
 }
 
 /// A file name for a patch from a commit subject: its words joined by dashes.
