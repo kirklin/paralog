@@ -566,6 +566,26 @@ pub fn hermetic_git() {
     ]);
 }
 
+/// Starts `cx` as the app on the settings in `file`, in Chinese unless they name a language.
+/// The language comes from the settings as the app starts, since it is one for every test
+/// the process runs at once.
+pub fn start_app(file: PathBuf, cx: &mut gpui::TestAppContext) {
+    hermetic_git();
+    let mut settings = paralog::settings::SettingsStore::load(file.clone())
+        .expect("the settings can be read")
+        .settings()
+        .clone();
+    settings.language.get_or_insert(paralog::i18n::Locale::ZhCn);
+    std::fs::create_dir_all(file.parent().expect("the settings are in a folder"))
+        .expect("the folder of the settings can be made");
+    std::fs::write(
+        &file,
+        serde_json::to_vec(&settings).expect("the settings are JSON"),
+    )
+    .expect("the settings can be written");
+    cx.update(|cx| paralog::init(cx, file));
+}
+
 /// Opens `fixture` in a window with Chinese text and waits for its history and changes.
 pub fn open_workspace<'a>(
     fixture: &Fixture,
@@ -574,10 +594,7 @@ pub fn open_workspace<'a>(
     gpui::Entity<paralog::workspace::Workspace>,
     &'a mut gpui::VisualTestContext,
 ) {
-    hermetic_git();
-    let settings_file = fixture.settings_file();
-    cx.update(|cx| paralog::init(cx, settings_file));
-    paralog::i18n::set_locale(paralog::i18n::Locale::ZhCn);
+    start_app(fixture.settings_file(), cx);
     let project = cx
         .update(|cx| paralog::project::Project::open(fixture.path(), cx))
         .expect("the fixture opens");

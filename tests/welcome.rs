@@ -6,7 +6,7 @@ use gpui::{Entity, TestAppContext, VisualTestContext, WindowHandle, px};
 use paralog::settings::{Settings, SettingsStore};
 use paralog::welcome::{Checkout, Page, Welcome};
 use paralog::windows::{self, Windows};
-use support::{Fixture, click, hermetic_git, named_projects, wait};
+use support::{Fixture, click, named_projects, start_app, wait};
 use tempfile::TempDir;
 use ui::{Accent, ActiveTheme as _, Appearance, CodeTheme, Menu, ThemeMode};
 
@@ -26,10 +26,7 @@ impl App {
 
     /// Starts `cx` as the app on the same settings, as after quitting and starting again.
     fn init(&self, cx: &mut TestAppContext) {
-        hermetic_git();
-        let file = self.file();
-        cx.update(|cx| paralog::init(cx, file));
-        paralog::i18n::set_locale(paralog::i18n::Locale::ZhCn);
+        start_app(self.file(), cx);
     }
 
     fn file(&self) -> PathBuf {
