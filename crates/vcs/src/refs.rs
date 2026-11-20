@@ -324,6 +324,15 @@ pub fn operation(repo: &gix::Repository) -> Option<Operation> {
     })
 }
 
+/// What the repository containing `folder` has checked out, or `None` when `folder` is not
+/// inside a repository, as a folder holding several repositories is not.
+pub fn head_of(folder: &std::path::Path) -> Result<Option<Head>> {
+    let Ok(repo) = gix::ThreadSafeRepository::discover(folder) else {
+        return Ok(None);
+    };
+    read_head(&repo.to_thread_local()).map(Some)
+}
+
 fn read_head(repo: &gix::Repository) -> Result<Head> {
     let head = repo.head().context("HEAD can be read")?;
     let branch = head

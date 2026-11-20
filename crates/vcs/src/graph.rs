@@ -267,7 +267,10 @@ pub fn ranks(order: &[u32]) -> Vec<u32> {
     rank
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "kebab-case")]
 pub enum SortMode {
     /// Lines of history stay together: below a merge come the commits it brought in.
     #[default]

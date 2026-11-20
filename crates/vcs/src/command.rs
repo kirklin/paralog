@@ -205,6 +205,46 @@ fn base_environment(command: &mut Command) {
 /// Extra environment for every command, such as the program that answers password prompts.
 static EXTRA_ENVIRONMENT: Mutex<Vec<(OsString, OsString)>> = Mutex::new(Vec::new());
 
+/// The Git program the user chose; `git` found on the search path when unset.
+static PROGRAM: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+/// Runs `program` for every later command, or `git` from the search path when `None`.
+pub fn set_program(program: Option<PathBuf>) {
+    *PROGRAM.lock() = program;
+}
+
+/// The Git program commands run.
+pub fn program() -> PathBuf {
+    PROGRAM
+        .lock()
+        .clone()
+        .unwrap_or_else(|| PathBuf::from("git"))
+}
+
+/// The version `program` reports, such as `2.47.1`, or why it could not be run.
+pub fn version(program: &Path) -> Result<String> {
+    let output = Command::new(program)
+        .arg("--version")
+        .stdin(Stdio::null())
+        .output()
+        .with_context(|| format!("{} can be started", program.display()))?;
+    let text = String::from_utf8_lossy(&output.stdout);
+    anyhow::ensure!(
+        output.status.success(),
+        "{} --version failed: {}",
+        program.display(),
+        String::from_utf8_lossy(&output.stderr).trim()
+    );
+    let version = text.trim().strip_prefix("git version ").with_context(|| {
+        format!(
+            "{} is not Git: it says {:?}",
+            program.display(),
+            text.trim()
+        )
+    })?;
+    Ok(version.to_owned())
+}
+
 /// Sets environment variables every later command gets, replacing earlier values of the same
 /// variables and keeping the others.
 pub fn set_environment(variables: Vec<(OsString, OsString)>) {
@@ -222,7 +262,7 @@ pub fn run(command: &GitCommand, repo_name: &str, console: &Console) -> Result<O
         repo: repo_name.to_owned(),
         text: command.display(),
     });
-    let mut process = Command::new("git");
+    let mut process = Command::new(program());
     process
         .args(["-c", "core.quotepath=false", "-c", "color.ui=false"])
         .args(&command.args)
@@ -359,5 +399,22 @@ mod tests {
                 ..
             }
         )));
+    }
+
+    #[test]
+    fn tells_the_version_of_a_git_program_and_rejects_others() {
+        let version = version(Path::new("git")).unwrap();
+        assert!(
+            version.starts_with(|first: char| first.is_ascii_digit()),
+            "{version}"
+        );
+        let missing = version_error(Path::new("/nowhere/git"));
+        assert!(missing.contains("/nowhere/git can be started"), "{missing}");
+        let other = version_error(Path::new("/bin/echo"));
+        assert!(other.contains("is not Git"), "{other}");
+    }
+
+    fn version_error(program: &Path) -> String {
+        format!("{:#}", version(program).unwrap_err())
     }
 }
