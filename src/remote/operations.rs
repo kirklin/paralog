@@ -71,7 +71,10 @@ fn updated_notice(totals: (usize, usize)) -> Notice {
 }
 
 /// The notice for local changes that came back from the stash with conflicts, if they did.
-fn autostash_conflicts(context: &OperationContext, repo: usize) -> Result<Option<Notice>> {
+pub(crate) fn autostash_conflicts(
+    context: &OperationContext,
+    repo: usize,
+) -> Result<Option<Notice>> {
     if !vcs::status::has_conflicts(&context.repos[repo].repo)? {
         return Ok(None);
     }
@@ -97,7 +100,7 @@ pub fn push(context: &OperationContext, pushes: &[PushSpec]) -> Result<Report> {
     let mut rejected = Vec::new();
     for spec in pushes {
         let mut args: Vec<String> = vec!["push".into(), "--progress".into()];
-        if spec.set_upstream {
+        if spec.set_upstream && spec.up_to.is_none() {
             args.push("--set-upstream".into());
         }
         if spec.force {
@@ -109,10 +112,11 @@ pub fn push(context: &OperationContext, pushes: &[PushSpec]) -> Result<Report> {
             PushTags::None => {}
         }
         args.push(spec.remote.clone());
-        args.push(format!(
-            "refs/heads/{}:refs/heads/{}",
-            spec.source, spec.target
-        ));
+        let source = match spec.up_to {
+            Some(commit) => commit.to_string(),
+            None => format!("refs/heads/{}", spec.source),
+        };
+        args.push(format!("{source}:refs/heads/{}", spec.target));
         let command = context.command(spec.repo, &args);
         let output = context.run(spec.repo, &command)?;
         if output.success() {

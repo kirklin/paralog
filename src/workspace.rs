@@ -18,7 +18,7 @@ use crate::branches::dialogs::{
     BlockedDialog, CheckoutRevisionDialog, ConfirmDialog, NewBranchDialog, NewTagDialog,
     RenameDialog,
 };
-use crate::branches::popup::{BranchPopup, BranchPopupEvent};
+use crate::branches::popup::{BranchPopup, BranchPopupEvent, Stopped};
 use crate::branches::{BranchCommand, operations};
 use crate::changes::panel::{CommitPanel, CommitPanelEvent};
 use crate::changes::rollback::RollbackDialog;
@@ -26,10 +26,15 @@ use crate::commands::Command;
 use crate::console::ConsoleView;
 use crate::diff::view::{DiffViewEvent, title_of};
 use crate::diff::{DiffRequest, DiffView};
+use crate::history::HistoryCommand;
+use crate::history::dialogs::{MessageDialog, MessageFor, ResetDialog};
+use crate::history::menu::Selection;
+use crate::history::operations::operation_name;
+use crate::history::rebase_dialog::RebaseDialog;
 use crate::i18n::{fill, t};
 use crate::log::LogView;
 use crate::log::model::RefKind;
-use crate::log::view::LogViewEvent;
+use crate::log::view::{CommitKey, LogViewEvent};
 use crate::project::{Notice, Project, ProjectEvent, Report};
 use crate::remote::RemoteCommand;
 use crate::remote::askpass;
@@ -319,8 +324,22 @@ impl Workspace {
             .data()
             .map(|data| data.tracking.clone())
             .unwrap_or_default();
-        let (entries, current, repos) = {
+        let (entries, current, repos, stopped) = {
             let project = self.project.read(cx);
+            let many = project.repos().len() > 1;
+            let stopped = project
+                .repos()
+                .iter()
+                .enumerate()
+                .filter_map(|(repo, state)| {
+                    let operation = state.refs.operation?;
+                    Some(Stopped {
+                        repo,
+                        operation,
+                        repo_name: many.then(|| state.repo.name().to_owned()),
+                    })
+                })
+                .collect();
             (
                 crate::branches::popup::collect_entries(project, &tracking),
                 project
@@ -328,9 +347,10 @@ impl Workspace {
                     .first()
                     .and_then(|state| state.refs.head.branch().map(str::to_owned)),
                 project.repos().len(),
+                stopped,
             )
         };
-        let popup = cx.new(|cx| BranchPopup::new(entries, current, repos, window, cx));
+        let popup = cx.new(|cx| BranchPopup::new(entries, current, repos, stopped, window, cx));
         let subscription = cx.subscribe_in(
             &popup,
             window,
@@ -359,6 +379,196 @@ impl Workspace {
         match command {
             Command::Branch(command) => self.run_branch_command(command, window, cx),
             Command::Remote(command) => self.run_remote_command(command, window, cx),
+            Command::History(command) => self.run_history_command(command, window, cx),
+        }
+    }
+
+    /// What the log knows about `commits` of repository `repo`, from its latest graph.
+    fn selection_of(&self, repo: usize, commits: &[vcs::ObjectId], cx: &App) -> Option<Selection> {
+        let data = self.log.read(cx).data()?;
+        let keys = commits
+            .iter()
+            .map(|id| CommitKey { repo, id: *id })
+            .collect();
+        Some(Selection::of(data, keys))
+    }
+
+    /// The whole message of `commit` in repository `repo`.
+    fn message_of(&self, repo: usize, commit: vcs::ObjectId, cx: &App) -> String {
+        let gix = self.project.read(cx).repos()[repo].repo.gix();
+        vcs::history::details(&gix, commit)
+            .expect("a commit picked in the log can be read")
+            .message
+    }
+
+    /// Puts `message` into the commit panel and shows the panel with the message focused.
+    fn fill_commit_message(
+        &mut self,
+        message: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let input = self.commit_panel.read(cx).message().clone();
+        input.update(cx, |input, cx| input.set_text(message, cx));
+        self.focus_commit_message(window, cx);
+    }
+
+    /// Does what a command about commits asks: opens the dialog that asks for more, or runs it.
+    pub fn run_history_command(
+        &mut self,
+        command: HistoryCommand,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let project = self.project.clone();
+        match command {
+            HistoryCommand::Reset {
+                repo,
+                commit,
+                mode: None,
+            } => {
+                let message = self.message_of(repo, commit, cx);
+                let subject = message.lines().next().unwrap_or_default().to_owned();
+                let dialog = cx.new(|cx| ResetDialog::new(project, repo, commit, &subject, cx));
+                self.open_modal(dialog, window, cx);
+            }
+            HistoryCommand::Reword {
+                repo,
+                commit,
+                message: None,
+            } => {
+                let message = self.message_of(repo, commit, cx);
+                let pushed = self
+                    .selection_of(repo, &[commit], cx)
+                    .is_some_and(|selection| selection.pushed);
+                let dialog = cx.new(|cx| {
+                    MessageDialog::new(
+                        project,
+                        MessageFor::Reword { repo, commit },
+                        message,
+                        pushed,
+                        window,
+                        cx,
+                    )
+                });
+                self.open_modal(dialog, window, cx);
+            }
+            HistoryCommand::Squash {
+                repo,
+                commits,
+                message: None,
+            } => {
+                let message = commits
+                    .iter()
+                    .map(|commit| self.message_of(repo, *commit, cx))
+                    .collect::<Vec<_>>()
+                    .join("\n\n");
+                let pushed = self
+                    .selection_of(repo, &commits, cx)
+                    .is_some_and(|selection| selection.pushed);
+                let dialog = cx.new(|cx| {
+                    MessageDialog::new(
+                        project,
+                        MessageFor::Squash { repo, commits },
+                        message,
+                        pushed,
+                        window,
+                        cx,
+                    )
+                });
+                self.open_modal(dialog, window, cx);
+            }
+            HistoryCommand::Rebase {
+                repo,
+                base,
+                steps: None,
+            } => {
+                let Some(data) = self.log.read(cx).data().cloned() else {
+                    return;
+                };
+                let selection = Selection::of(&data, vec![CommitKey { repo, id: base }]);
+                let line = selection
+                    .line
+                    .expect("the menu offers rebasing only along a line of commits");
+                let dialog = cx.new(|cx| {
+                    RebaseDialog::new(project, data, repo, &line, selection.pushed, window, cx)
+                });
+                self.open_modal(dialog, window, cx);
+            }
+            HistoryCommand::Drop { repo, commits }
+                if self
+                    .selection_of(repo, &commits, cx)
+                    .is_some_and(|selection| selection.pushed) =>
+            {
+                let command = HistoryCommand::Drop { repo, commits };
+                let dialog = cx.new(|cx| {
+                    ConfirmDialog::new(
+                        t().drop_pushed_title,
+                        t().pushed_warning,
+                        t().action_drop,
+                        move |cx| run_history_operation(&project, command, cx),
+                        cx,
+                    )
+                });
+                self.open_modal(dialog, window, cx);
+            }
+            HistoryCommand::CreatePatch {
+                repo,
+                commits,
+                path: None,
+            } => {
+                let root = self.project.read(cx).repos()[repo].repo.root().to_owned();
+                let subject = self
+                    .message_of(repo, commits[commits.len() - 1], cx)
+                    .lines()
+                    .next()
+                    .unwrap_or_default()
+                    .to_owned();
+                let name = format!("{}.patch", patch_file_stem(&subject));
+                let chosen = cx.prompt_for_new_path(&root, Some(&name));
+                cx.spawn_in(window, async move |this, cx| {
+                    let path = match chosen.await {
+                        Ok(Ok(Some(path))) => path,
+                        Ok(Ok(None)) | Err(_) => return,
+                        Ok(Err(error)) => {
+                            this.update_in(cx, |this, window, cx| {
+                                this.show_error(t().create_patch, format!("{error:#}"), window, cx)
+                            })
+                            .ok();
+                            return;
+                        }
+                    };
+                    this.update_in(cx, |this, window, cx| {
+                        this.run_history_command(
+                            HistoryCommand::CreatePatch {
+                                repo,
+                                commits,
+                                path: Some(path),
+                            },
+                            window,
+                            cx,
+                        )
+                    })
+                    .ok();
+                })
+                .detach();
+            }
+            HistoryCommand::PrepareFixup {
+                repo,
+                commit,
+                squash,
+            } => {
+                let subject = self
+                    .message_of(repo, commit, cx)
+                    .lines()
+                    .next()
+                    .unwrap_or_default()
+                    .to_owned();
+                let prefix = if squash { "squash!" } else { "fixup!" };
+                self.fill_commit_message(format!("{prefix} {subject}"), window, cx);
+            }
+            HistoryCommand::FillMessage(message) => self.fill_commit_message(message, window, cx),
+            command => run_history_operation(&project, command, cx),
         }
     }
 
@@ -382,14 +592,23 @@ impl Workspace {
     ) {
         let project = self.project.clone();
         match command {
-            RemoteCommand::Push { repos, branch } => {
+            RemoteCommand::Push {
+                repos,
+                branch,
+                up_to,
+            } => {
                 // The commits to push come from the graph, so it must show the latest refs,
                 // which a commit just made may not have reached yet.
                 let Some(data) = self.log.read(cx).current_data(cx).cloned() else {
-                    self.pending_push = Some(RemoteCommand::Push { repos, branch });
+                    self.pending_push = Some(RemoteCommand::Push {
+                        repos,
+                        branch,
+                        up_to,
+                    });
                     return;
                 };
-                let dialog = cx.new(|cx| PushDialog::new(project, data, repos, branch, window, cx));
+                let dialog =
+                    cx.new(|cx| PushDialog::new(project, data, repos, branch, up_to, window, cx));
                 self.open_modal(dialog, window, cx);
             }
             RemoteCommand::ResolveRejected(pushes) => {
@@ -771,11 +990,13 @@ impl Workspace {
                 .refs
                 .head
                 .branch()
-                .map(str::to_owned)
-                .unwrap_or_else(|| "HEAD".to_owned())
+                .or(single.refs.rebasing.as_deref())
+                .unwrap_or("HEAD")
+                .to_owned()
                 .into(),
             many => fill(t().repository_count, &[("count", &many.len())]).into(),
         };
+        let stopped = repos.iter().find_map(|state| state.refs.operation);
         let loading = project.loading();
         let running = project.running().cloned();
         let waiting = project.waiting();
@@ -823,6 +1044,21 @@ impl Workspace {
                     .hover(|style| style.bg(theme.hover))
                     .child(Icon::new(IconName::GitBranch).size(px(14.)))
                     .child(branch)
+                    .when_some(stopped, |this, operation| {
+                        this.child(
+                            div()
+                                .debug_selector(|| "operation-badge".to_owned())
+                                .px(px(5.))
+                                .rounded(px(4.))
+                                .bg(theme.warning_soft)
+                                .text_size(px(11.))
+                                .text_color(theme.warning_text)
+                                .child(fill(
+                                    t().operation_in_progress,
+                                    &[("operation", &operation_name(operation))],
+                                )),
+                        )
+                    })
                     .child(Icon::new(IconName::ChevronDown).size(px(12.)))
                     .tooltip(ui::Tooltip::text_with_shortcut(
                         t().branch_popup_tooltip,
@@ -865,6 +1101,7 @@ impl Workspace {
                             RemoteCommand::Push {
                                 repos,
                                 branch: None,
+                                up_to: None,
                             },
                             window,
                             cx,
@@ -1083,6 +1320,7 @@ impl Render for Workspace {
                     RemoteCommand::Push {
                         repos,
                         branch: None,
+                        up_to: None,
                     },
                     window,
                     cx,
@@ -1140,6 +1378,33 @@ impl Render for Workspace {
             .child(self.toasts.clone())
             .children(self.popup.as_ref().map(|popup| popup.render()))
             .children(self.modal.as_ref().map(|modal| modal.render(cx)))
+    }
+}
+
+fn run_history_operation(project: &Entity<Project>, command: HistoryCommand, cx: &mut App) {
+    project.update(cx, |project, cx| {
+        project.run_operation(
+            command.title(),
+            move |context| crate::history::operations::run(context, command),
+            cx,
+        );
+    });
+}
+
+/// A file name for a patch from a commit subject: its words joined by dashes.
+fn patch_file_stem(subject: &str) -> String {
+    let stem: String = subject
+        .split(|character: char| !character.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .collect::<Vec<_>>()
+        .join("-")
+        .chars()
+        .take(60)
+        .collect();
+    if stem.is_empty() {
+        "patch".to_owned()
+    } else {
+        stem
     }
 }
 

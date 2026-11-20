@@ -107,6 +107,7 @@ fn pushes_a_new_branch_under_the_name_given_and_tracks_it(cx: &mut TestAppContex
         RemoteCommand::Push {
             repos: vec![0],
             branch: None,
+            up_to: None,
         },
         cx,
     );
@@ -221,6 +222,7 @@ fn a_rejected_push_of_another_branch_says_to_check_it_out(cx: &mut TestAppContex
         RemoteCommand::Push {
             repos: vec![0],
             branch: Some("release".to_owned()),
+            up_to: None,
         },
         cx,
     );

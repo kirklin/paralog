@@ -11,6 +11,7 @@ use ui::{
     ActiveTheme, Button, CheckState, Checkbox, Icon, IconName, InputField, MODAL_PRIORITY, Menu,
     Popup, TextInput, TextInputEvent, Theme,
 };
+use vcs::ObjectId;
 
 use super::{PushSpec, PushTags, RemoteCommand, operations};
 use crate::i18n::t;
@@ -27,6 +28,8 @@ pub struct PushPlan {
     pub repo: usize,
     pub repo_name: SharedString,
     pub source: String,
+    /// The commit of `source` to push up to, when not its tip.
+    pub up_to: Option<ObjectId>,
     pub remote: String,
     pub target: Entity<TextInput>,
     pub has_upstream: bool,
@@ -80,12 +83,13 @@ impl Focusable for PushDialog {
 }
 
 /// What repository `repo`, read as `state`, would push from `branch`, the current branch
-/// when absent.
+/// when absent, up to commit `up_to` when given.
 fn plan(
     state: &RepoState,
     data: &LogData,
     repo: usize,
     branch: Option<&str>,
+    up_to: Option<ObjectId>,
     window: &mut Window,
     cx: &mut App,
 ) -> Option<PushPlan> {
@@ -114,7 +118,7 @@ fn plan(
         (None, _) => problem = Some(t().no_remote.into()),
         (_, None) => problem = Some(t().detached_head.into()),
         (Some(remote), Some(local)) => {
-            let tip = data.node_of(repo, &local.target);
+            let tip = data.node_of(repo, &up_to.unwrap_or(local.target));
             // What the remote already has: the upstream, or anything on that remote.
             let known: Vec<u32> = match upstream {
                 Some(upstream) => data.node_of(repo, &upstream.target).into_iter().collect(),
@@ -139,6 +143,7 @@ fn plan(
         repo,
         repo_name: state.repo.name().to_owned().into(),
         source,
+        up_to,
         remote: remote.unwrap_or_default(),
         target,
         has_upstream: upstream.is_some(),
@@ -153,13 +158,15 @@ impl PushDialog {
         data: Arc<LogData>,
         repos: Vec<usize>,
         branch: Option<String>,
+        up_to: Option<ObjectId>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let states: Vec<RepoState> = project.read(cx).repos().to_vec();
         let mut plans = Vec::new();
         for repo in repos {
-            if let Some(plan) = plan(&states[repo], &data, repo, branch.as_deref(), window, cx) {
+            let branch = branch.as_deref();
+            if let Some(plan) = plan(&states[repo], &data, repo, branch, up_to, window, cx) {
                 plans.push(plan);
             }
         }
@@ -307,6 +314,7 @@ impl PushDialog {
                 repo: plan.repo,
                 remote: plan.remote.clone(),
                 source: plan.source.clone(),
+                up_to: plan.up_to,
                 target: plan.target.read(cx).text().trim().to_owned(),
                 set_upstream: !plan.has_upstream,
                 force,

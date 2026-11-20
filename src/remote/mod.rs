@@ -3,6 +3,8 @@ pub mod dialogs;
 pub mod operations;
 pub mod push;
 
+use vcs::ObjectId;
+
 /// Which tags go along with a push.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum PushTags {
@@ -19,6 +21,8 @@ pub struct PushSpec {
     pub remote: String,
     /// The local branch.
     pub source: String,
+    /// The commit of `source` to push up to, when not its tip.
+    pub up_to: Option<ObjectId>,
     /// The branch on the remote.
     pub target: String,
     pub set_upstream: bool,
@@ -45,10 +49,12 @@ pub struct PullSpec {
 /// Something to do with remotes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RemoteCommand {
-    /// Opens the push dialog for `branch`, the current branch when absent.
+    /// Opens the push dialog for `branch`, the current branch when absent, with its commits
+    /// up to `up_to` when given.
     Push {
         repos: Vec<usize>,
         branch: Option<String>,
+        up_to: Option<ObjectId>,
     },
     PushNow(Vec<PushSpec>),
     /// Asks what to do about pushes the remote turned down.

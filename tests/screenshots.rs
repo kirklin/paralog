@@ -7,6 +7,9 @@ use std::time::{Duration, Instant};
 use gpui::{AppContext as _, HeadlessAppContext, WindowHandle, point, px, size};
 use paralog::branches::dialogs::{BlockedDialog, NewBranchDialog};
 use paralog::branches::{BranchCommand, Mode, RefTarget};
+use paralog::history::dialogs::{MessageDialog, ResetDialog};
+use paralog::history::rebase_dialog::RebaseDialog;
+use paralog::history::{HistoryCommand, RebaseAction};
 use paralog::i18n::{Locale, set_locale};
 use paralog::log::model::RefKind;
 use paralog::log::view::FilterKind;
@@ -519,6 +522,150 @@ fn main() {
         }
     }
 
+    if wanted("history") {
+        for variant in &VARIANTS[..2] {
+            let (fixture, _origin) = Fixture::with_origin();
+            fixture.git(&["switch", "-q", "-c", "other"]);
+            fixture.commit(
+                "src/helper.rs",
+                "pub fn help() {}",
+                "feat(other): add a helper",
+            );
+            fixture.git(&["switch", "-q", "main"]);
+            fixture.commit(
+                "src/config.rs",
+                "pub struct Config;",
+                "feat: parse the config",
+            );
+            fixture.commit("src/main.rs", "// exit", "fix(cli): 保持退出码不变");
+            fixture.commit("README.md", "flags", "docs: describe the flags");
+            let base = fixture.git(&["rev-parse", "HEAD~2"]);
+            let base = vcs::ObjectId::from_hex(base.as_bytes()).expect("git prints hashes");
+            let window = harness.open(fixture.path(), variant);
+            let update = |harness: &mut Harness,
+                          change: &dyn Fn(
+                &mut Workspace,
+                &mut gpui::Window,
+                &mut gpui::Context<Workspace>,
+            )| {
+                harness
+                    .cx
+                    .update(|cx| {
+                        window.update(cx, |workspace, window, cx| change(workspace, window, cx))
+                    })
+                    .expect("the window is open");
+                harness.cx.run_until_parked();
+            };
+
+            update(&mut harness, &|workspace, window, cx| {
+                workspace.log().update(cx, |log, cx| {
+                    log.reveal_row(1, cx);
+                    log.open_commit_menu(point(px(620.), px(250.)), window, cx);
+                });
+            });
+            harness.capture(window, "scratch");
+            harness.capture(window, &format!("commit-menu-{}", variant.suffix));
+            update(&mut harness, &|workspace, _, cx| {
+                let menu = workspace
+                    .log()
+                    .read(cx)
+                    .context_menu()
+                    .expect("the menu is open");
+                menu.update(cx, |_, cx| cx.emit(gpui::DismissEvent));
+            });
+
+            update(&mut harness, &|workspace, window, cx| {
+                workspace.run_history_command(
+                    HistoryCommand::Reset {
+                        repo: 0,
+                        commit: base,
+                        mode: None,
+                    },
+                    window,
+                    cx,
+                )
+            });
+            harness.capture(window, "scratch");
+            harness.capture(window, &format!("reset-{}", variant.suffix));
+            dismiss::<ResetDialog>(&mut harness, window);
+
+            let head = fixture.git(&["rev-parse", "HEAD"]);
+            let head = vcs::ObjectId::from_hex(head.as_bytes()).expect("git prints hashes");
+            update(&mut harness, &|workspace, window, cx| {
+                workspace.run_history_command(
+                    HistoryCommand::Squash {
+                        repo: 0,
+                        commits: vec![base, head],
+                        message: None,
+                    },
+                    window,
+                    cx,
+                )
+            });
+            harness.capture(window, "scratch");
+            harness.capture(window, &format!("squash-{}", variant.suffix));
+            dismiss::<MessageDialog>(&mut harness, window);
+
+            update(&mut harness, &|workspace, window, cx| {
+                workspace.run_history_command(
+                    HistoryCommand::Rebase {
+                        repo: 0,
+                        base,
+                        steps: None,
+                    },
+                    window,
+                    cx,
+                );
+                let dialog = workspace.modal_view::<RebaseDialog>().expect("it opens");
+                dialog.update(cx, |dialog, cx| {
+                    dialog.choose(1, cx);
+                    dialog.set_action(RebaseAction::Squash, cx);
+                    dialog.choose(0, cx);
+                    dialog.set_action(RebaseAction::Drop, cx);
+                    dialog.choose(1, cx);
+                });
+            });
+            harness.settle(Duration::from_secs(20), |cx| {
+                window.read(cx).is_ok_and(|workspace| {
+                    workspace
+                        .modal_view::<RebaseDialog>()
+                        .is_some_and(|dialog| {
+                            let details = dialog.read(cx).details().read(cx);
+                            details.info().is_some()
+                        })
+                })
+            });
+            harness.capture(window, "scratch");
+            harness.capture(window, &format!("rebase-{}", variant.suffix));
+            update(&mut harness, &|workspace, _, cx| {
+                let dialog = workspace.modal_view::<RebaseDialog>().expect("it is open");
+                dialog.update(cx, |dialog, cx| {
+                    for index in 0..dialog.entries().len() {
+                        dialog.choose(index, cx);
+                        dialog.set_action(RebaseAction::Pick, cx);
+                    }
+                    dialog.choose(1, cx);
+                    dialog.set_action(RebaseAction::Edit, cx);
+                    dialog.confirm(cx);
+                });
+            });
+            harness.settle(Duration::from_secs(20), |cx| {
+                window.read(cx).is_ok_and(|workspace| {
+                    let project = workspace.project().read(cx);
+                    project.running().is_none()
+                        && project.loading().is_none()
+                        && project.repos()[0].refs.operation.is_some()
+                })
+            });
+            update(&mut harness, &|workspace, window, cx| {
+                workspace.show_branches(point(px(240.), px(36.)), window, cx)
+            });
+            harness.capture(window, "scratch");
+            harness.capture(window, &format!("rebase-paused-{}", variant.suffix));
+            harness.close(window);
+        }
+    }
+
     if wanted("remote") {
         paralog::remote::askpass::start(Path::new(env!("CARGO_BIN_EXE_paralog")))
             .expect("prompts can be served");
@@ -552,6 +699,7 @@ fn main() {
                 RemoteCommand::Push {
                     repos: vec![0],
                     branch: None,
+                    up_to: None,
                 },
             );
             harness.settle(Duration::from_secs(20), |cx| {

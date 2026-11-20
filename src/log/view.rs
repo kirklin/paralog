@@ -9,13 +9,13 @@ use std::sync::Arc;
 
 use chrono::{DateTime, Local};
 use gpui::{
-    AnyElement, App, Bounds, ClickEvent, Context, Entity, EventEmitter, FocusHandle, Focusable,
-    FontWeight, IntoElement, KeyContext, MouseButton, MouseDownEvent, Pixels, Render,
-    ScrollStrategy, SharedString, Subscription, Task, UniformListScrollHandle, Window, canvas, div,
-    prelude::*, px, uniform_list,
+    AnyElement, App, Bounds, ClickEvent, ClipboardItem, Context, Entity, EventEmitter, FocusHandle,
+    Focusable, FontWeight, IntoElement, KeyBinding, KeyContext, MouseButton, MouseDownEvent,
+    Pixels, Point, Render, ScrollStrategy, SharedString, Subscription, Task,
+    UniformListScrollHandle, Window, actions, canvas, div, prelude::*, px, uniform_list,
 };
 use rustc_hash::FxHashSet;
-use ui::{ActiveTheme, Icon, IconName, Pill, Popup, TextInput, TextInputEvent, Theme};
+use ui::{ActiveTheme, Icon, IconName, Menu, Pill, Popup, TextInput, TextInputEvent, Theme};
 use vcs::ObjectId;
 
 use super::branches::{BranchesEvent, BranchesPanel};
@@ -23,10 +23,22 @@ use super::details::{DetailsEvent, DetailsPanel};
 use super::filters::{LogFilters, matching_nodes};
 use super::graph::{NodeStyle, graph_width, paint_row};
 use super::model::{LogData, LogOptions, LogSnapshot, RefKind, RefLabel};
+use crate::branches::menu::CommandHandler;
 use crate::diff::DiffRequest;
 use crate::format::relative_time;
+use crate::history::menu::{LogActions, Selection, commit_menu};
 use crate::i18n::{fill, t};
 use crate::project::{Project, ProjectEvent};
+
+actions!(log_view, [CopyRevisions]);
+
+pub fn bind_keys(cx: &mut App) {
+    cx.bind_keys([KeyBinding::new(
+        "shift-cmd-c",
+        CopyRevisions,
+        Some("LogList"),
+    )]);
+}
 
 pub const ROW_HEIGHT: Pixels = px(24.);
 const BRANCHES_WIDTH: Pixels = px(220.);
@@ -418,6 +430,102 @@ impl LogView {
         self.scroll.scroll_to_item(row, ScrollStrategy::Center);
     }
 
+    /// The menu of commands open over the log, if one is.
+    pub fn context_menu(&self) -> Option<Entity<Menu>> {
+        self.popup.as_ref().and_then(|popup| popup.view::<Menu>())
+    }
+
+    /// The selected commits in the order the log shows them, newest first.
+    pub fn selected_in_order(&self) -> Vec<CommitKey> {
+        let mut rows: Vec<usize> = self.selected_rows.iter().copied().collect();
+        rows.sort_unstable();
+        rows.into_iter().map(|row| self.key_at(row)).collect()
+    }
+
+    /// Copies the full hashes of the selected commits, one per line.
+    pub fn copy_revisions(&mut self, cx: &mut Context<Self>) {
+        let hashes: Vec<String> = self
+            .selected_in_order()
+            .iter()
+            .map(|key| key.id.to_string())
+            .collect();
+        if !hashes.is_empty() {
+            cx.write_to_clipboard(ClipboardItem::new_string(hashes.join("\n")));
+        }
+    }
+
+    /// Selects commit `key` when the log shows it.
+    pub fn go_to(&mut self, key: CommitKey, cx: &mut Context<Self>) {
+        if let Some(row) = self.row_of(&key) {
+            self.select_row(row, false, false, cx);
+        }
+    }
+
+    /// Goes from the commit at the cursor to its first parent or to a child.
+    fn go_along(&mut self, to_parent: bool, cx: &mut Context<Self>) {
+        let (Some(data), Some(cursor)) = (self.data.clone(), self.cursor) else {
+            return;
+        };
+        let selection = Selection::of(&data, vec![cursor]);
+        let next = if to_parent {
+            selection.parent
+        } else {
+            selection.child
+        };
+        if let Some(key) = next {
+            self.go_to(key, cx);
+        }
+    }
+
+    /// Opens the commands for the selected commits at `position`.
+    pub fn open_commit_menu(
+        &mut self,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(data) = self.data.clone() else {
+            return;
+        };
+        let keys = self.selected_in_order();
+        if keys.is_empty() {
+            return;
+        }
+        let selection = Selection::of(&data, keys);
+        let head = selection
+            .repo
+            .and_then(|repo| data.repos[repo].refs.head.target());
+        let view = cx.entity().downgrade();
+        let emit_view = view.clone();
+        let emit: CommandHandler = Rc::new(move |command, _, cx| {
+            emit_view
+                .update(cx, |_, cx| cx.emit(LogViewEvent::Command(command)))
+                .ok();
+        });
+        let copy_view = view.clone();
+        let actions = LogActions {
+            copy_hashes: Rc::new(move |_, cx| {
+                copy_view
+                    .update(cx, |this, cx| this.copy_revisions(cx))
+                    .ok();
+            }),
+            go_to: Rc::new(move |key, _, cx| {
+                view.update(cx, |this, cx| this.go_to(key, cx)).ok();
+            }),
+        };
+        let menu = Menu::build(window, cx, |menu| {
+            commit_menu(menu, &selection, head, emit, actions)
+        });
+        self.popup = Some(Popup::at(
+            menu,
+            position,
+            |this: &mut LogView| &mut this.popup,
+            window,
+            cx,
+        ));
+        cx.notify();
+    }
+
     fn move_cursor(&mut self, delta: isize, extend: bool, cx: &mut Context<Self>) {
         let Some(snapshot) = &self.snapshot else {
             return;
@@ -592,11 +700,12 @@ impl LogView {
             }))
             .on_mouse_down(
                 MouseButton::Right,
-                cx.listener(move |this, _: &MouseDownEvent, window, cx| {
+                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
                     window.focus(&this.focus_handle, cx);
                     if !this.selected_rows.contains(&row) {
                         this.select_row(row, false, false, cx);
                     }
+                    this.open_commit_menu(event.position, window, cx);
                 }),
             )
             .into_any_element()
@@ -746,6 +855,7 @@ impl Render for LogView {
         let count = self.snapshot.as_ref().map_or(0, |snapshot| snapshot.len());
         let mut context = KeyContext::default();
         context.add("List");
+        context.add("LogList");
         let status = self.render_status(cx);
         let scroll_handle = self.scroll.0.borrow().base_handle.clone();
         let scrollbar = ui::vertical_scrollbar("log-scrollbar", &scroll_handle, window, cx);
@@ -779,6 +889,9 @@ impl Render for LogView {
                 let page = this.page_rows();
                 this.move_cursor(-page, false, cx)
             }))
+            .on_action(cx.listener(|this, _: &CopyRevisions, _, cx| this.copy_revisions(cx)))
+            .on_action(cx.listener(|this, _: &ui::Collapse, _, cx| this.go_along(true, cx)))
+            .on_action(cx.listener(|this, _: &ui::Expand, _, cx| this.go_along(false, cx)))
             .flex_1()
             .min_h_0()
             .flex()

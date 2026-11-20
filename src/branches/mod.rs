@@ -41,6 +41,14 @@ impl RefTarget {
             _ => self.name.clone(),
         }
     }
+
+    /// The name to show: a commit named by its full hash shows the short hash.
+    pub fn label(&self) -> String {
+        match ObjectId::from_hex(self.name.as_bytes()) {
+            Ok(id) if self.kind == RefKind::Head => crate::format::short_hash(&id, 8),
+            _ => self.name.clone(),
+        }
+    }
 }
 
 /// How an operation deals with local changes in its way.
@@ -138,7 +146,7 @@ impl BranchCommand {
             BranchCommand::NewBranch { .. } => t().new_branch_title.to_owned(),
             BranchCommand::NewTag { .. } => t().new_tag_title.to_owned(),
             BranchCommand::Compare(target) | BranchCommand::DiffWithWorktree(target) => {
-                target.name.clone()
+                target.label()
             }
             BranchCommand::ToggleFavorite(target) => target.name.clone(),
             BranchCommand::ResolveBlocked { blocked, .. } => blocked.title(),

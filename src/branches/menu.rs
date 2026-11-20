@@ -123,6 +123,7 @@ pub fn ref_menu(menu: MenuBuilder, info: RefMenu, emit: CommandHandler) -> MenuB
                 RemoteCommand::Push {
                     repos: target.repos.clone(),
                     branch: Some(name.to_owned()),
+                    up_to: None,
                 }
                 .into(),
             ),

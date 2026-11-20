@@ -9,10 +9,14 @@ use gpui::{
 use rustc_hash::FxHashMap;
 use ui::{ActiveTheme, Icon, IconName, InputField, Menu, TextInput, TextInputEvent, Theme};
 
+use vcs::refs::Operation;
+
 use super::menu::{CommandHandler, RefMenu, ref_menu};
 use super::{BranchCommand, Mode, RefTarget};
 use crate::commands::Command;
-use crate::i18n::t;
+use crate::history::HistoryCommand;
+use crate::history::operations::operation_name;
+use crate::i18n::{fill, t};
 use crate::log::model::RefKind;
 use crate::project::Project;
 use crate::remote::RemoteCommand;
@@ -41,8 +45,21 @@ pub struct PopupEntry {
     pub has_upstream: bool,
 }
 
+/// An operation that stopped halfway in one of the repositories.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Stopped {
+    pub repo: usize,
+    pub operation: Operation,
+    /// The repository's name, when the project has more than one.
+    pub repo_name: Option<String>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PopupAction {
+    /// Goes on with the stopped operation at this index.
+    Continue(usize),
+    Skip(usize),
+    Abort(usize),
     NewBranch,
     CheckoutRevision,
     NewTag,
@@ -51,7 +68,7 @@ enum PopupAction {
 }
 
 impl PopupAction {
-    const ALL: [PopupAction; 5] = [
+    const ALWAYS: [PopupAction; 5] = [
         PopupAction::NewBranch,
         PopupAction::CheckoutRevision,
         PopupAction::NewTag,
@@ -59,18 +76,11 @@ impl PopupAction {
         PopupAction::Pull,
     ];
 
-    fn label(self) -> &'static str {
-        match self {
-            PopupAction::NewBranch => t().new_branch_action,
-            PopupAction::CheckoutRevision => t().checkout_revision_action,
-            PopupAction::NewTag => t().new_tag_action,
-            PopupAction::Fetch => t().fetch_action,
-            PopupAction::Pull => t().pull_action,
-        }
-    }
-
     fn icon(self) -> IconName {
         match self {
+            PopupAction::Continue(_) => IconName::Play,
+            PopupAction::Skip(_) => IconName::SkipForward,
+            PopupAction::Abort(_) => IconName::CircleX,
             PopupAction::NewBranch => IconName::Plus,
             PopupAction::CheckoutRevision => IconName::GitCommitHorizontal,
             PopupAction::NewTag => IconName::Tag,
@@ -215,6 +225,7 @@ pub struct BranchPopup {
     /// The branch `HEAD` is on in the first repository.
     current: Option<String>,
     repos: Vec<usize>,
+    stopped: Vec<Stopped>,
     search: Entity<TextInput>,
     rows: Vec<PopupRow>,
     highlighted: Option<usize>,
@@ -234,11 +245,12 @@ impl Focusable for BranchPopup {
 
 impl BranchPopup {
     /// A popup listing `entries`; `current` is the branch `HEAD` is on in the first of the
-    /// project's `repos` repositories.
+    /// project's `repos` repositories, and `stopped` the operations to go on with first.
     pub fn new(
         entries: Vec<PopupEntry>,
         current: Option<String>,
         repos: usize,
+        stopped: Vec<Stopped>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -261,6 +273,7 @@ impl BranchPopup {
             entries,
             current,
             repos: (0..repos).collect(),
+            stopped,
             search,
             rows: Vec::new(),
             highlighted: None,
@@ -281,11 +294,54 @@ impl BranchPopup {
         self.rows
             .iter()
             .map(|row| match *row {
-                PopupRow::Action(action) => action.label().to_owned(),
+                PopupRow::Action(action) => self.action_label(action),
                 PopupRow::Header(section) => section_label(section).to_owned(),
                 PopupRow::Entry(index) => self.entries[index].target.name.clone(),
             })
             .collect()
+    }
+
+    fn action_label(&self, action: PopupAction) -> String {
+        let named = |index: usize, pattern: &str| {
+            let stopped = &self.stopped[index];
+            let label = fill(
+                pattern,
+                &[("operation", &operation_name(stopped.operation))],
+            );
+            match &stopped.repo_name {
+                Some(name) => format!("{label}（{name}）"),
+                None => label,
+            }
+        };
+        match action {
+            PopupAction::Continue(index) => named(index, t().continue_named),
+            PopupAction::Skip(index) => named(index, t().skip_commit),
+            PopupAction::Abort(index) => named(index, t().abort_named),
+            PopupAction::NewBranch => t().new_branch_action.to_owned(),
+            PopupAction::CheckoutRevision => t().checkout_revision_action.to_owned(),
+            PopupAction::NewTag => t().new_tag_action.to_owned(),
+            PopupAction::Fetch => t().fetch_action.to_owned(),
+            PopupAction::Pull => t().pull_action.to_owned(),
+        }
+    }
+
+    /// The actions on top of the list: going on with stopped operations, then the rest.
+    fn actions(&self) -> Vec<PopupAction> {
+        let mut actions = Vec::new();
+        for (index, stopped) in self.stopped.iter().enumerate() {
+            if stopped.operation != Operation::Merge {
+                actions.push(PopupAction::Continue(index));
+            }
+            if matches!(
+                stopped.operation,
+                Operation::Rebase | Operation::CherryPick | Operation::Revert
+            ) {
+                actions.push(PopupAction::Skip(index));
+            }
+            actions.push(PopupAction::Abort(index));
+        }
+        actions.extend(PopupAction::ALWAYS);
+        actions
     }
 
     pub fn highlighted_label(&self) -> Option<String> {
@@ -311,8 +367,8 @@ impl BranchPopup {
     fn rebuild(&mut self, cx: &mut Context<Self>) {
         let query = self.search.read(cx).text().trim().to_lowercase();
         let mut rows = Vec::new();
-        for action in PopupAction::ALL {
-            if query.is_empty() || action.label().to_lowercase().contains(&query) {
+        for action in self.actions() {
+            if query.is_empty() || self.action_label(action).to_lowercase().contains(&query) {
                 rows.push(PopupRow::Action(action));
             }
         }
@@ -380,6 +436,18 @@ impl BranchPopup {
         };
         self.highlighted = Some(row);
         match kind {
+            PopupRow::Action(PopupAction::Continue(index)) => {
+                let repo = self.stopped[index].repo;
+                self.emit(HistoryCommand::Continue { repo }, cx)
+            }
+            PopupRow::Action(PopupAction::Skip(index)) => {
+                let repo = self.stopped[index].repo;
+                self.emit(HistoryCommand::Skip { repo }, cx)
+            }
+            PopupRow::Action(PopupAction::Abort(index)) => {
+                let repo = self.stopped[index].repo;
+                self.emit(HistoryCommand::Abort { repo }, cx)
+            }
             PopupRow::Action(PopupAction::NewBranch) => self.emit(
                 BranchCommand::NewBranch {
                     repos: self.repos.clone(),
@@ -490,7 +558,7 @@ impl BranchPopup {
                         .size(px(14.))
                         .text_color(theme.text_secondary),
                 )
-                .child(div().flex_1().child(action.label()))
+                .child(div().flex_1().child(self.action_label(action)))
                 .on_mouse_move(cx.listener(move |this, _, _, cx| {
                     if this.highlighted != Some(row) && this.submenu.is_none() {
                         this.highlighted = Some(row);

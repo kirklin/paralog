@@ -38,7 +38,8 @@ pub fn target_id(refs: &Refs, target: &RefTarget) -> Option<ObjectId> {
             .iter()
             .find(|tag| tag.name == target.name)
             .map(|tag| tag.target),
-        RefKind::Head => None,
+        // A commit named by its full hash.
+        RefKind::Head => ObjectId::from_hex(target.name.as_bytes()).ok(),
     }
 }
 
@@ -469,20 +470,21 @@ pub fn open_worktree_diff(
         return;
     };
     let status = project.changes().read(cx).statuses().get(repo).cloned();
-    let name = target.name.clone();
+    let name = target.label();
+    let label = name.clone();
     let find = cx.background_spawn(async move {
-        worktree_requests(repo, &state, tip, status.as_deref(), &name)
+        worktree_requests(repo, &state, tip, status.as_deref(), &label)
     });
     cx.spawn_in(window, async move |this, cx| {
         let result = find.await;
         this.update_in(cx, |this, window, cx| match result {
             Ok(requests) if requests.is_empty() => this.show_notice(
-                Notice::info(fill(t().same_as_worktree, &[("name", &target.name)])),
+                Notice::info(fill(t().same_as_worktree, &[("name", &name)])),
                 window,
                 cx,
             ),
             Ok(requests) => this.open_diff(requests, 0, window, cx),
-            Err(error) => this.show_error(target.name.clone(), format!("{error:#}"), window, cx),
+            Err(error) => this.show_error(name, format!("{error:#}"), window, cx),
         })
         .ok();
     })

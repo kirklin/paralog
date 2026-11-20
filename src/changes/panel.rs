@@ -883,6 +883,7 @@ impl CommitPanel {
                     RemoteCommand::Push {
                         repos,
                         branch: None,
+                        up_to: None,
                     }
                     .into(),
                 ));

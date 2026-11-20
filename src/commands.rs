@@ -1,4 +1,5 @@
 use crate::branches::BranchCommand;
+use crate::history::HistoryCommand;
 use crate::remote::RemoteCommand;
 
 /// Something the user can ask for from a menu, a dialog or a notice, or that an operation
@@ -7,6 +8,7 @@ use crate::remote::RemoteCommand;
 pub enum Command {
     Branch(BranchCommand),
     Remote(RemoteCommand),
+    History(HistoryCommand),
 }
 
 impl From<BranchCommand> for Command {
@@ -18,5 +20,11 @@ impl From<BranchCommand> for Command {
 impl From<RemoteCommand> for Command {
     fn from(command: RemoteCommand) -> Self {
         Command::Remote(command)
+    }
+}
+
+impl From<HistoryCommand> for Command {
+    fn from(command: HistoryCommand) -> Self {
+        Command::History(command)
     }
 }
