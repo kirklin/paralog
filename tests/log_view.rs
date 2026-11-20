@@ -131,6 +131,85 @@ fn branch_tree_navigates_to_branches_and_narrows_to_the_search(cx: &mut TestAppC
 }
 
 #[gpui::test]
+fn details_show_the_files_message_and_branches_of_the_selection(cx: &mut TestAppContext) {
+    let fixture = Fixture::project();
+    let (workspace, cx) = open(&fixture, cx);
+    let details = workspace.read_with(cx, |workspace, cx| {
+        workspace.log().read(cx).details().clone()
+    });
+    let settle = |cx: &mut VisualTestContext| {
+        for _ in 0..200 {
+            cx.run_until_parked();
+            if !details.read_with(cx, |details, _| details.is_loading()) {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        panic!("the details never finished loading");
+    };
+
+    click_row(3, Modifiers::none(), cx);
+    settle(cx);
+    details.read_with(cx, |details, _| {
+        let info = details.info().expect("one commit is shown");
+        assert_eq!(
+            info.details.subject(),
+            "fix(wechat): 签名校验失败时返回明确的错误"
+        );
+        let branches: Vec<&str> = info
+            .branches
+            .iter()
+            .map(|label| label.name.as_ref())
+            .collect();
+        assert_eq!(branches, ["feat/wechat"]);
+        let files: Vec<&str> = details
+            .files()
+            .iter()
+            .map(|file| file.path.as_str())
+            .collect();
+        assert_eq!(files, ["src/wechat.rs"]);
+    });
+
+    // A merge shows what it brought in compared with its first parent.
+    let merge = workspace.read_with(cx, |workspace, cx| {
+        let snapshot = workspace.log().read(cx).snapshot().unwrap().clone();
+        (0..snapshot.len())
+            .find(|row| snapshot.commit(*row).1.subject == "Merge branch 'feat/login'")
+            .unwrap()
+    });
+    click_row(merge, Modifiers::none(), cx);
+    settle(cx);
+    details.read_with(cx, |details, _| {
+        let files: Vec<&str> = details
+            .files()
+            .iter()
+            .map(|file| file.path.as_str())
+            .collect();
+        assert_eq!(files, ["src/login.rs"]);
+        let info = details.info().unwrap();
+        let branches: Vec<&str> = info
+            .branches
+            .iter()
+            .map(|label| label.name.as_ref())
+            .collect();
+        assert_eq!(branches, ["main", "feat/wechat", "origin/main"]);
+    });
+
+    // Several commits show every file any of them changed.
+    click_row(merge + 1, Modifiers::shift(), cx);
+    settle(cx);
+    details.read_with(cx, |details, _| {
+        assert!(details.info().is_none());
+        let files: Vec<&str> = details
+            .files()
+            .iter()
+            .map(|file| file.path.as_str())
+            .collect();
+        assert_eq!(files, ["src/login.rs"]);
+    });
+}
+
+#[gpui::test]
 fn clicking_selects_and_modifiers_extend_or_toggle(cx: &mut TestAppContext) {
     let fixture = Fixture::project();
     let (workspace, cx) = open(&fixture, cx);

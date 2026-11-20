@@ -3,7 +3,7 @@ use std::sync::Arc;
 use gpui::SharedString;
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
-use vcs::graph::{self, Dag, Layout, LayoutOptions, SortMode};
+use vcs::graph::{self, Children, Dag, Layout, LayoutOptions, SortMode};
 use vcs::history::{CommitRow, CommitStore};
 use vcs::refs::{Head, Refs};
 
@@ -49,6 +49,7 @@ pub struct LogData {
     node_index: Vec<FxHashMap<u32, u32>>,
     /// Commits ahead of and behind the upstream, per repository and local branch name.
     pub tracking: FxHashMap<(usize, String), (u32, u32)>,
+    pub children: Children,
 }
 
 impl LogData {
@@ -169,6 +170,7 @@ impl LogData {
                 })
                 .collect()
         };
+        let children = Children::of(&dag);
         Self {
             repos: histories,
             nodes,
@@ -178,7 +180,24 @@ impl LogData {
             heads,
             node_index,
             tracking,
+            children,
         }
+    }
+
+    /// The local and remote branches that contain `node`, current branch first.
+    pub fn containing_branches(&self, node: u32) -> Vec<RefLabel> {
+        let descendants = self.children.descendants(node);
+        let mut branches: Vec<RefLabel> = self
+            .labels
+            .iter()
+            .filter(|(node, _)| descendants[**node as usize])
+            .flat_map(|(_, labels)| labels.iter())
+            .filter(|label| matches!(label.kind, RefKind::Local | RefKind::Remote | RefKind::Head))
+            .cloned()
+            .collect();
+        branches.sort_by(|a, b| (!a.current, a.kind, &a.name).cmp(&(!b.current, b.kind, &b.name)));
+        branches.dedup_by(|a, b| a.kind == b.kind && a.name == b.name);
+        branches
     }
 
     pub fn commit(&self, node: u32) -> (usize, CommitRow<'_>) {

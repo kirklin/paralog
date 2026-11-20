@@ -1,0 +1,596 @@
+use std::sync::Arc;
+
+use chrono::Local;
+use gpui::{
+    AnyElement, App, ClipboardItem, Context, Entity, EventEmitter, FocusHandle, Focusable,
+    FontWeight, IntoElement, KeyContext, Pixels, Render, ScrollHandle, SharedString, Task,
+    UniformListScrollHandle, Window, div, prelude::*, px, uniform_list,
+};
+use rustc_hash::FxHashSet;
+use ui::{ActiveTheme, Button, Icon, IconName, Pill, Theme};
+use vcs::changes::{self, ChangeKind, FileChange};
+use vcs::history::{self, CommitDetails};
+
+use super::model::{LogData, RefKind, RefLabel};
+use super::view::CommitKey;
+use crate::file_icon::{change_color, icon_for};
+use crate::format::{absolute_time, short_hash};
+use crate::i18n::{fill, t};
+use crate::path_tree::{self, PathRow};
+use crate::project::Project;
+
+const FILE_ROW_HEIGHT: Pixels = px(22.);
+const INDENT: Pixels = px(14.);
+const MIN_AREA: Pixels = px(80.);
+
+/// The commit shown in the details, with what the log already knows about it.
+pub struct CommitInfo {
+    pub repo: usize,
+    pub repo_name: SharedString,
+    pub details: CommitDetails,
+    pub labels: Vec<RefLabel>,
+    pub branches: Vec<RefLabel>,
+}
+
+enum State {
+    Empty,
+    Loading,
+    Single(Box<CommitInfo>),
+    Multiple(usize),
+    Failed(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DetailsEvent {
+    /// The user asked to see how this file changed.
+    OpenFile { repo: usize, file: FileChange },
+}
+
+/// The changed files and the message of the commits selected in the log.
+pub struct DetailsPanel {
+    project: Entity<Project>,
+    state: State,
+    files: Vec<FileChange>,
+    file_repos: Vec<usize>,
+    rows: Vec<PathRow>,
+    collapsed: FxHashSet<String>,
+    selected_row: Option<usize>,
+    files_scroll: UniformListScrollHandle,
+    message_scroll: ScrollHandle,
+    files_height: Option<Pixels>,
+    resize_from: Pixels,
+    focus_handle: FocusHandle,
+    loading: Option<Task<()>>,
+}
+
+impl EventEmitter<DetailsEvent> for DetailsPanel {}
+
+impl Focusable for DetailsPanel {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl DetailsPanel {
+    pub fn new(project: Entity<Project>, cx: &mut Context<Self>) -> Self {
+        Self {
+            project,
+            state: State::Empty,
+            files: Vec::new(),
+            file_repos: Vec::new(),
+            rows: Vec::new(),
+            collapsed: FxHashSet::default(),
+            selected_row: None,
+            files_scroll: UniformListScrollHandle::new(),
+            message_scroll: ScrollHandle::new(),
+            files_height: None,
+            resize_from: px(0.),
+            focus_handle: cx.focus_handle(),
+            loading: None,
+        }
+    }
+
+    pub fn files(&self) -> &[FileChange] {
+        &self.files
+    }
+
+    pub fn info(&self) -> Option<&CommitInfo> {
+        match &self.state {
+            State::Single(info) => Some(info),
+            _ => None,
+        }
+    }
+
+    pub fn is_loading(&self) -> bool {
+        matches!(self.state, State::Loading)
+    }
+
+    /// Shows the commits in `keys`, reading their details off the main thread.
+    pub fn show(&mut self, keys: Vec<CommitKey>, data: Arc<LogData>, cx: &mut Context<Self>) {
+        if keys.is_empty() {
+            self.state = State::Empty;
+            self.files.clear();
+            self.file_repos.clear();
+            self.rebuild_rows();
+            self.loading = None;
+            cx.notify();
+            return;
+        }
+        self.state = State::Loading;
+        let repos: Vec<Arc<vcs::Repo>> = self
+            .project
+            .read(cx)
+            .repos()
+            .iter()
+            .map(|state| state.repo.clone())
+            .collect();
+        let load = cx.background_spawn(async move { load(&keys, &repos, &data) });
+        self.loading = Some(cx.spawn(async move |this, cx| {
+            let result = load.await;
+            this.update(cx, |this, cx| {
+                match result {
+                    Ok((state, files, file_repos)) => {
+                        this.state = state;
+                        this.files = files;
+                        this.file_repos = file_repos;
+                    }
+                    Err(error) => {
+                        this.state = State::Failed(format!("{error:#}"));
+                        this.files.clear();
+                        this.file_repos.clear();
+                    }
+                }
+                this.selected_row = None;
+                this.rebuild_rows();
+                cx.notify();
+            })
+            .ok();
+        }));
+        cx.notify();
+    }
+
+    fn rebuild_rows(&mut self) {
+        self.rows = path_tree::build(
+            self.files.iter().map(|file| file.path.as_str()),
+            &self.collapsed,
+        );
+    }
+
+    fn toggle_folder(&mut self, path: &str, cx: &mut Context<Self>) {
+        if !self.collapsed.remove(path) {
+            self.collapsed.insert(path.to_owned());
+        }
+        self.rebuild_rows();
+        cx.notify();
+    }
+
+    fn open_row(&mut self, index: usize, cx: &mut Context<Self>) {
+        if let Some(PathRow::File { index: file, .. }) = self.rows.get(index) {
+            cx.emit(DetailsEvent::OpenFile {
+                repo: self.file_repos[*file],
+                file: self.files[*file].clone(),
+            });
+        }
+    }
+
+    fn move_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
+        if self.rows.is_empty() {
+            return;
+        }
+        let next = match self.selected_row {
+            Some(row) => (row as isize + delta).clamp(0, self.rows.len() as isize - 1) as usize,
+            None => 0,
+        };
+        self.selected_row = Some(next);
+        self.files_scroll
+            .scroll_to_item(next, gpui::ScrollStrategy::Nearest);
+        cx.notify();
+    }
+
+    fn render_file_row(&self, index: usize, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let selected = self.selected_row == Some(index);
+        let base = div()
+            .id(("file-row", index))
+            .debug_selector(|| format!("file-row-{index}"))
+            .h(FILE_ROW_HEIGHT)
+            .mx(px(4.))
+            .px(px(6.))
+            .rounded(px(4.))
+            .flex()
+            .items_center()
+            .gap(px(5.))
+            .when(selected, |this| this.bg(theme.selected))
+            .when(!selected, |this| this.hover(|style| style.bg(theme.hover)));
+        match &self.rows[index] {
+            PathRow::Folder {
+                path,
+                label,
+                depth,
+                expanded,
+                files,
+            } => {
+                let path = path.clone();
+                base.pl(px(6.) + INDENT * *depth as f32)
+                    .child(
+                        Icon::new(if *expanded {
+                            IconName::ChevronDown
+                        } else {
+                            IconName::ChevronRight
+                        })
+                        .size(px(12.))
+                        .text_color(theme.text_muted),
+                    )
+                    .child(
+                        Icon::new(IconName::Folder)
+                            .size(px(14.))
+                            .text_color(theme.text_muted),
+                    )
+                    .child(div().truncate().text_color(theme.text).child(label.clone()))
+                    .child(
+                        div()
+                            .text_color(theme.text_muted)
+                            .child(files.len().to_string()),
+                    )
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        window.focus(&this.focus_handle, cx);
+                        this.selected_row = Some(index);
+                        this.toggle_folder(&path, cx);
+                    }))
+                    .into_any_element()
+            }
+            PathRow::File {
+                index: file,
+                label,
+                depth,
+            } => {
+                let change = &self.files[*file];
+                let color = change_color(change.kind, theme);
+                base.pl(px(6.) + INDENT * *depth as f32 + px(17.))
+                    .child(
+                        Icon::new(icon_for(&change.path))
+                            .size(px(14.))
+                            .text_color(color),
+                    )
+                    .child(
+                        div()
+                            .truncate()
+                            .text_color(color)
+                            .when(change.kind == ChangeKind::Deleted, |this| {
+                                this.line_through()
+                            })
+                            .child(label.clone()),
+                    )
+                    .when_some(change.old_path.clone(), |this, old| {
+                        this.child(
+                            div()
+                                .truncate()
+                                .text_color(theme.text_muted)
+                                .child(format!("← {old}")),
+                        )
+                    })
+                    .on_click(
+                        cx.listener(move |this, event: &gpui::ClickEvent, window, cx| {
+                            window.focus(&this.focus_handle, cx);
+                            this.selected_row = Some(index);
+                            if event.click_count() >= 2 {
+                                this.open_row(index, cx);
+                            }
+                            cx.notify();
+                        }),
+                    )
+                    .into_any_element()
+            }
+        }
+    }
+
+    fn render_message(&self, info: &CommitInfo, theme: &Theme) -> AnyElement {
+        let details = &info.details;
+        let now = Local::now();
+        let hash = details.id.to_hex().to_string();
+        let author = fill(
+            t().details_by,
+            &[
+                (
+                    "name",
+                    &format!("{} <{}>", details.author.name, details.author.email),
+                ),
+                ("date", &absolute_time(details.author.time, now)),
+            ],
+        );
+        let committer = (details.committer.name != details.author.name
+            || details.committer.email != details.author.email
+            || details.committer.time != details.author.time)
+            .then(|| {
+                fill(
+                    t().details_committed_by,
+                    &[
+                        ("name", &details.committer.name),
+                        ("date", &absolute_time(details.committer.time, now)),
+                    ],
+                )
+            });
+        let branches = if info.branches.is_empty() {
+            t().in_no_branch.to_owned()
+        } else {
+            let names: Vec<&str> = info
+                .branches
+                .iter()
+                .take(8)
+                .map(|label| label.name.as_ref())
+                .collect();
+            let mut names = names.join(", ");
+            if info.branches.len() > 8 {
+                names.push_str(", …");
+            }
+            fill(
+                t().in_branches,
+                &[("count", &info.branches.len()), ("names", &names)],
+            )
+        };
+        let body = details.body().to_owned();
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .p(px(14.))
+            .child(
+                div()
+                    .text_size(px(14.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme.text)
+                    .child(details.subject().to_owned()),
+            )
+            .when(!body.is_empty(), |this| {
+                this.child(
+                    div()
+                        .text_color(theme.text_secondary)
+                        .whitespace_normal()
+                        .child(body),
+                )
+            })
+            .when(!info.labels.is_empty(), |this| {
+                this.child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap(px(4.))
+                        .children(info.labels.iter().map(|label| {
+                            let colors = match label.kind {
+                                RefKind::Head => theme.label_head,
+                                RefKind::Local if label.current => theme.label_head,
+                                RefKind::Local => theme.label_branch,
+                                RefKind::Remote => theme.label_remote,
+                                RefKind::Tag => theme.label_tag,
+                            };
+                            Pill::new(label.name.clone(), colors).strong(label.current)
+                        })),
+                )
+            })
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .text_size(px(12.))
+                    .text_color(theme.text_muted)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .font_family(theme.mono_font.clone())
+                                    .text_color(theme.text_secondary)
+                                    .child(short_hash(&details.id, 10)),
+                            )
+                            .child(
+                                Button::new("copy-hash")
+                                    .ghost()
+                                    .small()
+                                    .icon(IconName::Copy)
+                                    .tooltip(t().copy_hash)
+                                    .on_click(move |_, _, cx| {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(
+                                            hash.clone(),
+                                        ))
+                                    }),
+                            )
+                            .when(!info.repo_name.is_empty(), |this| {
+                                this.child(div().child(info.repo_name.clone()))
+                            }),
+                    )
+                    .child(author)
+                    .when_some(committer, |this, committer| this.child(committer))
+                    .child(branches),
+            )
+            .into_any_element()
+    }
+}
+
+fn load(
+    keys: &[CommitKey],
+    repos: &[Arc<vcs::Repo>],
+    data: &LogData,
+) -> anyhow::Result<(State, Vec<FileChange>, Vec<usize>)> {
+    if let [key] = keys {
+        let gix = repos[key.repo].gix();
+        let details = history::details(&gix, key.id)?;
+        let files = changes::of_commit(&gix, key.id, 0)?;
+        let node = data.node_of(key.repo, &key.id);
+        let labels = node
+            .and_then(|node| data.labels.get(&node))
+            .map(|labels| labels.to_vec())
+            .unwrap_or_default();
+        let branches = node
+            .map(|node| data.containing_branches(node))
+            .unwrap_or_default();
+        let file_repos = vec![key.repo; files.len()];
+        let repo_name = if data.repos.len() > 1 {
+            data.repos[key.repo].name.clone()
+        } else {
+            SharedString::default()
+        };
+        return Ok((
+            State::Single(Box::new(CommitInfo {
+                repo: key.repo,
+                repo_name,
+                details,
+                labels,
+                branches,
+            })),
+            files,
+            file_repos,
+        ));
+    }
+    let mut merged: Vec<(usize, FileChange)> = Vec::new();
+    for key in keys {
+        let gix = repos[key.repo].gix();
+        for file in changes::of_commit(&gix, key.id, 0)? {
+            if !merged
+                .iter()
+                .any(|(repo, known)| *repo == key.repo && known.path == file.path)
+            {
+                merged.push((key.repo, file));
+            }
+        }
+    }
+    merged.sort_by(|a, b| (a.0, &a.1.path).cmp(&(b.0, &b.1.path)));
+    let file_repos = merged.iter().map(|(repo, _)| *repo).collect();
+    let files = merged.into_iter().map(|(_, file)| file).collect();
+    Ok((State::Multiple(keys.len()), files, file_repos))
+}
+
+impl Render for DetailsPanel {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        let placeholder = |text: String| {
+            div()
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .px(px(16.))
+                .text_color(theme.text_muted)
+                .child(text)
+                .into_any_element()
+        };
+        let message = match &self.state {
+            State::Empty => return placeholder(t().select_commit.to_owned()),
+            State::Loading if self.files.is_empty() => return placeholder(t().loading.to_owned()),
+            State::Failed(error) => return placeholder(error.clone()),
+            State::Loading => None,
+            State::Single(info) => Some(self.render_message(info, &theme)),
+            State::Multiple(count) => Some(
+                div()
+                    .p(px(14.))
+                    .text_color(theme.text_secondary)
+                    .child(fill(t().commits_selected, &[("count", count)]))
+                    .into_any_element(),
+            ),
+        };
+
+        let view = cx.entity();
+        let resize_view = view.clone();
+        let total_height = window.viewport_size().height;
+        let files_height = self.files_height.unwrap_or(total_height * 0.45);
+        let handle = ui::splitter(
+            "details-splitter",
+            gpui::Axis::Vertical,
+            window,
+            cx,
+            move |_, cx| {
+                view.update(cx, |this, _| {
+                    this.resize_from = this.files_height.unwrap_or(files_height)
+                })
+            },
+            move |delta, _, cx| {
+                resize_view.update(cx, |this, cx| {
+                    this.files_height = Some((this.resize_from + delta).max(MIN_AREA));
+                    cx.notify();
+                })
+            },
+        );
+        let file_count = self.files.len();
+        let row_count = self.rows.len();
+        let mut context = KeyContext::default();
+        context.add("List");
+        let theme_for_rows = theme.clone();
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .flex_none()
+                    .h(files_height)
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .h(px(30.))
+                            .px(px(12.))
+                            .gap(px(6.))
+                            .text_size(px(12.))
+                            .text_color(theme.text_muted)
+                            .child(fill(t().files_changed, &[("count", &file_count)])),
+                    )
+                    .child(
+                        div()
+                            .relative()
+                            .flex_1()
+                            .min_h_0()
+                            .key_context(context)
+                            .track_focus(&self.focus_handle)
+                            .on_action(cx.listener(|this, _: &ui::SelectNext, _, cx| {
+                                this.move_selection(1, cx)
+                            }))
+                            .on_action(cx.listener(|this, _: &ui::SelectPrevious, _, cx| {
+                                this.move_selection(-1, cx)
+                            }))
+                            .on_action(cx.listener(|this, _: &ui::Confirm, _, cx| {
+                                if let Some(row) = this.selected_row {
+                                    this.open_row(row, cx);
+                                }
+                            }))
+                            .child(
+                                uniform_list(
+                                    "file-rows",
+                                    row_count,
+                                    cx.processor(
+                                        move |this, range: std::ops::Range<usize>, _, cx| {
+                                            range
+                                                .map(|index| {
+                                                    this.render_file_row(index, &theme_for_rows, cx)
+                                                })
+                                                .collect::<Vec<_>>()
+                                        },
+                                    ),
+                                )
+                                .track_scroll(&self.files_scroll)
+                                .size_full(),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .relative()
+                    .flex_none()
+                    .h(px(1.))
+                    .bg(theme.border)
+                    .child(handle),
+            )
+            .child(
+                div()
+                    .id("details-message")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.message_scroll)
+                    .children(message),
+            )
+            .into_any_element()
+    }
+}

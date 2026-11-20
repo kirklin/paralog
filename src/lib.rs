@@ -1,6 +1,8 @@
+pub mod file_icon;
 pub mod format;
 pub mod i18n;
 pub mod log;
+pub mod path_tree;
 pub mod project;
 pub mod workspace;
 

@@ -204,6 +204,60 @@ impl Dag {
     }
 }
 
+/// The children of every node of a [`Dag`], the reverse of its parent links.
+#[derive(Clone, Debug, Default)]
+pub struct Children {
+    offsets: Vec<u32>,
+    children: Vec<u32>,
+}
+
+impl Children {
+    pub fn of(dag: &Dag) -> Self {
+        let counts = dag.child_counts();
+        let mut offsets = Vec::with_capacity(dag.len() + 1);
+        let mut total = 0u32;
+        offsets.push(0);
+        for count in &counts {
+            total += count;
+            offsets.push(total);
+        }
+        let mut fill = offsets.clone();
+        let mut children = vec![0u32; total as usize];
+        for node in 0..dag.len() as u32 {
+            for &parent in dag.parents(node) {
+                let slot = &mut fill[parent as usize];
+                children[*slot as usize] = node;
+                *slot += 1;
+            }
+        }
+        Self { offsets, children }
+    }
+
+    pub fn of_node(&self, node: u32) -> &[u32] {
+        let start = self.offsets[node as usize] as usize;
+        let end = self.offsets[node as usize + 1] as usize;
+        &self.children[start..end]
+    }
+
+    /// `node` and every node that has it as an ancestor.
+    pub fn descendants(&self, node: u32) -> Vec<bool> {
+        let mut marked = vec![false; self.offsets.len() - 1];
+        let mut stack = vec![node];
+        while let Some(node) = stack.pop() {
+            if std::mem::replace(&mut marked[node as usize], true) {
+                continue;
+            }
+            stack.extend(
+                self.of_node(node)
+                    .iter()
+                    .copied()
+                    .filter(|child| !marked[*child as usize]),
+            );
+        }
+        marked
+    }
+}
+
 /// Position of every node in `order`, for walks that need children before parents.
 pub fn ranks(order: &[u32]) -> Vec<u32> {
     let mut rank = vec![0u32; order.len()];
@@ -800,6 +854,19 @@ mod tests {
         long.push(0, 1002, []);
         let rank = ranks(&sort(&long, SortMode::Standard));
         assert_eq!(long.ahead_behind(&rank, 0, 1), (1, 1));
+    }
+
+    #[test]
+    fn children_reverse_the_parent_links() {
+        let dag = merge_graph();
+        let children = Children::of(&dag);
+        assert_eq!(children.of_node(2), &[1, 3]);
+        assert_eq!(children.of_node(0), &[] as &[u32]);
+        assert_eq!(
+            children.descendants(3),
+            vec![true, false, false, true, false]
+        );
+        assert_eq!(children.descendants(4), vec![true; 5]);
     }
 
     #[test]

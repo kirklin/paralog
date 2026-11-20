@@ -12,6 +12,7 @@ use ui::{ActiveTheme, Icon, IconName, Pill, Theme};
 use vcs::ObjectId;
 
 use super::branches::{BranchesEvent, BranchesPanel};
+use super::details::DetailsPanel;
 use super::graph::{NodeStyle, graph_width, paint_row};
 use super::model::{LogData, LogOptions, LogSnapshot, RefKind, RefLabel};
 use crate::format::relative_time;
@@ -20,6 +21,7 @@ use crate::project::{Project, ProjectEvent};
 
 pub const ROW_HEIGHT: Pixels = px(24.);
 const BRANCHES_WIDTH: Pixels = px(240.);
+const DETAILS_WIDTH: Pixels = px(360.);
 const MIN_PANEL_WIDTH: Pixels = px(160.);
 const AUTHOR_WIDTH: Pixels = px(132.);
 const DATE_WIDTH: Pixels = px(156.);
@@ -38,6 +40,9 @@ pub struct LogView {
     branches: Entity<BranchesPanel>,
     branches_width: Pixels,
     resize_from: Pixels,
+    details: Entity<DetailsPanel>,
+    details_width: Pixels,
+    shown_in_details: Vec<CommitKey>,
     data: Option<Arc<LogData>>,
     snapshot: Option<Arc<LogSnapshot>>,
     options: LogOptions,
@@ -62,6 +67,7 @@ impl Focusable for LogView {
 impl LogView {
     pub fn new(project: Entity<Project>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let branches = cx.new(|cx| BranchesPanel::new(window, cx));
+        let details = cx.new(|cx| DetailsPanel::new(project.clone(), cx));
         let subscriptions = vec![
             cx.subscribe_in(&project, window, |this, _, event, _, cx| {
                 if *event == ProjectEvent::HistoryChanged {
@@ -93,6 +99,9 @@ impl LogView {
             branches,
             branches_width: BRANCHES_WIDTH,
             resize_from: BRANCHES_WIDTH,
+            details,
+            details_width: DETAILS_WIDTH,
+            shown_in_details: Vec::new(),
             data: None,
             snapshot: None,
             options: LogOptions::default(),
@@ -123,6 +132,24 @@ impl LogView {
 
     pub fn branches(&self) -> &Entity<BranchesPanel> {
         &self.branches
+    }
+
+    pub fn details(&self) -> &Entity<DetailsPanel> {
+        &self.details
+    }
+
+    /// Shows the selected commits in the details panel when they changed.
+    fn update_details(&mut self, cx: &mut Context<Self>) {
+        let Some(data) = self.data.clone() else {
+            return;
+        };
+        if self.shown_in_details == self.selected {
+            return;
+        }
+        self.shown_in_details = self.selected.clone();
+        let keys = self.selected.clone();
+        self.details
+            .update(cx, |details, cx| details.show(keys, data, cx));
     }
 
     /// Reads the project's repositories into one graph, off the main thread.
@@ -166,6 +193,8 @@ impl LogView {
             }
         }
         self.sync_rows();
+        self.shown_in_details.clear();
+        self.update_details(cx);
         cx.notify();
     }
 
@@ -220,6 +249,7 @@ impl LogView {
         self.cursor = Some(key);
         self.sync_rows();
         self.scroll.scroll_to_item(row, ScrollStrategy::Nearest);
+        self.update_details(cx);
         cx.notify();
     }
 
@@ -489,6 +519,38 @@ impl LogView {
             .child(self.branches.clone())
             .child(div().absolute().top_0().right_0().h_full().child(handle))
     }
+
+    fn render_details(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let border = cx.theme().border;
+        let view = cx.entity();
+        let resize_view = view.clone();
+        let handle = ui::splitter(
+            "details-width-splitter",
+            gpui::Axis::Horizontal,
+            window,
+            cx,
+            move |_, cx| view.update(cx, |this, _| this.resize_from = this.details_width),
+            move |delta, _, cx| {
+                resize_view.update(cx, |this, cx| {
+                    this.details_width = (this.resize_from - delta).clamp(px(240.), px(720.));
+                    cx.notify();
+                })
+            },
+        );
+        div()
+            .relative()
+            .flex_none()
+            .w(self.details_width)
+            .h_full()
+            .border_l_1()
+            .border_color(border)
+            .child(self.details.clone())
+            .child(div().absolute().top_0().left_0().h_full().child(handle))
+    }
 }
 
 impl Render for LogView {
@@ -501,6 +563,7 @@ impl Render for LogView {
         let scroll_handle = self.scroll.0.borrow().base_handle.clone();
         let scrollbar = ui::vertical_scrollbar("log-scrollbar", &scroll_handle, window, cx);
         let branches = self.render_branches(window, cx);
+        let details = self.render_details(window, cx);
         let table = div()
             .key_context(context)
             .track_focus(&self.focus_handle)
@@ -554,5 +617,6 @@ impl Render for LogView {
             .text_color(theme.text)
             .child(branches)
             .child(table)
+            .child(details)
     }
 }

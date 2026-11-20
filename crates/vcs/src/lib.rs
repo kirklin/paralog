@@ -1,3 +1,4 @@
+pub mod changes;
 pub mod graph;
 pub mod history;
 pub mod refs;

@@ -402,3 +402,71 @@ impl CommitStore {
         (dag, nodes)
     }
 }
+
+/// Who made a commit, when, and in which time zone.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Signature {
+    pub name: String,
+    pub email: String,
+    pub time: i64,
+    /// Offset from UTC in seconds.
+    pub offset: i32,
+}
+
+/// Everything about one commit that its details show.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CommitDetails {
+    pub id: ObjectId,
+    pub parents: Vec<ObjectId>,
+    pub tree: ObjectId,
+    pub message: String,
+    pub author: Signature,
+    pub committer: Signature,
+    pub signed: bool,
+}
+
+impl CommitDetails {
+    pub fn subject(&self) -> &str {
+        self.message.lines().next().unwrap_or_default()
+    }
+
+    /// The message without its first line and the blank lines after it.
+    pub fn body(&self) -> &str {
+        match self.message.split_once('\n') {
+            Some((_, body)) => body.trim_matches('\n').trim_end(),
+            None => "",
+        }
+    }
+}
+
+/// Reads the whole of commit `id`.
+pub fn details(repo: &gix::Repository, id: ObjectId) -> Result<CommitDetails> {
+    let commit = repo
+        .find_commit(id)
+        .with_context(|| format!("commit {id} can be read"))?;
+    let decoded = commit
+        .decode()
+        .with_context(|| format!("commit {id} can be parsed"))?;
+    let signature = |raw: Result<gix::actor::SignatureRef<'_>, _>| -> Result<Signature> {
+        let raw: gix::actor::SignatureRef<'_> =
+            raw.with_context(|| format!("a signature of {id} can be parsed"))?;
+        let time = raw
+            .time()
+            .with_context(|| format!("a time of {id} can be parsed"))?;
+        Ok(Signature {
+            name: raw.name.trim().to_str_lossy().into_owned(),
+            email: raw.email.trim().to_str_lossy().into_owned(),
+            time: time.seconds,
+            offset: time.offset,
+        })
+    };
+    Ok(CommitDetails {
+        id,
+        parents: decoded.parents().collect(),
+        tree: decoded.tree(),
+        message: decoded.message.to_str_lossy().trim_end().to_owned(),
+        author: signature(decoded.author())?,
+        committer: signature(decoded.committer())?,
+        signed: decoded.extra_headers().pgp_signature().is_some(),
+    })
+}
