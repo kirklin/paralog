@@ -13,6 +13,138 @@ pub struct Fixture {
     author: Cell<usize>,
 }
 
+pub const GO_SERVICE_PATH: &str = "services/testenv/goservice.go";
+
+const GO_SERVICE_BEFORE: &str = r#"package testenv
+
+import (
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"strconv"
+	"testing"
+
+	"example.com/services/itm/internal/app"
+	"example.com/services/itm/internal/config"
+)
+
+// GoService runs the service against fake dependencies.
+type GoService struct {
+	URL string
+	App *app.App
+}
+
+// StartGoOn starts the service with the settings the test changes.
+func (e *Env) StartGoOn(t testing.TB, configure ...func(*config.Config)) *GoService {
+	cfg := &config.Config{
+		FeishuOpenBaseURL: e.FeishuURL,
+		AIProvider:        "openai",
+		AIEndpoint:        e.ModelURL + "/v1/chat/completions",
+		AIAPIKey:          "compare-model-key",
+		AIModel:           "compare-model",
+		WorkerConcurrency: 2,
+	}
+	for _, change := range configure {
+		change(cfg)
+	}
+	a := app.New(cfg)
+	server := httptest.NewServer(a.Handler())
+	t.Cleanup(server.Close)
+	return &GoService{URL: server.URL, App: a}
+}
+
+func splitAddr(t testing.TB, addr string) (string, int) {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		t.Fatalf("split %s: %v", addr, err)
+	}
+	number, err := strconv.Atoi(port)
+	if err != nil {
+		t.Fatalf("port %s: %v", port, err)
+	}
+	return host, number
+}
+
+func get(t testing.TB, url string) *http.Response {
+	response, err := http.Get(url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return response
+}
+"#;
+
+const GO_SERVICE_AFTER: &str = r#"package testenv
+
+import (
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"strconv"
+	"sync"
+	"testing"
+
+	"example.com/services/itm/internal/app"
+	"example.com/services/itm/internal/config"
+)
+
+// GoService runs the service against fake dependencies.
+type GoService struct {
+	URL string
+	App *app.App
+}
+
+// StartGoOn starts the service with the settings the test changes.
+func (e *Env) StartGoOn(t testing.TB, configure ...func(*config.Config)) *GoService {
+	cfg := &config.Config{
+		FeishuOpenBaseURL: e.FeishuURL,
+		AIProvider:        "openai",
+		AIEndpoint:        e.ModelURL + ModelPath,
+		AIAPIKey:          ModelKey,
+		AIModel:           ModelName,
+		WorkerConcurrency: 2,
+	}
+	for _, change := range configure {
+		change(cfg)
+	}
+	a := app.New(cfg)
+	server := httptest.NewServer(a.Handler())
+	t.Cleanup(server.Close)
+	return &GoService{URL: server.URL, App: a}
+}
+
+// StartWorker runs the service's worker beside the server until the test ends.
+func (s *GoService) StartWorker(t testing.TB) {
+	var group sync.WaitGroup
+	group.Add(1)
+	go func() {
+		defer group.Done()
+		s.App.RunWorker()
+	}()
+	t.Cleanup(group.Wait)
+}
+
+func splitAddr(t testing.TB, addr string) (string, int) {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		t.Fatalf("split %s: %v", addr, err)
+	}
+	number, err := strconv.Atoi(port)
+	if err != nil {
+		t.Fatalf("port %s: %v", port, err)
+	}
+	return host, number
+}
+
+func get(t testing.TB, url string) *http.Response {
+	response, err := http.Get(url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return response
+}
+"#;
+
 const AUTHORS: [(&str, &str); 3] = [
     ("Kirk Lin", "kirk@example.com"),
     ("张三", "zhangsan@example.com"),
@@ -101,11 +233,13 @@ impl Fixture {
         };
         next(&repo, "README.md", "chore: initialize the project");
         next(&repo, "src/main.rs", "feat: add the command line entry");
+        repo.write(GO_SERVICE_PATH, GO_SERVICE_BEFORE);
         next(
             &repo,
             "src/config.rs",
             "feat(config): read settings from the home folder",
         );
+        repo.write(GO_SERVICE_PATH, GO_SERVICE_AFTER);
         next(
             &repo,
             "src/main.rs",

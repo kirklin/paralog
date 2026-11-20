@@ -1,0 +1,692 @@
+use std::rc::Rc;
+use std::sync::Arc;
+
+use gpui::{
+    App, AppContext as _, Context, Entity, EventEmitter, FocusHandle, Focusable, IntoElement,
+    KeyBinding, KeyContext, Render, ScrollHandle, SharedString, Task, Window, actions, canvas, div,
+    point, prelude::*, px,
+};
+use rustc_hash::FxHashSet;
+use ui::{ActiveTheme, Button, Icon, IconName, Menu, Popup};
+use vcs::diff::{DiffOptions, Whitespace};
+
+use super::model::{
+    self, DiffContent, DiffLayout, DiffRequest, Segment, TextDiff, UnifiedRow, unified_rows,
+};
+use super::paint::{self, DiffMode, LINE_HEIGHT, PaintInput};
+use crate::i18n::{fill, t};
+use crate::project::Project;
+
+actions!(
+    diff,
+    [NextDifference, PreviousDifference, NextFile, PreviousFile]
+);
+
+pub fn bind_keys(cx: &mut App) {
+    let context = Some("DiffView");
+    cx.bind_keys([
+        KeyBinding::new("f7", NextDifference, context),
+        KeyBinding::new("shift-f7", PreviousDifference, context),
+        KeyBinding::new("alt-down", NextDifference, context),
+        KeyBinding::new("alt-up", PreviousDifference, context),
+        KeyBinding::new("alt-right", NextFile, context),
+        KeyBinding::new("alt-left", PreviousFile, context),
+    ]);
+}
+
+enum State {
+    Empty,
+    Loading,
+    Text { diff: Arc<TextDiff>, longest: usize },
+    Binary { old_size: usize, new_size: usize },
+    Failed(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DiffViewEvent {
+    /// The view moved to another file of its list.
+    FileChanged(usize),
+}
+
+/// Two versions of a file, side by side or in one column.
+pub struct DiffView {
+    project: Entity<Project>,
+    requests: Vec<DiffRequest>,
+    index: usize,
+    options: DiffOptions,
+    mode: DiffMode,
+    collapse: bool,
+    expanded: FxHashSet<u32>,
+    state: State,
+    layout: Arc<DiffLayout>,
+    unified: Arc<Vec<UnifiedRow>>,
+    scroll: ScrollHandle,
+    current: Option<u32>,
+    focus_handle: FocusHandle,
+    loading: Option<Task<()>>,
+    popup: Option<Popup>,
+}
+
+impl EventEmitter<DiffViewEvent> for DiffView {}
+
+impl Focusable for DiffView {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl DiffView {
+    pub fn new(project: Entity<Project>, cx: &mut Context<Self>) -> Self {
+        Self {
+            project,
+            requests: Vec::new(),
+            index: 0,
+            options: DiffOptions::default(),
+            mode: DiffMode::SideBySide,
+            collapse: true,
+            expanded: FxHashSet::default(),
+            state: State::Empty,
+            layout: Arc::new(DiffLayout::default()),
+            unified: Arc::new(Vec::new()),
+            scroll: ScrollHandle::new(),
+            current: None,
+            focus_handle: cx.focus_handle(),
+            loading: None,
+            popup: None,
+        }
+    }
+
+    /// Shows file `index` of `requests`; the others are a step away.
+    pub fn show(&mut self, requests: Vec<DiffRequest>, index: usize, cx: &mut Context<Self>) {
+        self.requests = requests;
+        self.index = index.min(self.requests.len().saturating_sub(1));
+        self.load(cx);
+    }
+
+    pub fn clear(&mut self, cx: &mut Context<Self>) {
+        self.requests.clear();
+        self.state = State::Empty;
+        self.loading = None;
+        cx.notify();
+    }
+
+    pub fn request(&self) -> Option<&DiffRequest> {
+        self.requests.get(self.index)
+    }
+
+    pub fn is_loading(&self) -> bool {
+        matches!(self.state, State::Loading)
+    }
+
+    pub fn text_diff(&self) -> Option<&Arc<TextDiff>> {
+        match &self.state {
+            State::Text { diff, .. } => Some(diff),
+            _ => None,
+        }
+    }
+
+    pub fn layout(&self) -> &DiffLayout {
+        &self.layout
+    }
+
+    pub fn mode(&self) -> DiffMode {
+        self.mode
+    }
+
+    pub fn current_difference(&self) -> Option<u32> {
+        self.current
+    }
+
+    pub fn set_mode(&mut self, mode: DiffMode, cx: &mut Context<Self>) {
+        if self.mode != mode {
+            self.mode = mode;
+            self.scroll.set_offset(point(px(0.), px(0.)));
+            if let Some(hunk) = self.current {
+                self.go_to(hunk, cx);
+            }
+            cx.notify();
+        }
+    }
+
+    pub fn set_options(&mut self, options: DiffOptions, cx: &mut Context<Self>) {
+        if self.options != options {
+            self.options = options;
+            self.load(cx);
+        }
+    }
+
+    fn load(&mut self, cx: &mut Context<Self>) {
+        let Some(request) = self.requests.get(self.index).cloned() else {
+            self.state = State::Empty;
+            cx.notify();
+            return;
+        };
+        let Some(repo) = self
+            .project
+            .read(cx)
+            .repos()
+            .get(request.repo)
+            .map(|state| state.repo.clone())
+        else {
+            self.state = State::Failed(format!("repository {} is gone", request.repo));
+            cx.notify();
+            return;
+        };
+        self.state = State::Loading;
+        self.expanded.clear();
+        self.current = None;
+        let options = self.options;
+        let load = cx.background_spawn(async move { model::load(&repo, &request, options) });
+        self.loading = Some(cx.spawn(async move |this, cx| {
+            let result = load.await;
+            this.update(cx, |this, cx| {
+                this.state = match result {
+                    Ok(DiffContent::Text(diff)) => {
+                        let longest = diff
+                            .old
+                            .lines
+                            .iter()
+                            .chain(diff.new.lines.iter())
+                            .map(|range| range.len())
+                            .max()
+                            .unwrap_or(0);
+                        State::Text {
+                            diff: Arc::new(diff),
+                            longest,
+                        }
+                    }
+                    Ok(DiffContent::Binary { old_size, new_size }) => {
+                        State::Binary { old_size, new_size }
+                    }
+                    Err(error) => State::Failed(format!("{error:#}")),
+                };
+                this.rebuild_layout();
+                this.scroll.set_offset(point(px(0.), px(0.)));
+                let first = this.text_diff().is_some_and(|diff| !diff.hunks.is_empty());
+                if first {
+                    this.current = Some(0);
+                    this.go_to(0, cx);
+                }
+                cx.notify();
+            })
+            .ok();
+        }));
+        cx.notify();
+    }
+
+    fn rebuild_layout(&mut self) {
+        let layout = match &self.state {
+            State::Text { diff, .. } => DiffLayout::new(diff, self.collapse, &self.expanded),
+            _ => DiffLayout::default(),
+        };
+        self.unified = Arc::new(unified_rows(&layout));
+        self.layout = Arc::new(layout);
+    }
+
+    fn expand_fold(&mut self, segment: u32, cx: &mut Context<Self>) {
+        if let Some(Segment::Fold { old, .. }) = self.layout.segments.get(segment as usize) {
+            self.expanded.insert(*old);
+            self.rebuild_layout();
+            cx.notify();
+        }
+    }
+
+    fn toggle_collapse(&mut self, cx: &mut Context<Self>) {
+        self.collapse = !self.collapse;
+        self.expanded.clear();
+        self.rebuild_layout();
+        if let Some(hunk) = self.current {
+            self.go_to(hunk, cx);
+        }
+        cx.notify();
+    }
+
+    /// Scrolls change `hunk` to a third of the way down the view.
+    fn go_to(&mut self, hunk: u32, cx: &mut Context<Self>) {
+        let row = match self.mode {
+            DiffMode::SideBySide => self.layout.shared_row_of_hunk(hunk),
+            DiffMode::Unified => self
+                .unified
+                .iter()
+                .position(|row| matches!(row, UnifiedRow::Removed { hunk: index, .. } | UnifiedRow::Added { hunk: index, .. } if *index == hunk))
+                .map(|row| row as u32),
+        };
+        let Some(row) = row else {
+            return;
+        };
+        self.current = Some(hunk);
+        let viewport = self.scroll.bounds().size.height;
+        let target = (LINE_HEIGHT * row as f32 - viewport / 3.).max(px(0.));
+        let offset = self.scroll.offset();
+        self.scroll.set_offset(point(offset.x, -target));
+        cx.notify();
+    }
+
+    fn hunk_count(&self) -> u32 {
+        self.text_diff().map_or(0, |diff| diff.hunks.len() as u32)
+    }
+
+    pub fn next_difference(&mut self, _: &NextDifference, _: &mut Window, cx: &mut Context<Self>) {
+        let count = self.hunk_count();
+        if count == 0 {
+            return;
+        }
+        match self.current {
+            Some(hunk) if hunk + 1 < count => self.go_to(hunk + 1, cx),
+            Some(_) if self.index + 1 < self.requests.len() => self.step_file(1, cx),
+            None => self.go_to(0, cx),
+            _ => {}
+        }
+    }
+
+    pub fn previous_difference(
+        &mut self,
+        _: &PreviousDifference,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let count = self.hunk_count();
+        if count == 0 {
+            return;
+        }
+        match self.current {
+            Some(hunk) if hunk > 0 => self.go_to(hunk - 1, cx),
+            Some(_) if self.index > 0 => self.step_file(-1, cx),
+            None => self.go_to(count - 1, cx),
+            _ => {}
+        }
+    }
+
+    fn step_file(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let next = self.index as isize + delta;
+        if next < 0 || next as usize >= self.requests.len() {
+            return;
+        }
+        self.index = next as usize;
+        cx.emit(DiffViewEvent::FileChanged(self.index));
+        self.load(cx);
+    }
+
+    fn open_whitespace_menu(
+        &mut self,
+        position: gpui::Point<gpui::Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let view = cx.entity();
+        let options = self.options;
+        let menu = Menu::build(window, cx, |mut menu| {
+            for (label, whitespace, blank) in [
+                (t().whitespace_exact, Whitespace::Exact, false),
+                (t().whitespace_trim, Whitespace::Trim, false),
+                (t().whitespace_ignore, Whitespace::Ignore, false),
+                (t().whitespace_ignore_lines, Whitespace::Ignore, true),
+            ] {
+                let view = view.clone();
+                let checked =
+                    options.whitespace == whitespace && options.ignore_blank_lines == blank;
+                menu = menu.toggle(label, checked, move |_, cx| {
+                    view.update(cx, |this, cx| {
+                        this.set_options(
+                            DiffOptions {
+                                whitespace,
+                                ignore_blank_lines: blank,
+                                ..this.options
+                            },
+                            cx,
+                        )
+                    })
+                });
+            }
+            let words = view.clone();
+            let collapse = view.clone();
+            menu.separator()
+                .toggle(t().highlight_words, options.words, move |_, cx| {
+                    words.update(cx, |this, cx| {
+                        let options = DiffOptions {
+                            words: !this.options.words,
+                            ..this.options
+                        };
+                        this.set_options(options, cx)
+                    })
+                })
+                .toggle(t().collapse_unchanged, self.collapse, move |_, cx| {
+                    collapse.update(cx, |this, cx| this.toggle_collapse(cx))
+                })
+        });
+        self.popup = Some(Popup::at(
+            menu,
+            position,
+            |this: &mut DiffView| &mut this.popup,
+            window,
+            cx,
+        ));
+        cx.notify();
+    }
+
+    fn render_toolbar(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let theme = cx.theme();
+        let count = self.hunk_count();
+        let summary = match &self.state {
+            State::Text { diff, .. } if diff.hunks.is_empty() => t().no_differences.to_owned(),
+            State::Text { .. } => fill(t().differences_count, &[("count", &count)]),
+            _ => String::new(),
+        };
+        let files = self.requests.len();
+        let index = self.index;
+        let mode = self.mode;
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .h(px(36.))
+            .px(px(8.))
+            .gap(px(2.))
+            .border_b_1()
+            .border_color(theme.border)
+            .child(
+                Button::new("previous-difference")
+                    .ghost()
+                    .small()
+                    .icon(IconName::ArrowUp)
+                    .tooltip(t().previous_difference)
+                    .shortcut("⇧F7")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.previous_difference(&PreviousDifference, window, cx)
+                    })),
+            )
+            .child(
+                Button::new("next-difference")
+                    .ghost()
+                    .small()
+                    .icon(IconName::ArrowDown)
+                    .tooltip(t().next_difference)
+                    .shortcut("F7")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.next_difference(&NextDifference, window, cx)
+                    })),
+            )
+            .when(files > 1, |this| {
+                this.child(div().w(px(1.)).h(px(16.)).mx(px(6.)).bg(theme.border))
+                    .child(
+                        Button::new("previous-file")
+                            .ghost()
+                            .small()
+                            .icon(IconName::ArrowLeft)
+                            .tooltip(t().previous_file)
+                            .disabled(index == 0)
+                            .on_click(cx.listener(|this, _, _, cx| this.step_file(-1, cx))),
+                    )
+                    .child(
+                        div()
+                            .px(px(4.))
+                            .text_size(px(12.))
+                            .text_color(theme.accent_text)
+                            .child(fill(
+                                t().file_position,
+                                &[("index", &(index + 1)), ("count", &files)],
+                            )),
+                    )
+                    .child(
+                        Button::new("next-file")
+                            .ghost()
+                            .small()
+                            .icon(IconName::ArrowRight)
+                            .tooltip(t().next_file)
+                            .disabled(index + 1 >= files)
+                            .on_click(cx.listener(|this, _, _, cx| this.step_file(1, cx))),
+                    )
+            })
+            .child(div().flex_1())
+            .child(
+                div()
+                    .px(px(6.))
+                    .text_size(px(12.))
+                    .text_color(theme.text_muted)
+                    .child(summary),
+            )
+            .child(
+                Button::new("side-by-side")
+                    .ghost()
+                    .small()
+                    .icon(IconName::Columns2)
+                    .selected(mode == DiffMode::SideBySide)
+                    .tooltip(t().side_by_side)
+                    .on_click(
+                        cx.listener(|this, _, _, cx| this.set_mode(DiffMode::SideBySide, cx)),
+                    ),
+            )
+            .child(
+                Button::new("unified")
+                    .ghost()
+                    .small()
+                    .icon(IconName::Rows2)
+                    .selected(mode == DiffMode::Unified)
+                    .tooltip(t().unified_view)
+                    .on_click(cx.listener(|this, _, _, cx| this.set_mode(DiffMode::Unified, cx))),
+            )
+            .child(
+                Button::new("diff-settings")
+                    .ghost()
+                    .small()
+                    .icon(IconName::Settings2)
+                    .on_click(cx.listener(|this, event: &gpui::ClickEvent, window, cx| {
+                        this.open_whitespace_menu(event.position(), window, cx)
+                    })),
+            )
+    }
+
+    fn render_header(&self, cx: &App) -> impl IntoElement + use<> {
+        let theme = cx.theme();
+        let request = self.requests.get(self.index);
+        let side = |label: SharedString, path: String, exists: bool| {
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .px(px(10.))
+                .child(
+                    div()
+                        .flex_none()
+                        .font_family(theme.mono_font.clone())
+                        .text_color(theme.text_secondary)
+                        .child(label),
+                )
+                .child(
+                    div()
+                        .truncate()
+                        .text_color(if exists {
+                            theme.text_muted
+                        } else {
+                            theme.text_disabled
+                        })
+                        .child(if exists {
+                            path
+                        } else {
+                            format!("{path}（{}）", t().no_file)
+                        }),
+                )
+        };
+        let content = match (request, self.mode) {
+            (Some(request), DiffMode::SideBySide) => div()
+                .flex()
+                .w_full()
+                .child(side(
+                    request.old_label.clone(),
+                    request.old_path.clone(),
+                    request.old != model::Source::Empty,
+                ))
+                .child(div().w(px(1.)).h_full().bg(theme.border))
+                .child(side(
+                    request.new_label.clone(),
+                    request.path.clone(),
+                    request.new != model::Source::Empty,
+                ))
+                .into_any_element(),
+            (Some(request), DiffMode::Unified) => side(
+                format!("{} → {}", request.old_label, request.new_label).into(),
+                request.path.clone(),
+                true,
+            )
+            .into_any_element(),
+            (None, _) => div().into_any_element(),
+        };
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .h(px(28.))
+            .text_size(px(12.))
+            .border_b_1()
+            .border_color(theme.border)
+            .child(content)
+    }
+
+    fn render_body(&mut self, window: &mut Window, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let theme = cx.theme().clone();
+        let placeholder = |text: String| {
+            div()
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .px(px(24.))
+                .text_color(theme.text_muted)
+                .child(text)
+                .into_any_element()
+        };
+        let (diff, longest) = match &self.state {
+            State::Empty => return placeholder(t().select_file.to_owned()),
+            State::Loading => return placeholder(t().loading.to_owned()),
+            State::Failed(error) => return placeholder(error.clone()),
+            State::Binary { old_size, new_size } => {
+                return placeholder(fill(
+                    t().binary_file,
+                    &[("old", old_size), ("new", new_size)],
+                ));
+            }
+            State::Text { diff, longest } => (diff.clone(), *longest),
+        };
+        let rows = match self.mode {
+            DiffMode::SideBySide => self.layout.shared_rows,
+            DiffMode::Unified => self.unified.len() as u32,
+        };
+        let viewport_width = self.scroll.bounds().size.width;
+        let content = paint::content_size(rows, longest, viewport_width);
+        let layout = self.layout.clone();
+        let unified = self.unified.clone();
+        let mode = self.mode;
+        let current = self.current;
+        let scroll = self.scroll.clone();
+        let view = cx.entity().downgrade();
+        let on_fold: paint::FoldHandler = Rc::new(move |segment, _, cx| {
+            view.update(cx, |this, cx| this.expand_fold(segment, cx))
+                .ok();
+        });
+        let scrollbar = ui::vertical_scrollbar("diff-scrollbar", &self.scroll, window, cx);
+        div()
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .child(
+                div()
+                    .id("diff-scroll")
+                    .size_full()
+                    .overflow_scroll()
+                    .track_scroll(&self.scroll)
+                    .child(div().w(content.width).h(content.height)),
+            )
+            .child(
+                canvas(
+                    move |bounds, window, _| {
+                        let offset = scroll.offset();
+                        let input = PaintInput {
+                            diff,
+                            layout,
+                            unified,
+                            mode,
+                            scroll: point(-offset.x, -offset.y),
+                            theme,
+                            current,
+                            on_fold,
+                        };
+                        let folds = paint::fold_hitboxes(bounds, &input, window);
+                        (input, folds)
+                    },
+                    move |bounds, (input, folds), window, cx| {
+                        paint::paint(bounds, input, folds, window, cx)
+                    },
+                )
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full(),
+            )
+            .child(scrollbar)
+            .into_any_element()
+    }
+}
+
+impl Render for DiffView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        let mut context = KeyContext::default();
+        context.add("DiffView");
+        let toolbar = self.render_toolbar(cx);
+        let header = self.render_header(cx);
+        let body = self.render_body(window, cx);
+        div()
+            .key_context(context)
+            .track_focus(&self.focus_handle)
+            .on_action(cx.listener(Self::next_difference))
+            .on_action(cx.listener(Self::previous_difference))
+            .on_action(cx.listener(|this, _: &NextFile, _, cx| this.step_file(1, cx)))
+            .on_action(cx.listener(|this, _: &PreviousFile, _, cx| this.step_file(-1, cx)))
+            .on_mouse_down(
+                gpui::MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    window.focus(&this.focus_handle, cx);
+                }),
+            )
+            .size_full()
+            .flex()
+            .flex_col()
+            .text_size(px(13.))
+            .text_color(theme.text)
+            .child(toolbar)
+            .child(header)
+            .child(body)
+            .children(self.popup.as_ref().map(|popup| popup.render()))
+    }
+}
+
+/// A view of one comparison, for a window or a tab.
+pub fn open(
+    project: &Entity<Project>,
+    requests: Vec<DiffRequest>,
+    index: usize,
+    cx: &mut App,
+) -> Entity<DiffView> {
+    cx.new(|cx| {
+        let mut view = DiffView::new(project.clone(), cx);
+        view.show(requests, index, cx);
+        view
+    })
+}
+
+/// A short title for a comparison: the file name.
+pub fn title_of(request: &DiffRequest) -> SharedString {
+    request
+        .path
+        .rsplit('/')
+        .next()
+        .unwrap_or(&request.path)
+        .to_owned()
+        .into()
+}
+
+pub fn icon_of(request: &DiffRequest) -> Icon {
+    Icon::new(crate::file_icon::icon_for(&request.path))
+}

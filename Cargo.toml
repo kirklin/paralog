@@ -15,12 +15,14 @@ gix = { version = "0.90.0", features = ["blame"] }
 gpui = { package = "gpui-pre", version = "=0.3.13" }
 gpui_platform = { package = "gpui-pre-platform", version = "=0.3.13", features = ["font-kit", "runtime_shaders", "wayland", "x11"] }
 image = { version = "0.25.10", default-features = false, features = ["png"] }
+imara-diff = "0.2.0"
 lucide-icons = "1.76.0"
 rayon = "1.12.0"
 regex = "1.13.2"
 rustc-hash = "2.1.3"
 smallvec = "1.16.6"
 sys-locale = "0.3.2"
+syntax = { path = "crates/syntax" }
 tempfile = "3.27.0"
 ui = { path = "crates/ui" }
 unicode-segmentation = "1.13.3"
@@ -43,6 +45,7 @@ regex.workspace = true
 rustc-hash.workspace = true
 smallvec.workspace = true
 sys-locale.workspace = true
+syntax.workspace = true
 ui.workspace = true
 vcs.workspace = true
 

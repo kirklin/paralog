@@ -9,20 +9,21 @@ use std::sync::Arc;
 
 use chrono::{DateTime, Local};
 use gpui::{
-    AnyElement, App, Bounds, ClickEvent, Context, Entity, FocusHandle, Focusable, FontWeight,
-    IntoElement, KeyContext, MouseButton, MouseDownEvent, Pixels, Render, ScrollStrategy,
-    SharedString, Subscription, Task, UniformListScrollHandle, Window, canvas, div, prelude::*, px,
-    uniform_list,
+    AnyElement, App, Bounds, ClickEvent, Context, Entity, EventEmitter, FocusHandle, Focusable,
+    FontWeight, IntoElement, KeyContext, MouseButton, MouseDownEvent, Pixels, Render,
+    ScrollStrategy, SharedString, Subscription, Task, UniformListScrollHandle, Window, canvas, div,
+    prelude::*, px, uniform_list,
 };
 use rustc_hash::FxHashSet;
 use ui::{ActiveTheme, Icon, IconName, Pill, Popup, TextInput, TextInputEvent, Theme};
 use vcs::ObjectId;
 
 use super::branches::{BranchesEvent, BranchesPanel};
-use super::details::DetailsPanel;
+use super::details::{DetailsEvent, DetailsPanel};
 use super::filters::{LogFilters, matching_nodes};
 use super::graph::{NodeStyle, graph_width, paint_row};
 use super::model::{LogData, LogOptions, LogSnapshot, RefKind, RefLabel};
+use crate::diff::DiffRequest;
 use crate::format::relative_time;
 use crate::i18n::{fill, t};
 use crate::project::{Project, ProjectEvent};
@@ -80,6 +81,17 @@ impl Focusable for LogView {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LogViewEvent {
+    /// Compare file `index` of `requests`.
+    OpenDiff {
+        requests: Vec<DiffRequest>,
+        index: usize,
+    },
+}
+
+impl EventEmitter<LogViewEvent> for LogView {}
+
 impl LogView {
     pub fn new(project: Entity<Project>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let branches = cx.new(|cx| BranchesPanel::new(window, cx));
@@ -117,6 +129,12 @@ impl LogView {
                     }
                 },
             ),
+            cx.subscribe(&details, |_, _, event: &DetailsEvent, cx| match event {
+                DetailsEvent::OpenDiff { requests, index } => cx.emit(LogViewEvent::OpenDiff {
+                    requests: requests.clone(),
+                    index: *index,
+                }),
+            }),
         ];
         let mut view = Self {
             project,

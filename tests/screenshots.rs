@@ -135,6 +135,76 @@ fn main() {
             harness.close(window);
         }
     }
+    if wanted("diff") {
+        for variant in &VARIANTS[..2] {
+            let window = harness.open(fixture.path(), variant);
+            let row = harness.cx.update(|cx| {
+                let workspace = window.read(cx).unwrap();
+                let snapshot = workspace.log().read(cx).snapshot().unwrap().clone();
+                (0..snapshot.len())
+                    .find(|row| {
+                        snapshot.commit(*row).1.subject
+                            == "fix: exit with an error code when the config is broken"
+                    })
+                    .unwrap()
+            });
+            harness
+                .cx
+                .update(|cx| {
+                    window.update(cx, |workspace, _, cx| {
+                        workspace
+                            .log()
+                            .update(cx, |log, cx| log.reveal_row(row, cx));
+                    })
+                })
+                .unwrap();
+            harness.settle(Duration::from_secs(10), |cx| {
+                let workspace = window.read(cx).unwrap();
+                let details = workspace.log().read(cx).details().read(cx);
+                !details.is_loading() && !details.files().is_empty()
+            });
+            harness
+                .cx
+                .update(|cx| {
+                    window.update(cx, |workspace, _, cx| {
+                        let details = workspace.log().read(cx).details().clone();
+                        details.update(cx, |details, cx| {
+                            let file = details
+                                .files()
+                                .iter()
+                                .position(|file| file.path == support::GO_SERVICE_PATH)
+                                .unwrap();
+                            let row = details.row_of_file(file).unwrap();
+                            details.open_row(row, cx);
+                        });
+                    })
+                })
+                .unwrap();
+            harness.settle(Duration::from_secs(10), |cx| {
+                let workspace = window.read(cx).unwrap();
+                workspace
+                    .active_diff()
+                    .is_some_and(|diff| !diff.read(cx).is_loading())
+            });
+            harness.capture(window, "scratch");
+            harness.capture(window, &format!("diff-{}", variant.suffix));
+            harness
+                .cx
+                .update(|cx| {
+                    window.update(cx, |workspace, _, cx| {
+                        let diff = workspace.active_diff().unwrap().clone();
+                        diff.update(cx, |diff, cx| {
+                            diff.set_mode(paralog::diff::paint::DiffMode::Unified, cx)
+                        });
+                    })
+                })
+                .unwrap();
+            harness.cx.run_until_parked();
+            harness.capture(window, "scratch");
+            harness.capture(window, &format!("diff-unified-{}", variant.suffix));
+            harness.close(window);
+        }
+    }
     if wanted("filter") {
         for variant in &VARIANTS[..2] {
             let window = harness.open(fixture.path(), variant);

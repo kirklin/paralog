@@ -8,11 +8,13 @@ use gpui::{
 };
 use rustc_hash::FxHashSet;
 use ui::{ActiveTheme, Button, Icon, IconName, Pill, Theme};
+use vcs::ObjectId;
 use vcs::changes::{self, ChangeKind, FileChange};
 use vcs::history::{self, CommitDetails};
 
 use super::model::{LogData, RefKind, RefLabel};
 use super::view::CommitKey;
+use crate::diff::{DiffRequest, Source};
 use crate::file_icon::{change_color, icon_for};
 use crate::format::{absolute_time, short_hash};
 use crate::i18n::{fill, t};
@@ -42,8 +44,19 @@ enum State {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DetailsEvent {
-    /// The user asked to see how this file changed.
-    OpenFile { repo: usize, file: FileChange },
+    /// The user asked to see how a file changed; `index` is that file among `requests`.
+    OpenDiff {
+        requests: Vec<DiffRequest>,
+        index: usize,
+    },
+}
+
+/// The commit a listed file changed in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FileOrigin {
+    repo: usize,
+    commit: ObjectId,
+    parent: Option<ObjectId>,
 }
 
 /// The changed files and the message of the commits selected in the log.
@@ -51,7 +64,7 @@ pub struct DetailsPanel {
     project: Entity<Project>,
     state: State,
     files: Vec<FileChange>,
-    file_repos: Vec<usize>,
+    file_origins: Vec<FileOrigin>,
     rows: Vec<PathRow>,
     collapsed: FxHashSet<String>,
     selected_row: Option<usize>,
@@ -77,7 +90,7 @@ impl DetailsPanel {
             project,
             state: State::Empty,
             files: Vec::new(),
-            file_repos: Vec::new(),
+            file_origins: Vec::new(),
             rows: Vec::new(),
             collapsed: FxHashSet::default(),
             selected_row: None,
@@ -110,7 +123,7 @@ impl DetailsPanel {
         if keys.is_empty() {
             self.state = State::Empty;
             self.files.clear();
-            self.file_repos.clear();
+            self.file_origins.clear();
             self.rebuild_rows();
             self.loading = None;
             cx.notify();
@@ -129,15 +142,15 @@ impl DetailsPanel {
             let result = load.await;
             this.update(cx, |this, cx| {
                 match result {
-                    Ok((state, files, file_repos)) => {
+                    Ok((state, files, file_origins)) => {
                         this.state = state;
                         this.files = files;
-                        this.file_repos = file_repos;
+                        this.file_origins = file_origins;
                     }
                     Err(error) => {
                         this.state = State::Failed(format!("{error:#}"));
                         this.files.clear();
-                        this.file_repos.clear();
+                        this.file_origins.clear();
                     }
                 }
                 this.selected_row = None;
@@ -164,13 +177,48 @@ impl DetailsPanel {
         cx.notify();
     }
 
-    fn open_row(&mut self, index: usize, cx: &mut Context<Self>) {
+    /// What comparing each listed file shows: its version before and in its commit.
+    pub fn diff_requests(&self) -> Vec<DiffRequest> {
+        self.files
+            .iter()
+            .zip(&self.file_origins)
+            .map(|(file, origin)| {
+                let source = |version: Option<vcs::changes::Version>| match version {
+                    Some(version) => Source::Blob(version.id),
+                    None => Source::Empty,
+                };
+                DiffRequest {
+                    repo: origin.repo,
+                    path: file.path.clone(),
+                    old_path: file.old_path.clone().unwrap_or_else(|| file.path.clone()),
+                    old: source(file.old),
+                    new: source(file.new),
+                    old_label: origin
+                        .parent
+                        .map(|parent| short_hash(&parent, 8))
+                        .unwrap_or_default()
+                        .into(),
+                    new_label: short_hash(&origin.commit, 8).into(),
+                }
+            })
+            .collect()
+    }
+
+    /// Asks to compare the file in tree row `index`.
+    pub fn open_row(&mut self, index: usize, cx: &mut Context<Self>) {
         if let Some(PathRow::File { index: file, .. }) = self.rows.get(index) {
-            cx.emit(DetailsEvent::OpenFile {
-                repo: self.file_repos[*file],
-                file: self.files[*file].clone(),
+            cx.emit(DetailsEvent::OpenDiff {
+                requests: self.diff_requests(),
+                index: *file,
             });
         }
+    }
+
+    /// The tree row showing file `file`.
+    pub fn row_of_file(&self, file: usize) -> Option<usize> {
+        self.rows
+            .iter()
+            .position(|row| matches!(row, PathRow::File { index, .. } if *index == file))
     }
 
     fn move_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
@@ -412,7 +460,7 @@ fn load(
     keys: &[CommitKey],
     repos: &[Arc<vcs::Repo>],
     data: &LogData,
-) -> anyhow::Result<(State, Vec<FileChange>, Vec<usize>)> {
+) -> anyhow::Result<(State, Vec<FileChange>, Vec<FileOrigin>)> {
     if let [key] = keys {
         let gix = repos[key.repo].gix();
         let details = history::details(&gix, key.id)?;
@@ -425,7 +473,12 @@ fn load(
         let branches = node
             .map(|node| data.containing_branches(node))
             .unwrap_or_default();
-        let file_repos = vec![key.repo; files.len()];
+        let origin = FileOrigin {
+            repo: key.repo,
+            commit: key.id,
+            parent: details.parents.first().copied(),
+        };
+        let file_repos = vec![origin; files.len()];
         let repo_name = if data.repos.len() > 1 {
             data.repos[key.repo].name.clone()
         } else {
@@ -443,22 +496,31 @@ fn load(
             file_repos,
         ));
     }
-    let mut merged: Vec<(usize, FileChange)> = Vec::new();
+    let mut merged: Vec<(FileOrigin, FileChange)> = Vec::new();
     for key in keys {
         let gix = repos[key.repo].gix();
+        let parent = gix
+            .find_commit(key.id)?
+            .parent_ids()
+            .next()
+            .map(|parent| parent.detach());
+        let origin = FileOrigin {
+            repo: key.repo,
+            commit: key.id,
+            parent,
+        };
         for file in changes::of_commit(&gix, key.id, 0)? {
-            if !merged
-                .iter()
-                .any(|(repo, known)| *repo == key.repo && known.path == file.path)
-            {
-                merged.push((key.repo, file));
+            if !merged.iter().any(|(known_origin, known)| {
+                known_origin.repo == key.repo && known.path == file.path
+            }) {
+                merged.push((origin, file));
             }
         }
     }
-    merged.sort_by(|a, b| (a.0, &a.1.path).cmp(&(b.0, &b.1.path)));
-    let file_repos = merged.iter().map(|(repo, _)| *repo).collect();
+    merged.sort_by(|a, b| (a.0.repo, &a.1.path).cmp(&(b.0.repo, &b.1.path)));
+    let origins = merged.iter().map(|(origin, _)| *origin).collect();
     let files = merged.into_iter().map(|(_, file)| file).collect();
-    Ok((State::Multiple(keys.len()), files, file_repos))
+    Ok((State::Multiple(keys.len()), files, origins))
 }
 
 impl Render for DetailsPanel {
