@@ -79,13 +79,15 @@ impl PaintInput {
         }
     }
 
-    /// How far the left side and the right side are scrolled when both scroll together.
+    /// How far the left side and the right side are scrolled when both scroll together: the
+    /// lines in the middle of the view correspond, and neither side scrolls above its first
+    /// line, so a short file starts at the top.
     fn side_tops(&self, height: Pixels) -> (Pixels, Pixels) {
         let center = (self.scroll.y + height / 2.) / LINE_HEIGHT;
         let (left_center, right_center) = self.layout.side_rows(center);
         (
-            left_center * LINE_HEIGHT - height / 2.,
-            right_center * LINE_HEIGHT - height / 2.,
+            (left_center * LINE_HEIGHT - height / 2.).max(px(0.)),
+            (right_center * LINE_HEIGHT - height / 2.).max(px(0.)),
         )
     }
 }
