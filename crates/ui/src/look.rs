@@ -280,6 +280,64 @@ impl CodeTheme {
     }
 }
 
+/// What a file is to Git, which the color of its name tells.
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "kebab-case")]
+pub enum FileStatus {
+    Modified,
+    Added,
+    Deleted,
+    Renamed,
+    /// In conflict after a merge.
+    Conflicted,
+    /// Not tracked by Git.
+    Untracked,
+    Ignored,
+}
+
+impl FileStatus {
+    pub const ALL: [FileStatus; 7] = [
+        FileStatus::Modified,
+        FileStatus::Added,
+        FileStatus::Deleted,
+        FileStatus::Renamed,
+        FileStatus::Conflicted,
+        FileStatus::Untracked,
+        FileStatus::Ignored,
+    ];
+
+    fn index(self) -> usize {
+        self as usize
+    }
+}
+
+/// How the names of files of one status are drawn, when the user changed it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum StatusColor {
+    /// In the color of plain text.
+    Plain,
+    /// In this color, as `0xRRGGBB`.
+    Custom(u32),
+}
+
+/// The colors the user chose for file statuses in one appearance; the others keep the
+/// palette's.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StatusColors([Option<StatusColor>; 7]);
+
+impl StatusColors {
+    pub fn get(&self, status: FileStatus) -> Option<StatusColor> {
+        self.0[status.index()]
+    }
+
+    pub fn set(&mut self, status: FileStatus, color: Option<StatusColor>) {
+        self.0[status.index()] = color;
+    }
+}
+
 /// Everything the user chose about how the app looks.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Look {
@@ -287,6 +345,7 @@ pub struct Look {
     pub accent: Accent,
     pub code_theme: CodeTheme,
     pub code_font_size: f32,
+    pub status_colors: StatusColors,
 }
 
 impl Look {
@@ -297,6 +356,7 @@ impl Look {
             accent: Accent::default(),
             code_theme: CodeTheme::default(),
             code_font_size: DEFAULT_CODE_FONT_SIZE,
+            status_colors: StatusColors::default(),
         }
     }
 }
@@ -366,7 +426,42 @@ impl Theme {
         theme.syntax = code.syntax;
         theme.code_font_size = px(look.code_font_size);
         theme.code_line_height = code_line_height(look.code_font_size);
+        for status in FileStatus::ALL {
+            let Some(chosen) = look.status_colors.get(status) else {
+                continue;
+            };
+            let color = match chosen {
+                StatusColor::Plain => theme.text,
+                StatusColor::Custom(rgb) => gpui::rgb(rgb).into(),
+            };
+            *theme.status_color_mut(status) = color;
+        }
         theme
+    }
+
+    /// The color names of files of `status` are drawn in.
+    pub fn status_color(&self, status: FileStatus) -> Hsla {
+        match status {
+            FileStatus::Modified => self.git_modified,
+            FileStatus::Added => self.git_added,
+            FileStatus::Deleted => self.git_deleted,
+            FileStatus::Renamed => self.git_renamed,
+            FileStatus::Conflicted => self.git_conflict,
+            FileStatus::Untracked => self.git_untracked,
+            FileStatus::Ignored => self.git_ignored,
+        }
+    }
+
+    fn status_color_mut(&mut self, status: FileStatus) -> &mut Hsla {
+        match status {
+            FileStatus::Modified => &mut self.git_modified,
+            FileStatus::Added => &mut self.git_added,
+            FileStatus::Deleted => &mut self.git_deleted,
+            FileStatus::Renamed => &mut self.git_renamed,
+            FileStatus::Conflicted => &mut self.git_conflict,
+            FileStatus::Untracked => &mut self.git_untracked,
+            FileStatus::Ignored => &mut self.git_ignored,
+        }
     }
 }
 
@@ -400,6 +495,21 @@ mod tests {
         assert_eq!(theme.accent, plain.accent);
         assert_eq!(theme.syntax, plain.syntax);
         assert_eq!(theme.code_line_height, px(20.));
+    }
+
+    #[test]
+    fn file_statuses_take_the_colors_chosen_for_them() {
+        let mut status_colors = StatusColors::default();
+        status_colors.set(FileStatus::Modified, Some(StatusColor::Custom(0x70aeff)));
+        status_colors.set(FileStatus::Ignored, Some(StatusColor::Plain));
+        let theme = Theme::new(Look {
+            status_colors,
+            ..Look::standard(Appearance::Light)
+        });
+        let plain = Theme::light();
+        assert_eq!(theme.git_modified, hex(0x70aeff));
+        assert_eq!(theme.status_color(FileStatus::Ignored), plain.text);
+        assert_eq!(theme.git_added, plain.git_added, "the others stay");
     }
 
     #[test]

@@ -1,6 +1,7 @@
 pub mod appearance;
 pub mod dialog;
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -9,7 +10,10 @@ use gpui::{
     App, BorrowAppContext as _, Bounds, Global, Pixels, Task, Window, WindowBounds, point, px, size,
 };
 use serde::{Deserialize, Serialize};
-use ui::{Accent, Appearance, CodeTheme, DEFAULT_CODE_FONT_SIZE, Look, ThemeMode};
+use ui::{
+    Accent, Appearance, CodeTheme, DEFAULT_CODE_FONT_SIZE, FileStatus, Look, StatusColor,
+    StatusColors, ThemeMode,
+};
 use vcs::graph::SortMode;
 
 use crate::i18n::Locale;
@@ -55,6 +59,8 @@ pub struct Settings {
     pub log: LogSettings,
     /// How the history of a file shows its commits.
     pub file_history: FileHistorySettings,
+    /// The colors of the names of files by their status.
+    pub file_colors: FileColors,
 }
 
 /// Which columns a list of commits shows beside the subject.
@@ -199,6 +205,7 @@ impl Default for Settings {
             commit: CommitSettings::default(),
             log: LogSettings::default(),
             file_history: FileHistorySettings::default(),
+            file_colors: FileColors::default(),
         }
     }
 }
@@ -560,11 +567,45 @@ pub fn apply_theme(window: &Window, cx: &mut App) {
 impl Settings {
     /// The look the settings ask for, in a window of `appearance`.
     pub fn look(&self, appearance: gpui::WindowAppearance) -> Look {
+        let appearance = Appearance::resolve(self.theme, appearance);
         Look {
-            appearance: Appearance::resolve(self.theme, appearance),
+            appearance,
             accent: self.accent,
             code_theme: self.code_theme,
             code_font_size: self.code_font_size,
+            status_colors: self.file_colors.of(appearance),
+        }
+    }
+}
+
+/// The colors the user chose for file statuses, in the light and the dark palette.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FileColors {
+    pub light: BTreeMap<FileStatus, StatusColor>,
+    pub dark: BTreeMap<FileStatus, StatusColor>,
+}
+
+impl FileColors {
+    pub fn of(&self, appearance: Appearance) -> StatusColors {
+        let mut colors = StatusColors::default();
+        for (status, color) in self.chosen(appearance) {
+            colors.set(*status, Some(*color));
+        }
+        colors
+    }
+
+    pub fn chosen(&self, appearance: Appearance) -> &BTreeMap<FileStatus, StatusColor> {
+        match appearance {
+            Appearance::Light => &self.light,
+            Appearance::Dark => &self.dark,
+        }
+    }
+
+    pub fn chosen_mut(&mut self, appearance: Appearance) -> &mut BTreeMap<FileStatus, StatusColor> {
+        match appearance {
+            Appearance::Light => &mut self.light,
+            Appearance::Dark => &mut self.dark,
         }
     }
 }

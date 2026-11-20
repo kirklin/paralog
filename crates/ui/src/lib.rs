@@ -1,6 +1,7 @@
 mod actions;
 mod button;
 mod checkbox;
+mod color_picker;
 mod icon;
 mod input_field;
 mod label;
@@ -25,6 +26,7 @@ use gpui::App;
 pub use actions::*;
 pub use button::*;
 pub use checkbox::*;
+pub use color_picker::*;
 pub use icon::*;
 pub use input_field::*;
 pub use label::*;

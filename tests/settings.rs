@@ -12,7 +12,9 @@ use paralog::settings::dialog::{Category, GitCheck, SettingsDialog};
 use paralog::settings::{QUIET_TIME, SavedTab, Settings, SettingsStore, UpdateMethod};
 use paralog::workspace::{Tab, Workspace};
 use support::{Fixture, click, open_changes, open_workspace, settle, wait};
-use ui::{Accent, ActiveTheme as _, Appearance, CodeTheme, Menu, ThemeMode};
+use ui::{
+    Accent, ActiveTheme as _, Appearance, CodeTheme, FileStatus, Menu, StatusColor, ThemeMode,
+};
 use vcs::graph::SortMode;
 
 /// A repository with one commit, a branch beside `main` and a change to `notes.txt`.
@@ -315,6 +317,56 @@ fn a_new_language_offers_a_restart_that_reopens_the_projects(cx: &mut TestAppCon
         matches!(restart.try_recv(), Ok(Some(_))),
         "the app restarts"
     );
+}
+
+#[gpui::test]
+fn file_statuses_take_the_colors_picked_for_them(cx: &mut TestAppContext) {
+    let fixture = changed();
+    let (workspace, cx) = open_workspace(&fixture, cx);
+    let standard = cx.update(|_, cx| cx.theme().clone());
+    cx.simulate_keystrokes("cmd-,");
+    let dialog = modal::<SettingsDialog>(&workspace, cx).expect("the settings open");
+    click("settings-category-file-colors", cx);
+    click("settings-status-modified", cx);
+    let picker = dialog.read_with(cx, |dialog, _| dialog.color_picker().clone());
+    let code = picker.read_with(cx, |picker, _| picker.code().clone());
+    code.update_in(cx, |input, window, cx| input.replace("#70AEFF", window, cx));
+    cx.run_until_parked();
+    let appearance = standard.appearance;
+    let chosen = dialog.read_with(cx, |dialog, _| {
+        dialog.file_colors().chosen(appearance).clone()
+    });
+    assert_eq!(
+        chosen.get(&FileStatus::Modified),
+        Some(&StatusColor::Custom(0x70aeff))
+    );
+
+    // Dragging on the square of shades picks a color too.
+    click("settings-status-added", cx);
+    let square = cx.debug_bounds("color-square").expect("the picker shows");
+    cx.simulate_click(square.center(), gpui::Modifiers::none());
+    let added = dialog.read_with(cx, |dialog, _| {
+        dialog
+            .file_colors()
+            .chosen(appearance)
+            .get(&FileStatus::Added)
+            .copied()
+    });
+    assert!(matches!(added, Some(StatusColor::Custom(_))), "{added:?}");
+    click("button-settings-status-restore", cx);
+
+    click("settings-status-ignored", cx);
+    click("checkbox-settings-status-colored", cx);
+    click("button-settings-confirm", cx);
+
+    let written = written(&fixture).file_colors;
+    let chosen = written.chosen(appearance);
+    assert_eq!(chosen.len(), 2, "{chosen:?}");
+    assert_eq!(chosen.get(&FileStatus::Ignored), Some(&StatusColor::Plain));
+    let theme = cx.update(|_, cx| cx.theme().clone());
+    assert_eq!(theme.git_modified, gpui::rgb(0x70aeff).into());
+    assert_eq!(theme.git_ignored, theme.text);
+    assert_eq!(theme.git_added, standard.git_added, "restored");
 }
 
 #[gpui::test]
