@@ -3,8 +3,8 @@ use std::sync::Arc;
 use chrono::Local;
 use gpui::{
     AnyElement, App, ClipboardItem, Context, Entity, EventEmitter, FocusHandle, Focusable,
-    FontWeight, IntoElement, KeyContext, Pixels, Render, ScrollHandle, SharedString, Task,
-    UniformListScrollHandle, Window, div, prelude::*, px, uniform_list,
+    FontWeight, IntoElement, KeyContext, Length, Pixels, Render, ScrollHandle, SharedString, Task,
+    UniformListScrollHandle, Window, canvas, div, prelude::*, px, relative, uniform_list,
 };
 use rustc_hash::FxHashSet;
 use ui::{ActiveTheme, Button, Icon, IconName, Pill, Theme};
@@ -24,6 +24,8 @@ use crate::project::Project;
 const FILE_ROW_HEIGHT: Pixels = px(22.);
 const INDENT: Pixels = px(14.);
 const MIN_AREA: Pixels = px(80.);
+/// How much of the panel the list of files takes until the user drags the divider.
+const FILES_SHARE: f32 = 0.45;
 
 /// The commit shown in the details, with what the log already knows about it.
 pub struct CommitInfo {
@@ -70,8 +72,11 @@ pub struct DetailsPanel {
     selected_row: Option<usize>,
     files_scroll: UniformListScrollHandle,
     message_scroll: ScrollHandle,
+    /// The height the user dragged the list of files to.
     files_height: Option<Pixels>,
     resize_from: Pixels,
+    /// How tall the panel was when last laid out.
+    panel_height: Pixels,
     focus_handle: FocusHandle,
     loading: Option<Task<()>>,
 }
@@ -98,6 +103,7 @@ impl DetailsPanel {
             message_scroll: ScrollHandle::new(),
             files_height: None,
             resize_from: px(0.),
+            panel_height: px(0.),
             focus_handle: cx.focus_handle(),
             loading: None,
         }
@@ -559,8 +565,11 @@ impl Render for DetailsPanel {
 
         let view = cx.entity();
         let resize_view = view.clone();
-        let total_height = window.viewport_size().height;
-        let files_height = self.files_height.unwrap_or(total_height * 0.45);
+        let measure_view = view.clone();
+        let files_height: Length = match self.files_height {
+            Some(height) => height.into(),
+            None => relative(FILES_SHARE).into(),
+        };
         let handle = ui::splitter(
             "details-splitter",
             gpui::Axis::Vertical,
@@ -568,7 +577,7 @@ impl Render for DetailsPanel {
             cx,
             move |_, cx| {
                 view.update(cx, |this, _| {
-                    this.resize_from = this.files_height.unwrap_or(files_height)
+                    this.resize_from = this.files_height.unwrap_or(this.panel_height * FILES_SHARE)
                 })
             },
             move |delta, _, cx| {
@@ -584,9 +593,20 @@ impl Render for DetailsPanel {
         context.add("List");
         let theme_for_rows = theme.clone();
         div()
+            .relative()
             .size_full()
             .flex()
             .flex_col()
+            .child(
+                canvas(
+                    move |bounds, _, cx| {
+                        measure_view.update(cx, |this, _| this.panel_height = bounds.size.height)
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .size_full(),
+            )
             .child(
                 div()
                     .flex_none()
