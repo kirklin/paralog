@@ -203,20 +203,62 @@ impl SettingsDialog {
                 )
             })
             .children(result);
-        let commits = group(t().commit_group, cx).child(
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(2.))
-                .child(self.toggle(
-                    "settings-staging-area",
-                    t().staging_area_option,
-                    commit.staging_area,
-                    cx,
-                    |this| this.commit.staging_area = !this.commit.staging_area,
-                ))
-                .child(div().pl(px(20.)).child(hint(t().staging_area_hint, cx))),
-        );
+        let commits = group(t().commit_group, cx)
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .child(self.toggle(
+                        "settings-staging-area",
+                        t().staging_area_option,
+                        commit.staging_area,
+                        cx,
+                        |this| this.commit.staging_area = !this.commit.staging_area,
+                    ))
+                    .child(div().pl(px(20.)).child(hint(t().staging_area_hint, cx))),
+            )
+            .child(self.toggle(
+                "settings-warn-crlf",
+                t().warn_crlf,
+                commit.warn_crlf,
+                cx,
+                |this| this.commit.warn_crlf = !this.commit.warn_crlf,
+            ))
+            .child(self.toggle(
+                "settings-warn-detached",
+                t().warn_detached_head,
+                commit.warn_detached_head,
+                cx,
+                |this| this.commit.warn_detached_head = !this.commit.warn_detached_head,
+            ))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(self.toggle(
+                        "settings-warn-large",
+                        t().warn_large_files,
+                        commit.warn_large_files,
+                        cx,
+                        |this| this.commit.warn_large_files = !this.commit.warn_large_files,
+                    ))
+                    .child(
+                        div()
+                            .w(px(72.))
+                            .when(!commit.warn_large_files, |this| this.opacity(0.45))
+                            .child(InputField::new(&self.large_file_limit)),
+                    )
+                    .child(t().megabytes),
+            )
+            .child(self.toggle(
+                "settings-warn-names",
+                t().warn_bad_file_names,
+                commit.warn_bad_file_names,
+                cx,
+                |this| this.commit.warn_bad_file_names = !this.commit.warn_bad_file_names,
+            ));
         let updates = has_project.then(|| {
             group(t().update_group, cx)
                 .child(

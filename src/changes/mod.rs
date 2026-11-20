@@ -1,5 +1,7 @@
 pub mod actions;
 pub mod changelist_dialogs;
+pub mod check_dialog;
+pub mod checks;
 pub mod commit;
 pub mod lists;
 pub mod model;

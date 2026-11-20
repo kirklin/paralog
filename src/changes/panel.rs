@@ -1,10 +1,11 @@
+use std::collections::VecDeque;
 use std::ops::Range;
 
 use gpui::{
     AnyElement, App, AppContext as _, Axis, ClickEvent, ClipboardItem, Context, DismissEvent,
     Entity, EventEmitter, FocusHandle, Focusable, FontWeight, IntoElement, KeyBinding, KeyContext,
     MouseButton, MouseDownEvent, Pixels, Point, Render, ScrollStrategy, SharedString, Subscription,
-    UniformListScrollHandle, WeakEntity, Window, actions, div, prelude::*, px, uniform_list,
+    Task, UniformListScrollHandle, WeakEntity, Window, actions, div, prelude::*, px, uniform_list,
 };
 use rustc_hash::FxHashSet;
 use ui::{
@@ -14,6 +15,8 @@ use ui::{
 use vcs::commit::CommitOptions;
 use vcs::status::{LocalChange, StageChange, StatusKind};
 
+use super::check_dialog::CommitDecision;
+use super::checks::{self, CommitProblem, CommittedFile};
 use super::commit::{self, CommitPlan, PlanError};
 use super::lists;
 use super::model::{FileKey, Inclusion, LocalChanges, LocalChangesEvent};
@@ -168,6 +171,12 @@ pub enum CommitPanelEvent {
         title: SharedString,
         error: String,
     },
+    /// Asks about `problem` before committing; the answer goes to
+    /// [`CommitPanel::answer_problem`] with `turn`.
+    CommitProblem {
+        problem: CommitProblem,
+        turn: u64,
+    },
 }
 
 /// A commit that is running and what to do once it is made.
@@ -176,6 +185,36 @@ struct PendingCommit {
     message: String,
     /// The repositories to push afterwards, when the user asked to.
     push: Option<Vec<usize>>,
+}
+
+/// What a commit takes, worked out before its checks.
+enum Prepared {
+    /// The files and hunks chosen in the list.
+    Chosen {
+        plan: CommitPlan,
+        options: CommitOptions,
+    },
+    /// What the index of each of `repos` holds, every tracked change staged first when
+    /// `all_tracked`.
+    Staged {
+        repos: Vec<usize>,
+        all_tracked: bool,
+        count: usize,
+        options: CommitOptions,
+    },
+}
+
+/// A commit waiting for its checks, or for answers about what they found.
+struct PreparedCommit {
+    kind: Prepared,
+    message: String,
+    push: Option<Vec<usize>>,
+    /// What is left to ask about, first first.
+    problems: VecDeque<CommitProblem>,
+    /// The repository from which to set `core.autocrlf` before committing.
+    fix_crlf_in: Option<usize>,
+    /// Counts the questions asked, so that an answer goes to the question it is for.
+    turn: u64,
 }
 
 /// The local changes tab: the changes of the working trees as a tree with boxes to choose what
@@ -210,6 +249,9 @@ pub struct CommitPanel {
     error: Option<SharedString>,
     /// The commit running now and its message.
     pending: Option<PendingCommit>,
+    /// The commit waiting for its checks, or for answers about them.
+    checking: Option<PreparedCommit>,
+    _checks: Option<Task<()>>,
     /// The difference of the chosen file, beside the list.
     preview: Entity<DiffView>,
     preview_open: bool,
@@ -328,6 +370,8 @@ impl CommitPanel {
             draft: saved.draft,
             error: None,
             pending: None,
+            checking: None,
+            _checks: None,
             preview,
             preview_open: saved.layout.diff_preview,
             width: px(saved.layout.changes_width),
@@ -1441,7 +1485,7 @@ impl CommitPanel {
     }
 
     fn commit_then(&mut self, push: bool, cx: &mut Context<Self>) {
-        if self.pending.is_some() {
+        if self.pending.is_some() || self.checking.is_some() {
             return;
         }
         let message = self.message.read(cx).text().to_string();
@@ -1481,17 +1525,202 @@ impl CommitPanel {
         if repos.is_empty() {
             repos.push(0);
         }
-        let id = self.project.update(cx, |project, cx| {
-            project.run_operation(
+        let changes = self.changes.read(cx);
+        let files: Vec<CommittedFile> = plan
+            .repos
+            .iter()
+            .flat_map(|(repo, planned)| planned.iter().map(move |file| (*repo, file)))
+            .map(|(repo, file)| {
+                let (path, deleted) = match file {
+                    commit::Planned::Whole(vcs::commit::CommitFile::Removal { path }) => {
+                        (path.clone(), true)
+                    }
+                    commit::Planned::Whole(
+                        vcs::commit::CommitFile::Worktree { path, .. }
+                        | vcs::commit::CommitFile::Content { path, .. },
+                    )
+                    | commit::Planned::Partial { path, .. } => (path.clone(), false),
+                };
+                let key = FileKey::new(repo, path.clone());
+                let new_name = changes.change(&key).is_none_or(|change| {
+                    matches!(change.kind, StatusKind::Added | StatusKind::Renamed)
+                });
+                CommittedFile {
+                    repo,
+                    path,
+                    deleted,
+                    new_name,
+                }
+            })
+            .collect();
+        self.check_then_commit(
+            PreparedCommit {
+                kind: Prepared::Chosen { plan, options },
+                message,
+                push: push.then_some(repos),
+                problems: VecDeque::new(),
+                fix_crlf_in: None,
+                turn: 0,
+            },
+            files,
+            cx,
+        );
+    }
+
+    /// Looks for what the user should hear about before the commit, then asks about each
+    /// problem in turn, or commits when there are none.
+    fn check_then_commit(
+        &mut self,
+        prepared: PreparedCommit,
+        files: Vec<CommittedFile>,
+        cx: &mut Context<Self>,
+    ) {
+        let repos: Vec<std::sync::Arc<vcs::Repo>> = self
+            .project
+            .read(cx)
+            .repos()
+            .iter()
+            .map(|state| state.repo.clone())
+            .collect();
+        let settings = crate::settings::get(cx).commit;
+        let find = cx.background_spawn(async move { checks::find(&repos, &files, settings) });
+        self.checking = Some(prepared);
+        self._checks = Some(cx.spawn(async move |this, cx| {
+            let found = find.await;
+            this.update(cx, |this, cx| {
+                match found {
+                    Ok(problems) => {
+                        if let Some(prepared) = &mut this.checking {
+                            prepared.problems = problems.into();
+                        }
+                        this.next_problem(cx);
+                    }
+                    Err(error) => {
+                        this.checking = None;
+                        this.error = Some(format!("{error:#}").into());
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        }));
+        cx.notify();
+    }
+
+    /// Asks about the next problem with the commit, or makes it when none is left.
+    fn next_problem(&mut self, cx: &mut Context<Self>) {
+        let Some(prepared) = &mut self.checking else {
+            return;
+        };
+        match prepared.problems.front().cloned() {
+            Some(problem) => {
+                prepared.turn += 1;
+                let turn = prepared.turn;
+                cx.emit(CommitPanelEvent::CommitProblem { problem, turn });
+            }
+            None => {
+                let prepared = self.checking.take().expect("a commit waits");
+                self.start_commit(prepared, cx);
+            }
+        }
+    }
+
+    /// Goes on with the commit waiting on problem `turn` as `decision` says.
+    pub fn answer_problem(&mut self, turn: u64, decision: CommitDecision, cx: &mut Context<Self>) {
+        let Some(prepared) = self
+            .checking
+            .as_mut()
+            .filter(|prepared| prepared.turn == turn)
+        else {
+            return;
+        };
+        let Some(problem) = prepared.problems.pop_front() else {
+            return;
+        };
+        if !decision.proceed {
+            self.checking = None;
+            cx.notify();
+            return;
+        }
+        if decision.fix_crlf
+            && let CommitProblem::Crlf { repo, .. } = &problem
+        {
+            prepared.fix_crlf_in = Some(*repo);
+        }
+        if decision.stop_warning {
+            crate::settings::update(cx, |settings| match problem {
+                CommitProblem::Crlf { .. } => settings.commit.warn_crlf = false,
+                CommitProblem::DetachedHead { .. } | CommitProblem::Rebasing { .. } => {
+                    settings.commit.warn_detached_head = false
+                }
+                CommitProblem::LargeFiles { .. } => settings.commit.warn_large_files = false,
+                CommitProblem::ReservedName { .. } | CommitProblem::InvalidCharacters { .. } => {
+                    settings.commit.warn_bad_file_names = false
+                }
+            });
+        }
+        self.next_problem(cx);
+    }
+
+    /// Gives up the commit waiting on problem `turn`, as when its question went away without
+    /// an answer.
+    pub fn abandon_problem(&mut self, turn: u64, cx: &mut Context<Self>) {
+        if self
+            .checking
+            .as_ref()
+            .is_some_and(|prepared| prepared.turn == turn)
+        {
+            self.checking = None;
+            cx.notify();
+        }
+    }
+
+    /// Whether a commit waits for its checks or for an answer about them.
+    pub fn is_checking(&self) -> bool {
+        self.checking.is_some()
+    }
+
+    fn start_commit(&mut self, prepared: PreparedCommit, cx: &mut Context<Self>) {
+        if let Some(repo) = prepared.fix_crlf_in {
+            self.project.update(cx, |project, cx| {
+                project.run_operation(
+                    t().setting_autocrlf,
+                    move |context| {
+                        context.git(repo, |git| {
+                            git.args([
+                                "config",
+                                "--global",
+                                "core.autocrlf",
+                                checks::recommended_autocrlf(),
+                            ])
+                        })?;
+                        Ok(crate::project::Report::default())
+                    },
+                    cx,
+                );
+            });
+        }
+        let id = self.project.update(cx, |project, cx| match prepared.kind {
+            Prepared::Chosen { plan, options } => project.run_operation(
                 t().commit,
                 move |context| commit::run(context, plan, options),
                 cx,
-            )
+            ),
+            Prepared::Staged {
+                repos,
+                all_tracked,
+                count,
+                options,
+            } => project.run_operation(
+                t().commit,
+                move |context| commit::run_staged(context, repos, all_tracked, count, options),
+                cx,
+            ),
         });
         self.pending = Some(PendingCommit {
             id,
-            message,
-            push: push.then_some(repos),
+            message: prepared.message,
+            push: prepared.push,
         });
         cx.notify();
     }
@@ -1526,20 +1755,42 @@ impl CommitPanel {
             author: (!author.is_empty()).then_some(author),
         };
         self.error = None;
-        let committed = repos.clone();
-        let id = self.project.update(cx, |project, cx| {
-            project.run_operation(
-                t().commit,
-                move |context| commit::run_staged(context, committed, all_tracked, count, options),
-                cx,
-            )
-        });
-        self.pending = Some(PendingCommit {
-            id,
-            message,
-            push: push.then_some(repos),
-        });
-        cx.notify();
+        let group = if all_tracked {
+            Group::Unstaged
+        } else {
+            Group::Staged
+        };
+        let files: Vec<CommittedFile> = self
+            .entries
+            .iter()
+            .filter(|entry| entry.group == group && repos.contains(&entry.key.repo))
+            .filter_map(|entry| {
+                let change = entry.stage.as_ref()?;
+                Some(CommittedFile {
+                    repo: entry.key.repo,
+                    path: change.path.clone(),
+                    deleted: change.kind == StatusKind::Deleted,
+                    new_name: matches!(change.kind, StatusKind::Added | StatusKind::Renamed),
+                })
+            })
+            .collect();
+        self.check_then_commit(
+            PreparedCommit {
+                kind: Prepared::Staged {
+                    repos: repos.clone(),
+                    all_tracked,
+                    count,
+                    options,
+                },
+                message,
+                push: push.then_some(repos),
+                problems: VecDeque::new(),
+                fix_crlf_in: None,
+                turn: 0,
+            },
+            files,
+            cx,
+        );
     }
 
     fn operation_finished(&mut self, id: u64, succeeded: bool, cx: &mut Context<Self>) {

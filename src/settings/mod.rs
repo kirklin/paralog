@@ -49,11 +49,11 @@ pub struct Settings {
     pub projects: Vec<RecentProject>,
     /// The folder the last clone went into.
     pub clone_folder: Option<PathBuf>,
-    /// How commits are made.
+    /// How commits are made and what they warn about.
     pub commit: CommitSettings,
 }
 
-/// How commits are made.
+/// How commits are made and what they warn about.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CommitSettings {
@@ -62,6 +62,15 @@ pub struct CommitSettings {
     pub staging_area: bool,
     /// With the staging area, commits every tracked change when nothing is staged.
     pub commit_all: bool,
+    /// Warns before committing files with CRLF line separators that Git keeps as they are.
+    pub warn_crlf: bool,
+    /// Warns before committing on a detached `HEAD` or in the middle of a rebase.
+    pub warn_detached_head: bool,
+    /// Warns before committing files larger than `large_file_limit` megabytes.
+    pub warn_large_files: bool,
+    pub large_file_limit: u32,
+    /// Warns before committing names that Windows doesn't allow.
+    pub warn_bad_file_names: bool,
 }
 
 impl Default for CommitSettings {
@@ -69,6 +78,11 @@ impl Default for CommitSettings {
         Self {
             staging_area: false,
             commit_all: true,
+            warn_crlf: true,
+            warn_detached_head: true,
+            warn_large_files: true,
+            large_file_limit: 50,
+            warn_bad_file_names: true,
         }
     }
 }

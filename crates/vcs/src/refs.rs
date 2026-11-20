@@ -324,6 +324,15 @@ pub fn operation(repo: &gix::Repository) -> Option<Operation> {
     })
 }
 
+/// Whether the rebase in progress, if any, stops to let commits be edited, as `git rebase -i`
+/// does.
+pub fn is_interactive_rebase(repo: &gix::Repository) -> bool {
+    matches!(
+        repo.state(),
+        Some(gix::state::InProgress::RebaseInteractive)
+    )
+}
+
 /// What the repository containing `folder` has checked out, or `None` when `folder` is not
 /// inside a repository, as a folder holding several repositories is not.
 pub fn head_of(folder: &std::path::Path) -> Result<Option<Head>> {

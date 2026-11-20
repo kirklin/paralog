@@ -18,6 +18,7 @@ use crate::branches::dialogs::{
 use crate::branches::popup::{BranchPopup, BranchPopupEvent, Stopped};
 use crate::branches::{BranchCommand, Mode, operations};
 use crate::changes::changelist_dialogs::{ChangelistDialog, MoveToChangelistDialog};
+use crate::changes::check_dialog::{CommitCheckDialog, CommitDecision};
 use crate::changes::panel::{ChangelistRequest, CommitPanel, CommitPanelEvent};
 use crate::changes::rollback::RollbackDialog;
 use crate::commands::Command;
@@ -217,6 +218,8 @@ pub struct Workspace {
     fixed_tab: Tab,
     /// A push asked for while the history was being read again, to open once it is read.
     pending_push: Option<RemoteCommand>,
+    /// Watches the question about the commit being made, which gives it up when it goes away.
+    commit_question: Option<Subscription>,
     focus_handle: FocusHandle,
     _subscriptions: Vec<Subscription>,
     _credentials: gpui::Task<()>,
@@ -287,6 +290,9 @@ impl Workspace {
                     CommitPanelEvent::Failed { title, error } => {
                         this.report(title, &Err(error.clone()), window, cx)
                     }
+                    CommitPanelEvent::CommitProblem { problem, turn } => {
+                        this.ask_about_commit(problem.clone(), *turn, window, cx)
+                    }
                 },
             ),
             cx.subscribe_in(
@@ -356,6 +362,7 @@ impl Workspace {
             active_tab: tab,
             fixed_tab: tab,
             pending_push: None,
+            commit_question: None,
             focus_handle: cx.focus_handle(),
             _subscriptions: subscriptions,
             _credentials: credentials,
@@ -705,6 +712,34 @@ impl Workspace {
                 self.open_modal(dialog, window, cx);
             }
         }
+    }
+
+    /// Asks whether to go on with the commit despite `problem`; the answer goes back to the
+    /// commit panel.
+    fn ask_about_commit(
+        &mut self,
+        problem: crate::changes::checks::CommitProblem,
+        turn: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let dialog = cx.new(|cx| CommitCheckDialog::new(problem, cx));
+        let panel = self.commit_panel.clone();
+        let answer = cx.subscribe(&dialog, move |_, _, decision: &CommitDecision, cx| {
+            let decision = *decision;
+            panel.update(cx, |panel, cx| panel.answer_problem(turn, decision, cx));
+        });
+        // A question that goes away unanswered, as when another dialog takes its place, gives
+        // the commit up.
+        let panel = self.commit_panel.clone();
+        self.commit_question = Some(cx.observe_release(&dialog, move |_, _, cx| {
+            panel.update(cx, |panel, cx| panel.abandon_problem(turn, cx));
+        }));
+        self.popup = None;
+        self.modal = Some(
+            Modal::open(dialog, |this: &mut Workspace| &mut this.modal, window, cx).keep(answer),
+        );
+        cx.notify();
     }
 
     fn confirm_rollback(

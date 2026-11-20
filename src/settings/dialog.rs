@@ -5,7 +5,8 @@ use std::rc::Rc;
 
 use gpui::{
     App, AppContext as _, Context, DismissEvent, Div, Entity, EventEmitter, FocusHandle, Focusable,
-    FontWeight, IntoElement, KeyContext, Render, SharedString, Task, Window, div, prelude::*, px,
+    FontWeight, IntoElement, KeyContext, Render, SharedString, Subscription, Task, Window, div,
+    prelude::*, px,
 };
 use ui::{
     Accent, ActiveTheme, Appearance, Button, CODE_FONT_SIZES, CheckState, Checkbox, CodeTheme,
@@ -87,13 +88,14 @@ pub struct SettingsDialog {
     asking_about_project_git: bool,
     /// Where `git` is found when no program is named, once it is looked up.
     detected: Option<Option<PathBuf>>,
+    large_file_limit: Entity<TextInput>,
     update: Option<UpdateMethod>,
     check: GitCheck,
     problem: Option<SharedString>,
     focus_handle: FocusHandle,
     _check_task: Option<Task<()>>,
     _detect_task: Task<()>,
-    _subscription: gpui::Subscription,
+    _subscriptions: Vec<Subscription>,
 }
 
 impl EventEmitter<DismissEvent> for SettingsDialog {}
@@ -122,13 +124,28 @@ impl SettingsDialog {
             }
             input
         });
-        let subscription = cx.subscribe(&git, |this, _, event: &TextInputEvent, cx| {
+        let large_file_limit = cx.new(|cx| {
+            TextInput::new(window, cx).with_text(settings.commit.large_file_limit.to_string())
+        });
+        let forget_problem = |this: &mut Self,
+                              _: Entity<TextInput>,
+                              event: &TextInputEvent,
+                              cx: &mut Context<Self>| {
             if let TextInputEvent::Changed = event {
-                this.check = GitCheck::Untested;
                 this.problem = None;
                 cx.notify();
             }
-        });
+        };
+        let subscriptions = vec![
+            cx.subscribe(&git, |this, _, event: &TextInputEvent, cx| {
+                if let TextInputEvent::Changed = event {
+                    this.check = GitCheck::Untested;
+                    this.problem = None;
+                    cx.notify();
+                }
+            }),
+            cx.subscribe(&large_file_limit, forget_problem),
+        ];
         let detect = cx.background_spawn(async move { vcs::command::find_on_path() });
         let detect_task = cx.spawn(async move |this, cx| {
             let found = detect.await;
@@ -159,13 +176,14 @@ impl SettingsDialog {
             commit: settings.commit,
             git,
             detected: None,
+            large_file_limit,
             update: state.update,
             check: GitCheck::Untested,
             problem: None,
             focus_handle: cx.focus_handle(),
             _check_task: None,
             _detect_task: detect_task,
-            _subscription: subscription,
+            _subscriptions: subscriptions,
         }
     }
 
@@ -243,6 +261,17 @@ impl SettingsDialog {
         (!text.is_empty()).then(|| PathBuf::from(text))
     }
 
+    /// The size limit the field holds, when it is a whole number in range.
+    fn size_limit(&self, cx: &App) -> Option<u32> {
+        self.large_file_limit
+            .read(cx)
+            .text()
+            .trim()
+            .parse()
+            .ok()
+            .filter(|limit| (1..=100_000).contains(limit))
+    }
+
     /// The program each project uses after applying: every project's, and this project's
     /// own.
     fn chosen_programs(&self, cx: &App) -> (Option<PathBuf>, Option<PathBuf>) {
@@ -264,6 +293,10 @@ impl SettingsDialog {
             .cloned()
             .unwrap_or_default();
         let (global, project_git) = self.chosen_programs(cx);
+        let commit = CommitSettings {
+            large_file_limit: self.size_limit(cx).unwrap_or(self.commit.large_file_limit),
+            ..self.commit
+        };
         let project_changed =
             self.project.is_some() && (self.update != state.update || project_git != state.git);
         self.theme != settings.theme
@@ -273,22 +306,33 @@ impl SettingsDialog {
             || self.language != settings.language
             || self.reopen_projects != settings.reopen_projects
             || global != settings.git
-            || self.commit != settings.commit
+            || commit != settings.commit
+            || self.size_limit(cx).is_none()
             || project_changed
     }
 
-    /// Writes the settings and puts them to use, unless the Git program named can't be
-    /// found. Tells whether they were written.
+    /// Shows `problem` on the page of `category`.
+    fn refuse(&mut self, category: Category, problem: String, cx: &mut Context<Self>) -> bool {
+        self.category = category;
+        self.problem = Some(problem.into());
+        cx.notify();
+        false
+    }
+
+    /// Writes the settings and puts them to use, unless something in them can't be used.
+    /// Tells whether they were written.
     pub fn apply(&mut self, cx: &mut Context<Self>) -> bool {
         let git = self.git_path(cx);
         if let Some(path) = &git
             && !path.is_file()
         {
-            self.category = Category::Git;
-            self.problem = Some(fill(t().git_missing, &[("path", &path.display())]).into());
-            cx.notify();
-            return false;
+            let problem = fill(t().git_missing, &[("path", &path.display())]);
+            return self.refuse(Category::Git, problem, cx);
         }
+        let Some(limit) = self.size_limit(cx) else {
+            return self.refuse(Category::Git, t().invalid_size_limit.to_owned(), cx);
+        };
+        self.commit.large_file_limit = limit;
         let language_changed = super::get(cx).language != self.language;
         let (global, project_git) = self.chosen_programs(cx);
         let theme = self.theme;
