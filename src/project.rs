@@ -310,7 +310,9 @@ impl Project {
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_else(|| root.display().to_string());
-        let favorites = match crate::settings::project(cx, &root).favorites {
+        let saved = crate::settings::project(cx, &root);
+        vcs::command::set_project_program(&root, saved.git.clone());
+        let favorites = match saved.favorites {
             Some(saved) => saved
                 .into_iter()
                 .map(|favorite| (favorite.kind, favorite.name))

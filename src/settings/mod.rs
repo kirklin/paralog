@@ -150,6 +150,8 @@ pub struct ProjectState {
     pub draft: String,
     /// How updating the project brings in remote commits; asked each time when unset.
     pub update: Option<UpdateMethod>,
+    /// The Git program of this project alone; the app's when unset.
+    pub git: Option<PathBuf>,
     /// The changelists in their order; one list of every change when there are none.
     pub changelists: Vec<SavedChangelist>,
 }

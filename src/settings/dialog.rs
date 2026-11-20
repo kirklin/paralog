@@ -1,14 +1,15 @@
-use std::path::PathBuf;
+mod git_page;
 
-use gpui::{
-    App, AppContext as _, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable,
-    FontWeight, IntoElement, KeyContext, Render, SharedString, Task, Window, div, prelude::*, px,
-};
+use std::path::PathBuf;
 use std::rc::Rc;
 
+use gpui::{
+    App, AppContext as _, Context, DismissEvent, Div, Entity, EventEmitter, FocusHandle, Focusable,
+    FontWeight, IntoElement, KeyContext, Render, SharedString, Task, Window, div, prelude::*, px,
+};
 use ui::{
     Accent, ActiveTheme, Appearance, Button, CODE_FONT_SIZES, CheckState, Checkbox, CodeTheme,
-    Icon, IconName, InputField, Look, Radio, TextInput, TextInputEvent, ThemeMode,
+    Look, Radio, TextInput, TextInputEvent, ThemeMode,
 };
 
 use super::{UpdateMethod, appearance};
@@ -25,12 +26,10 @@ pub enum Category {
 }
 
 impl Category {
-    const ALL: [Category; 4] = [
-        Category::Appearance,
-        Category::Code,
-        Category::System,
-        Category::Git,
-    ];
+    /// The settings of the app itself.
+    const GENERAL: [Category; 3] = [Category::Appearance, Category::Code, Category::System];
+    /// The settings of how the app works with Git, listed under a heading of their own.
+    const VERSION_CONTROL: [Category; 1] = [Category::Git];
 
     fn label(self) -> &'static str {
         match self {
@@ -78,12 +77,21 @@ pub struct SettingsDialog {
     code_font_size: f32,
     language: Option<Locale>,
     reopen_projects: bool,
+    /// The Git program: the project's own while `git_for_project`, every project's otherwise.
     git: Entity<TextInput>,
+    git_for_project: bool,
+    /// The program every project shares, kept while the field holds the project's own.
+    global_git: Option<PathBuf>,
+    /// Asks what becomes of the project's own program when the box is cleared.
+    asking_about_project_git: bool,
+    /// Where `git` is found when no program is named, once it is looked up.
+    detected: Option<Option<PathBuf>>,
     update: Option<UpdateMethod>,
     check: GitCheck,
     problem: Option<SharedString>,
     focus_handle: FocusHandle,
     _check_task: Option<Task<()>>,
+    _detect_task: Task<()>,
     _subscription: gpui::Subscription,
 }
 
@@ -99,13 +107,16 @@ impl Focusable for SettingsDialog {
 impl SettingsDialog {
     pub fn new(project: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let settings = super::get(cx).clone();
-        let update = project
+        let state = project
             .as_ref()
             .and_then(|root| settings.project(root))
-            .and_then(|state| state.update);
+            .cloned()
+            .unwrap_or_default();
+        let project_git = project.as_ref().and(state.git.clone());
+        let shown_git = project_git.clone().or(settings.git.clone());
         let git = cx.new(|cx| {
-            let mut input = TextInput::new(window, cx).with_placeholder(t().git_path_placeholder);
-            if let Some(path) = &settings.git {
+            let mut input = TextInput::new(window, cx).with_placeholder(t().git_detecting);
+            if let Some(path) = &shown_git {
                 input.set_text(path.display().to_string(), cx);
             }
             input
@@ -117,7 +128,25 @@ impl SettingsDialog {
                 cx.notify();
             }
         });
+        let detect = cx.background_spawn(async move { vcs::command::find_on_path() });
+        let detect_task = cx.spawn(async move |this, cx| {
+            let found = detect.await;
+            this.update(cx, |this, cx| {
+                let placeholder = match &found {
+                    Some(path) => fill(t().git_detected, &[("path", &path.display())]),
+                    None => fill(t().git_detected, &[("path", &"git")]),
+                };
+                this.git
+                    .update(cx, |input, cx| input.set_placeholder(placeholder, cx));
+                this.detected = Some(found);
+                cx.notify();
+            })
+            .ok();
+        });
         Self {
+            git_for_project: project_git.is_some(),
+            global_git: settings.git.clone(),
+            asking_about_project_git: false,
             project,
             category: Category::Appearance,
             theme: settings.theme,
@@ -127,11 +156,13 @@ impl SettingsDialog {
             language: settings.language,
             reopen_projects: settings.reopen_projects,
             git,
-            update,
+            detected: None,
+            update: state.update,
             check: GitCheck::Untested,
             problem: None,
             focus_handle: cx.focus_handle(),
             _check_task: None,
+            _detect_task: detect_task,
             _subscription: subscription,
         }
     }
@@ -185,6 +216,10 @@ impl SettingsDialog {
         &self.git
     }
 
+    pub fn is_git_for_project(&self) -> bool {
+        self.git_for_project
+    }
+
     pub fn check(&self) -> &GitCheck {
         &self.check
     }
@@ -199,41 +234,37 @@ impl SettingsDialog {
         (!text.is_empty()).then(|| PathBuf::from(text))
     }
 
-    /// Runs the Git program the field names and shows the version it reports.
-    pub fn test_git(&mut self, cx: &mut Context<Self>) {
-        let program = self.git_path(cx).unwrap_or_else(|| PathBuf::from("git"));
-        self.check = GitCheck::Testing;
-        let version = cx.background_spawn(async move { vcs::command::version(&program) });
-        self._check_task = Some(cx.spawn(async move |this, cx| {
-            let result = version.await;
-            this.update(cx, |this, cx| {
-                this.check = match result {
-                    Ok(version) => GitCheck::Found(version),
-                    Err(error) => GitCheck::Failed(format!("{error:#}")),
-                };
-                cx.notify();
-            })
-            .ok();
-        }));
-        cx.notify();
+    /// The program each project uses after applying: every project's, and this project's
+    /// own.
+    fn chosen_programs(&self, cx: &App) -> (Option<PathBuf>, Option<PathBuf>) {
+        let field = self.git_path(cx);
+        if self.git_for_project && self.project.is_some() {
+            (self.global_git.clone(), field)
+        } else {
+            (field, None)
+        }
     }
 
     /// Whether anything differs from the settings in use.
     pub fn is_changed(&self, cx: &App) -> bool {
         let settings = super::get(cx);
-        let update = self
+        let state = self
             .project
             .as_ref()
             .and_then(|root| settings.project(root))
-            .and_then(|state| state.update);
+            .cloned()
+            .unwrap_or_default();
+        let (global, project_git) = self.chosen_programs(cx);
+        let project_changed =
+            self.project.is_some() && (self.update != state.update || project_git != state.git);
         self.theme != settings.theme
             || self.accent != settings.accent
             || self.code_theme != settings.code_theme
             || self.code_font_size != settings.code_font_size
             || self.language != settings.language
             || self.reopen_projects != settings.reopen_projects
-            || self.git_path(cx) != settings.git
-            || self.update != update
+            || global != settings.git
+            || project_changed
     }
 
     /// Writes the settings and puts them to use, unless the Git program named can't be
@@ -249,12 +280,13 @@ impl SettingsDialog {
             return false;
         }
         let language_changed = super::get(cx).language != self.language;
+        let (global, project_git) = self.chosen_programs(cx);
         let theme = self.theme;
         let (accent, code_theme, code_font_size) =
             (self.accent, self.code_theme, self.code_font_size);
         let language = self.language;
         let reopen = self.reopen_projects;
-        let program = git.clone();
+        let program = global.clone();
         super::update(cx, move |settings| {
             settings.theme = theme;
             settings.accent = accent;
@@ -264,10 +296,16 @@ impl SettingsDialog {
             settings.reopen_projects = reopen;
             settings.git = program;
         });
-        vcs::command::set_program(git);
+        vcs::command::set_program(global.clone());
+        self.global_git = global;
         if let Some(root) = self.project.clone() {
             let update = self.update;
-            super::update_project(cx, &root, |state| state.update = update);
+            let own = project_git.clone();
+            super::update_project(cx, &root, move |state| {
+                state.update = update;
+                state.git = own;
+            });
+            vcs::command::set_project_program(&root, project_git);
         }
         cx.emit(SettingsApplied { language_changed });
         cx.notify();
@@ -431,107 +469,6 @@ impl SettingsDialog {
             })),
         )
     }
-
-    fn render_git(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let theme = cx.theme().clone();
-        let result = match &self.check {
-            GitCheck::Untested => None,
-            GitCheck::Testing => Some(
-                div()
-                    .text_color(theme.text_muted)
-                    .child(t().testing_git)
-                    .into_any_element(),
-            ),
-            GitCheck::Found(version) => Some(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(6.))
-                    .text_color(theme.success_text)
-                    .child(Icon::new(IconName::Check).size(px(14.)))
-                    .child(fill(t().git_version, &[("version", version)]))
-                    .into_any_element(),
-            ),
-            GitCheck::Failed(error) => Some(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.))
-                            .text_color(theme.danger_text)
-                            .child(Icon::new(IconName::CircleAlert).size(px(14.)))
-                            .child(t().git_failed),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(12.))
-                            .text_color(theme.text_muted)
-                            .child(error.clone()),
-                    )
-                    .into_any_element(),
-            ),
-        };
-        let update_choice =
-            |id: &'static str, label: &'static str, update: Option<UpdateMethod>| {
-                Radio::new(id, self.update == update)
-                    .label(label)
-                    .on_click(cx.listener(move |this, _, _, cx| this.set_update(update, cx)))
-            };
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(10.))
-            .child(section_title(t().git_path))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .child(div().flex_1().child(InputField::new(&self.git)))
-                    .child(
-                        Button::new("settings-test-git")
-                            .label(t().test_git)
-                            .disabled(self.check == GitCheck::Testing)
-                            .on_click(cx.listener(|this, _, _, cx| this.test_git(cx))),
-                    ),
-            )
-            .children(result)
-            .children(self.problem.clone().map(|problem| {
-                div()
-                    .debug_selector(|| "settings-problem".to_owned())
-                    .text_color(theme.danger_text)
-                    .child(problem)
-            }))
-            .when(self.project.is_some(), |this| {
-                this.child(div().h(px(6.)))
-                    .child(section_title(t().update_method))
-                    .child(
-                        div()
-                            .flex()
-                            .gap(px(18.))
-                            .child(update_choice(
-                                "settings-update-ask",
-                                t().ask_every_time,
-                                None,
-                            ))
-                            .child(update_choice(
-                                "settings-update-merge",
-                                t().merge,
-                                Some(UpdateMethod::Merge),
-                            ))
-                            .child(update_choice(
-                                "settings-update-rebase",
-                                t().rebase,
-                                Some(UpdateMethod::Rebase),
-                            )),
-                    )
-                    .child(hint(t().project_only, cx))
-            })
-    }
 }
 
 /// Asks whether to restart the app so that a new language shows.
@@ -552,11 +489,28 @@ fn section_title(text: &'static str) -> impl IntoElement {
     div().font_weight(FontWeight::SEMIBOLD).child(text)
 }
 
-fn hint(text: &'static str, cx: &App) -> impl IntoElement {
+/// A titled part of a page: its title with a rule after it, then its settings.
+fn group(title: &'static str, cx: &App) -> Div {
+    div().flex().flex_col().gap(px(10.)).pt(px(4.)).child(
+        div()
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .child(
+                div()
+                    .flex_none()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(title),
+            )
+            .child(div().flex_1().h(px(1.)).bg(cx.theme().border)),
+    )
+}
+
+fn hint(text: impl Into<SharedString>, cx: &App) -> impl IntoElement {
     div()
         .text_size(px(12.))
         .text_color(cx.theme().text_muted)
-        .child(text)
+        .child(text.into())
 }
 
 impl Render for SettingsDialog {
@@ -564,7 +518,7 @@ impl Render for SettingsDialog {
         let theme = cx.theme().clone();
         let mut context = KeyContext::default();
         context.add("Dialog");
-        let categories = Category::ALL.map(|category| {
+        let category_row = |category: Category, cx: &mut Context<Self>| {
             let selected = self.category == category;
             div()
                 .id(category.id())
@@ -584,7 +538,15 @@ impl Render for SettingsDialog {
                 })
                 .child(category.label())
                 .on_click(cx.listener(move |this, _, _, cx| this.select(category, cx)))
-        });
+        };
+        let general: Vec<_> = Category::GENERAL
+            .into_iter()
+            .map(|category| category_row(category, cx))
+            .collect();
+        let version_control: Vec<_> = Category::VERSION_CONTROL
+            .into_iter()
+            .map(|category| category_row(category, cx))
+            .collect();
         let content = match self.category {
             Category::Appearance => self.render_appearance(window, cx).into_any_element(),
             Category::Code => self.render_code(window, cx).into_any_element(),
@@ -592,7 +554,7 @@ impl Render for SettingsDialog {
             Category::Git => self.render_git(cx).into_any_element(),
         };
         let changed = self.is_changed(cx);
-        ui::dialog_panel(t().settings_title, px(640.), cx)
+        ui::dialog_panel(t().settings_title, px(760.), cx)
             .key_context(context)
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(|_, _: &ui::Cancel, _, cx| cx.emit(DismissEvent)))
@@ -600,7 +562,7 @@ impl Render for SettingsDialog {
             .child(
                 div()
                     .flex()
-                    .h(px(340.))
+                    .h(px(480.))
                     .px(px(20.))
                     .pt(px(4.))
                     .gap(px(16.))
@@ -609,9 +571,19 @@ impl Render for SettingsDialog {
                             .flex()
                             .flex_col()
                             .flex_none()
-                            .w(px(140.))
+                            .w(px(150.))
                             .gap(px(2.))
-                            .children(categories),
+                            .children(general)
+                            .child(
+                                div()
+                                    .pt(px(10.))
+                                    .pb(px(4.))
+                                    .px(px(10.))
+                                    .text_size(px(12.))
+                                    .text_color(theme.text_muted)
+                                    .child(t().version_control),
+                            )
+                            .children(version_control),
                     )
                     .child(div().w(px(1.)).h_full().bg(theme.border))
                     .child(
@@ -624,13 +596,15 @@ impl Render for SettingsDialog {
                             .flex()
                             .flex_col()
                             .gap(px(12.))
+                            .pr(px(6.))
                             .child(
                                 div()
                                     .text_size(px(14.))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .child(self.category.label()),
                             )
-                            .child(content),
+                            .child(content)
+                            .child(div().h(px(8.))),
                     ),
             )
             .child(

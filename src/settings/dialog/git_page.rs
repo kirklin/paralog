@@ -1,0 +1,247 @@
+use std::path::PathBuf;
+
+use gpui::{Context, IntoElement, div, prelude::*, px};
+use ui::{ActiveTheme, Button, CheckState, Checkbox, Icon, IconName, InputField, Radio};
+
+use super::{GitCheck, SettingsDialog, group, hint};
+use crate::i18n::{fill, t};
+use crate::settings::UpdateMethod;
+
+impl SettingsDialog {
+    /// Runs the Git program the field names, or the one found on the search path, and shows
+    /// the version it reports.
+    pub fn test_git(&mut self, cx: &mut Context<Self>) {
+        let program = self
+            .git_path(cx)
+            .or_else(|| self.detected.clone().flatten())
+            .unwrap_or_else(|| PathBuf::from("git"));
+        self.check = GitCheck::Testing;
+        let version = cx.background_spawn(async move { vcs::command::version(&program) });
+        self._check_task = Some(cx.spawn(async move |this, cx| {
+            let result = version.await;
+            this.update(cx, |this, cx| {
+                this.check = match result {
+                    Ok(version) => GitCheck::Found(version),
+                    Err(error) => GitCheck::Failed(format!("{error:#}")),
+                };
+                cx.notify();
+            })
+            .ok();
+        }));
+        cx.notify();
+    }
+
+    /// Uses the program in the field for the current project alone, or for every project.
+    /// Leaving a program of the project's own asks what becomes of it when it differs from
+    /// every project's.
+    pub fn set_git_for_project(&mut self, for_project: bool, cx: &mut Context<Self>) {
+        if for_project {
+            self.global_git = self.git_path(cx);
+            self.git_for_project = true;
+        } else if self.git_path(cx) != self.global_git {
+            self.asking_about_project_git = true;
+        } else {
+            self.git_for_project = false;
+        }
+        cx.notify();
+    }
+
+    /// Answers what becomes of the project's own program: every project takes it when
+    /// `make_global`, or the field goes back to every project's.
+    pub fn leave_project_git(&mut self, make_global: bool, cx: &mut Context<Self>) {
+        if !make_global {
+            let global = self
+                .global_git
+                .as_ref()
+                .map(|path| path.display().to_string())
+                .unwrap_or_default();
+            self.git.update(cx, |input, cx| input.set_text(global, cx));
+        }
+        self.git_for_project = false;
+        self.asking_about_project_git = false;
+        cx.notify();
+    }
+
+    pub fn keep_project_git(&mut self, cx: &mut Context<Self>) {
+        self.asking_about_project_git = false;
+        cx.notify();
+    }
+
+    pub(super) fn render_git(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let theme = cx.theme().clone();
+        let result = match &self.check {
+            GitCheck::Untested => None,
+            GitCheck::Testing => Some(
+                div()
+                    .text_color(theme.text_muted)
+                    .child(t().testing_git)
+                    .into_any_element(),
+            ),
+            GitCheck::Found(version) => Some(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .text_color(theme.success_text)
+                    .child(Icon::new(IconName::Check).size(px(14.)))
+                    .child(fill(t().git_version, &[("version", version)]))
+                    .into_any_element(),
+            ),
+            GitCheck::Failed(error) => Some(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .text_color(theme.danger_text)
+                            .child(Icon::new(IconName::CircleAlert).size(px(14.)))
+                            .child(t().git_failed),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(theme.text_muted)
+                            .child(error.clone()),
+                    )
+                    .into_any_element(),
+            ),
+        };
+        let has_project = self.project.is_some();
+        let chosen_update = self.update;
+        let update_choice = |id: &'static str,
+                             label: &'static str,
+                             update: Option<UpdateMethod>,
+                             cx: &mut Context<Self>| {
+            Radio::new(id, chosen_update == update)
+                .label(label)
+                .on_click(cx.listener(move |this, _, _, cx| this.set_update(update, cx)))
+        };
+        let program = div()
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .child(super::section_title(t().git_path))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(div().flex_1().child(InputField::new(&self.git)))
+                    .child(
+                        Button::new("settings-test-git")
+                            .label(t().test_git)
+                            .disabled(self.check == GitCheck::Testing)
+                            .on_click(cx.listener(|this, _, _, cx| this.test_git(cx))),
+                    ),
+            )
+            .when(has_project, |this| {
+                this.child(
+                    Checkbox::new(
+                        "settings-git-for-project",
+                        CheckState::from_bool(self.git_for_project),
+                    )
+                    .label(t().git_for_project)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        let for_project = !this.git_for_project;
+                        this.set_git_for_project(for_project, cx)
+                    })),
+                )
+            })
+            .when(self.asking_about_project_git, |this| {
+                this.child(
+                    div()
+                        .debug_selector(|| "settings-project-git-question".to_owned())
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.))
+                        .p(px(10.))
+                        .rounded(theme.radius)
+                        .bg(theme.warning_soft)
+                        .child(
+                            div()
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .child(t().project_git_title),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(theme.text_secondary)
+                                .child(t().project_git_detail),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .gap(px(8.))
+                                .child(
+                                    Button::new("settings-project-git-global")
+                                        .label(t().set_as_global)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.leave_project_git(true, cx)
+                                        })),
+                                )
+                                .child(
+                                    Button::new("settings-project-git-revert")
+                                        .label(t().revert)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.leave_project_git(false, cx)
+                                        })),
+                                )
+                                .child(
+                                    Button::new("settings-project-git-cancel")
+                                        .ghost()
+                                        .label(t().cancel)
+                                        .on_click(
+                                            cx.listener(|this, _, _, cx| this.keep_project_git(cx)),
+                                        ),
+                                ),
+                        ),
+                )
+            })
+            .children(result);
+        let updates = has_project.then(|| {
+            group(t().update_group, cx)
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(18.))
+                        .child(t().update_method)
+                        .child(update_choice(
+                            "settings-update-ask",
+                            t().ask_every_time,
+                            None,
+                            cx,
+                        ))
+                        .child(update_choice(
+                            "settings-update-merge",
+                            t().merge,
+                            Some(UpdateMethod::Merge),
+                            cx,
+                        ))
+                        .child(update_choice(
+                            "settings-update-rebase",
+                            t().rebase,
+                            Some(UpdateMethod::Rebase),
+                            cx,
+                        )),
+                )
+                .child(hint(t().project_only, cx))
+        });
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(14.))
+            .child(program)
+            .children(self.problem.clone().map(|problem| {
+                div()
+                    .debug_selector(|| "settings-problem".to_owned())
+                    .text_color(theme.danger_text)
+                    .child(problem)
+            }))
+            .children(updates)
+    }
+}

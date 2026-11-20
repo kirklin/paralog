@@ -1,6 +1,7 @@
 mod support;
 
 use std::path::PathBuf;
+use std::sync::{Mutex, MutexGuard};
 
 use gpui::{Entity, TestAppContext, VisualTestContext, px};
 use paralog::branches::dialogs::ConfirmDialog;
@@ -21,6 +22,15 @@ fn changed() -> Fixture {
     fixture.git(&["branch", "topic"]);
     fixture.write("notes.txt", "first\nsecond\n");
     fixture
+}
+
+/// Held by each test that chooses the Git program, which every test of the app shares.
+static GIT_PROGRAM: Mutex<()> = Mutex::new(());
+
+fn choosing_the_git_program() -> MutexGuard<'static, ()> {
+    GIT_PROGRAM
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 /// The settings as written to the fixture's settings file.
@@ -182,6 +192,7 @@ fn updating_the_project_remembers_the_way_for_the_project(cx: &mut TestAppContex
 
 #[gpui::test]
 fn the_settings_apply_the_theme_and_check_the_git_program(cx: &mut TestAppContext) {
+    let _program = choosing_the_git_program();
     let fixture = changed();
     let (workspace, cx) = open_workspace(&fixture, cx);
     cx.simulate_keystrokes("cmd-,");
@@ -304,6 +315,43 @@ fn a_new_language_offers_a_restart_that_reopens_the_projects(cx: &mut TestAppCon
         matches!(restart.try_recv(), Ok(Some(_))),
         "the app restarts"
     );
+}
+
+#[gpui::test]
+fn a_git_program_of_the_project_alone_asks_what_becomes_of_it_when_left(cx: &mut TestAppContext) {
+    let _program = choosing_the_git_program();
+    let fixture = changed();
+    let (workspace, cx) = open_workspace(&fixture, cx);
+    let git = git_on_the_search_path();
+    let root = root(&fixture);
+
+    cx.simulate_keystrokes("cmd-,");
+    let dialog = modal::<SettingsDialog>(&workspace, cx).expect("the settings open");
+    click("settings-category-git", cx);
+    click("checkbox-settings-git-for-project", cx);
+    let input = dialog.read_with(cx, |dialog, _| dialog.git_input().clone());
+    input.update(cx, |input, cx| {
+        input.set_text(git.display().to_string(), cx)
+    });
+    click("button-settings-confirm", cx);
+    let settings = written(&fixture);
+    assert_eq!(settings.git, None, "every other project keeps its program");
+    assert_eq!(settings.project(&root).unwrap().git, Some(git.clone()));
+    assert_eq!(vcs::command::program_for(&root), git);
+
+    // Left, the program of the project asks whether every project takes it.
+    cx.simulate_keystrokes("cmd-,");
+    let dialog = modal::<SettingsDialog>(&workspace, cx).expect("the settings open again");
+    click("settings-category-git", cx);
+    assert!(dialog.read_with(cx, |dialog, _| dialog.is_git_for_project()));
+    click("checkbox-settings-git-for-project", cx);
+    assert!(cx.debug_bounds("settings-project-git-question").is_some());
+    click("button-settings-project-git-global", cx);
+    click("button-settings-confirm", cx);
+    let settings = written(&fixture);
+    assert_eq!(settings.git, Some(git.clone()));
+    assert_eq!(settings.project(&root).unwrap().git, None);
+    vcs::command::set_program(None);
 }
 
 /// Where `git` is found on the search path.

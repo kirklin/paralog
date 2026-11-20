@@ -331,7 +331,7 @@ impl Workspace {
             let label = project.name().to_owned();
             let console = project.console().clone();
             cx.background_spawn(async move {
-                vcs::command::check_git(&vcs::command::program(), &root, &label, &console)
+                vcs::command::check_git(&vcs::command::program_for(&root), &root, &label, &console)
             })
         };
         cx.spawn(async move |this, cx| {

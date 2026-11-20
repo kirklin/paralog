@@ -257,6 +257,65 @@ pub fn program() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("git"))
 }
 
+/// The Git programs chosen for single projects, by the folder of the project.
+static PROJECT_PROGRAMS: Mutex<Vec<(PathBuf, PathBuf)>> = Mutex::new(Vec::new());
+
+/// Runs `program` for the commands in `folder` and the folders inside it, in place of the
+/// program of every project; `None` goes back to that one.
+pub fn set_project_program(folder: &Path, program: Option<PathBuf>) {
+    let mut programs = PROJECT_PROGRAMS.lock();
+    programs.retain(|(known, _)| known != folder);
+    if let Some(program) = program {
+        programs.push((folder.to_path_buf(), program));
+    }
+}
+
+/// The Git program commands in `folder` run: the one chosen for the project holding it, or
+/// the one of every project.
+pub fn program_for(folder: &Path) -> PathBuf {
+    PROJECT_PROGRAMS
+        .lock()
+        .iter()
+        .filter(|(project, _)| folder.starts_with(project))
+        .max_by_key(|(project, _)| project.as_os_str().len())
+        .map(|(_, program)| program.clone())
+        .unwrap_or_else(program)
+}
+
+/// Where `git` from the search path is, as commands find it, or `None` when it isn't there.
+pub fn find_on_path() -> Option<PathBuf> {
+    let search = match LOGIN_EXPECTED.load(Ordering::SeqCst) {
+        true => LOGIN_ENVIRONMENT
+            .wait()
+            .as_ref()
+            .ok()
+            .and_then(|variables| {
+                variables
+                    .iter()
+                    .find(|(name, _)| name == "PATH")
+                    .map(|(_, value)| value.clone())
+            }),
+        false => std::env::var_os("PATH"),
+    }?;
+    std::env::split_paths(&search)
+        .map(|folder| folder.join("git"))
+        .find(|candidate| {
+            std::fs::metadata(candidate)
+                .is_ok_and(|metadata| metadata.is_file() && is_executable(&metadata))
+        })
+}
+
+#[cfg(unix)]
+fn is_executable(metadata: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::PermissionsExt as _;
+    metadata.permissions().mode() & 0o111 != 0
+}
+
+#[cfg(not(unix))]
+fn is_executable(_: &std::fs::Metadata) -> bool {
+    true
+}
+
 /// The version `program` reports, such as `2.47.1`, or why it could not be run.
 pub fn version(program: &Path) -> Result<String> {
     let mut command = Command::new(program);
@@ -358,10 +417,15 @@ pub type Progress = Arc<dyn Fn(&str) + Send + Sync>;
 
 /// Runs `command`, writing it and its output to `console` as it goes.
 pub fn run(command: &GitCommand, repo_name: &str, console: &Console) -> Result<Output> {
-    Ok(
-        run_watched(&program(), command, repo_name, console, None, None)?
-            .expect("a command nobody can stop runs to its end"),
-    )
+    Ok(run_watched(
+        &program_for(&command.root),
+        command,
+        repo_name,
+        console,
+        None,
+        None,
+    )?
+    .expect("a command nobody can stop runs to its end"))
 }
 
 /// Runs `command` like [`run`], telling `progress` each progress line as git prints it, and
@@ -374,7 +438,7 @@ pub fn run_with_progress(
     cancel: &AtomicBool,
 ) -> Result<Option<Output>> {
     run_watched(
-        &program(),
+        &program_for(&command.root),
         command,
         repo_name,
         console,
@@ -667,6 +731,38 @@ mod tests {
             matches!(&other, GitProblem::Unusable(reason) if reason.contains("is not Git")),
             "{other:?}"
         );
+    }
+
+    #[test]
+    fn a_project_can_run_its_own_git() {
+        let project = Path::new("/work/legacy-for-program-test");
+        let nested = project.join("vendor/lib");
+        set_project_program(project, Some(PathBuf::from("/opt/old/bin/git")));
+        set_project_program(&nested, Some(PathBuf::from("/opt/nested/bin/git")));
+        assert_eq!(
+            program_for(&project.join("src")),
+            Path::new("/opt/old/bin/git")
+        );
+        assert_eq!(
+            program_for(&nested.join("src")),
+            Path::new("/opt/nested/bin/git"),
+            "the closest project wins"
+        );
+        assert_eq!(
+            program_for(Path::new("/work/legacy-for-program-test-2")),
+            program(),
+            "a folder beside it is another project"
+        );
+        set_project_program(project, None);
+        set_project_program(&nested, None);
+        assert_eq!(program_for(&project.join("src")), program());
+    }
+
+    #[test]
+    fn finds_git_on_the_search_path() {
+        let found = find_on_path().expect("the tests run with git on the search path");
+        assert!(found.ends_with("git"), "{found:?}");
+        assert!(found.is_absolute());
     }
 
     #[test]
