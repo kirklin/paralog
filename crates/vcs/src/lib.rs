@@ -5,6 +5,7 @@ pub mod content;
 pub mod diff;
 pub mod graph;
 pub mod history;
+pub mod merge;
 pub mod partial;
 pub mod refs;
 pub mod repo;
