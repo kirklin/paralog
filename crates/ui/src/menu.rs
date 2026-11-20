@@ -182,6 +182,33 @@ impl Menu {
         self
     }
 
+    /// The label of each entry and submenu, top to bottom, with whether it can be picked.
+    pub fn entries(&self) -> Vec<(SharedString, bool)> {
+        self.items
+            .iter()
+            .filter_map(|item| match item {
+                MenuItem::Entry {
+                    label, disabled, ..
+                } => Some((label.clone(), !disabled)),
+                MenuItem::Submenu { label, items, .. } => Some((label.clone(), !items.is_empty())),
+                MenuItem::Header(_) | MenuItem::Separator => None,
+            })
+            .collect()
+    }
+
+    /// Picks the entry labeled `label`, as clicking it would.
+    pub fn pick(&mut self, label: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let index = self.items.iter().position(|item| match item {
+            MenuItem::Entry { label: text, .. } | MenuItem::Submenu { label: text, .. } => {
+                text.as_ref() == label
+            }
+            MenuItem::Header(_) | MenuItem::Separator => false,
+        });
+        if let Some(index) = index {
+            self.activate(index, window, cx);
+        }
+    }
+
     /// Highlights the first item that can be picked, for menus opened from the keyboard.
     pub fn highlight_first(&mut self, cx: &mut Context<Self>) {
         self.highlighted = None;
