@@ -99,7 +99,9 @@ pub enum LogViewEvent {
         index: usize,
     },
     /// The user picked a command for a branch or tag.
-    BranchCommand(crate::branches::BranchCommand),
+    Command(crate::commands::Command),
+    /// The graph was built again from what the project read last.
+    DataChanged,
 }
 
 impl EventEmitter<LogViewEvent> for LogView {}
@@ -140,7 +142,7 @@ impl LogView {
                         }
                     }
                     BranchesEvent::Command(command) => {
-                        cx.emit(LogViewEvent::BranchCommand(command.clone()))
+                        cx.emit(LogViewEvent::Command(command.clone()))
                     }
                 },
             ),
@@ -197,6 +199,15 @@ impl LogView {
         self.data.as_ref()
     }
 
+    /// The graph, when it shows what the repositories hold now: nothing is being read or
+    /// built again.
+    pub fn current_data(&self, cx: &App) -> Option<&Arc<LogData>> {
+        if self.building.is_some() || self.project.read(cx).loading().is_some() {
+            return None;
+        }
+        self.data.as_ref()
+    }
+
     pub fn selected(&self) -> &[CommitKey] {
         &self.selected
     }
@@ -230,10 +241,12 @@ impl LogView {
         self.building = Some(cx.spawn(async move |this, cx| {
             let data = build.await;
             this.update(cx, |this, cx| {
+                this.building = None;
                 this.branches
                     .update(cx, |branches, cx| branches.set_data(&data, cx));
                 this.data = Some(data);
                 this.rebuild_snapshot(cx);
+                cx.emit(LogViewEvent::DataChanged);
             })
             .ok();
         }));

@@ -1,5 +1,6 @@
 pub mod branches;
 pub mod changes;
+pub mod commands;
 pub mod console;
 pub mod diff;
 pub mod file_icon;
@@ -8,6 +9,7 @@ pub mod i18n;
 pub mod log;
 pub mod path_tree;
 pub mod project;
+pub mod remote;
 pub mod workspace;
 
 use gpui::App;

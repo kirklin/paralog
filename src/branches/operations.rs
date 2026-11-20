@@ -3,6 +3,7 @@ use vcs::ObjectId;
 use vcs::command::{GitCommand, Output};
 
 use super::{BranchCommand, Mode, RefTarget};
+use crate::commands::Command;
 use crate::i18n::{fill, t};
 use crate::log::model::RefKind;
 use crate::project::{Notice, OperationContext, Report};
@@ -173,7 +174,7 @@ fn checkout_revision(
         mode,
     )
     .map(|report| match report.next {
-        Some(BranchCommand::ResolveBlocked { files, .. }) => {
+        Some(Command::Branch(BranchCommand::ResolveBlocked { files, .. })) => {
             Report::next(BranchCommand::ResolveBlocked {
                 blocked: Box::new(BranchCommand::CheckoutRevision {
                     repos: repos.to_vec(),

@@ -11,6 +11,9 @@ use paralog::i18n::{Locale, set_locale};
 use paralog::log::model::RefKind;
 use paralog::log::view::FilterKind;
 use paralog::project::{Notice, Project, Report};
+use paralog::remote::RemoteCommand;
+use paralog::remote::dialogs::{CredentialsDialog, PullDialog, PullOption, UpdateProjectDialog};
+use paralog::remote::push::PushDialog;
 use paralog::workspace::{Tab, Workspace};
 use support::Fixture;
 use ui::ThemeMode;
@@ -103,6 +106,24 @@ impl Harness {
             .expect("the window is still open");
         self.cx.run_until_parked();
     }
+}
+
+/// Closes dialog `T` if it is open.
+fn dismiss<T: gpui::EventEmitter<gpui::DismissEvent>>(
+    harness: &mut Harness,
+    window: WindowHandle<Workspace>,
+) {
+    harness
+        .cx
+        .update(|cx| {
+            window.update(cx, |workspace, _, cx| {
+                if let Some(dialog) = workspace.modal_view::<T>() {
+                    dialog.update(cx, |_, cx| cx.emit(gpui::DismissEvent));
+                }
+            })
+        })
+        .expect("the window is open");
+    harness.cx.run_until_parked();
 }
 
 fn main() {
@@ -494,6 +515,144 @@ fn main() {
             harness.cx.run_until_parked();
             harness.capture(window, "scratch");
             harness.capture(window, &format!("console-{}", variant.suffix));
+            harness.close(window);
+        }
+    }
+
+    if wanted("remote") {
+        paralog::remote::askpass::start(Path::new(env!("CARGO_BIN_EXE_paralog")))
+            .expect("prompts can be served");
+        for variant in &VARIANTS[..2] {
+            let (fixture, _origin) = Fixture::with_origin();
+            fixture.git(&["switch", "-q", "-c", "feat/pay"]);
+            fixture.commit(
+                "src/pay.rs",
+                "pub fn pay() {}",
+                "feat(pay): accept card payments",
+            );
+            fixture.commit(
+                "src/pay.rs",
+                "pub fn refund() {}",
+                "feat(pay): 支持部分退款",
+            );
+            fixture.commit("src/pay.rs", "// verify", "fix(pay): 回调先校验签名再入账");
+            let window = harness.open(fixture.path(), variant);
+            let run = |harness: &mut Harness, command: RemoteCommand| {
+                harness
+                    .cx
+                    .update(|cx| {
+                        window.update(cx, |workspace, window, cx| {
+                            workspace.run_command(command.into(), window, cx)
+                        })
+                    })
+                    .expect("the window is open");
+            };
+            run(
+                &mut harness,
+                RemoteCommand::Push {
+                    repos: vec![0],
+                    branch: None,
+                },
+            );
+            harness.settle(Duration::from_secs(20), |cx| {
+                window.read(cx).is_ok_and(|workspace| {
+                    workspace
+                        .modal_view::<PushDialog>()
+                        .is_some_and(|dialog| dialog.read(cx).details().read(cx).info().is_some())
+                })
+            });
+            harness.capture(window, "scratch");
+            harness.capture(window, &format!("push-{}", variant.suffix));
+            dismiss::<PushDialog>(&mut harness, window);
+
+            run(&mut harness, RemoteCommand::Pull { repos: vec![0] });
+            harness
+                .cx
+                .update(|cx| {
+                    window.update(cx, |workspace, _, cx| {
+                        let dialog = workspace.modal_view::<PullDialog>().expect("it opens");
+                        dialog.update(cx, |dialog, cx| dialog.toggle(PullOption::Rebase, cx));
+                    })
+                })
+                .expect("the window is open");
+            harness.cx.run_until_parked();
+            harness.capture(window, "scratch");
+            harness.capture(window, &format!("pull-{}", variant.suffix));
+            dismiss::<PullDialog>(&mut harness, window);
+
+            run(
+                &mut harness,
+                RemoteCommand::UpdateProject {
+                    repos: vec![0],
+                    rebase: None,
+                },
+            );
+            harness.cx.run_until_parked();
+            harness.capture(window, "scratch");
+            harness.capture(window, &format!("update-{}", variant.suffix));
+            dismiss::<UpdateProjectDialog>(&mut harness, window);
+
+            let folder = fixture.path().to_owned();
+            let git = std::thread::spawn(move || {
+                let command = vcs::command::GitCommand::new(&folder)
+                    .args(["credential", "fill"])
+                    .stdin("protocol=https\nhost=git.example.com\n\n");
+                vcs::command::run(&command, "pay", &vcs::command::Console::default())
+                    .expect("git runs")
+            });
+            let prompt = |harness: &mut Harness, secret: bool| {
+                harness.settle(Duration::from_secs(20), |cx| {
+                    window.read(cx).is_ok_and(|workspace| {
+                        workspace
+                            .modal_view::<CredentialsDialog>()
+                            .is_some_and(|dialog| {
+                                dialog.read(cx).input().read(cx).is_masked() == secret
+                            })
+                    })
+                });
+            };
+            prompt(&mut harness, false);
+            harness
+                .cx
+                .update(|cx| {
+                    window.update(cx, |workspace, _, cx| {
+                        let dialog = workspace.modal_view::<CredentialsDialog>().unwrap();
+                        dialog.update(cx, |dialog, cx| {
+                            dialog
+                                .input()
+                                .update(cx, |input, cx| input.set_text("kirk", cx));
+                            dialog.confirm(cx);
+                        });
+                    })
+                })
+                .expect("the window is open");
+            prompt(&mut harness, true);
+            harness
+                .cx
+                .update(|cx| {
+                    window.update(cx, |workspace, _, cx| {
+                        let dialog = workspace.modal_view::<CredentialsDialog>().unwrap();
+                        dialog.update(cx, |dialog, cx| {
+                            dialog
+                                .input()
+                                .update(cx, |input, cx| input.set_text("password", cx))
+                        });
+                    })
+                })
+                .expect("the window is open");
+            harness.cx.run_until_parked();
+            harness.capture(window, "scratch");
+            harness.capture(window, &format!("credentials-{}", variant.suffix));
+            harness
+                .cx
+                .update(|cx| {
+                    window.update(cx, |workspace, _, cx| {
+                        let dialog = workspace.modal_view::<CredentialsDialog>().unwrap();
+                        dialog.update(cx, |dialog, cx| dialog.cancel(cx));
+                    })
+                })
+                .expect("the window is open");
+            git.join().expect("git ends");
             harness.close(window);
         }
     }

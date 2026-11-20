@@ -263,11 +263,13 @@ fn the_branch_popup_filters_and_runs_what_is_picked(cx: &mut TestAppContext) {
     let labels = popup.read_with(cx, |popup, _| popup.row_labels());
     // Making the fixture visited feat/wechat too, before this test visited feat/login.
     assert_eq!(
-        &labels[..10],
+        &labels[..12],
         [
             "新建分支...",
             "签出标记或修订...",
             "新建标记...",
+            "提取",
+            "拉取...",
             "最近",
             "feat/login",
             "feat/wechat",

@@ -11,6 +11,7 @@ publish = false
 anyhow = "1.0.104"
 bstr = "1.14.0"
 chrono = "0.4.45"
+getrandom = "0.4.3"
 gix = { version = "0.90.0", features = ["blame"] }
 gpui = { package = "gpui-pre", version = "=0.3.13" }
 gpui_platform = { package = "gpui-pre-platform", version = "=0.3.13", features = ["font-kit", "runtime_shaders", "wayland", "x11"] }
@@ -42,6 +43,7 @@ publish.workspace = true
 [dependencies]
 anyhow.workspace = true
 chrono.workspace = true
+getrandom.workspace = true
 gpui.workspace = true
 gpui_platform.workspace = true
 notify.workspace = true

@@ -13,8 +13,9 @@ use ui::{ActiveTheme, Icon, IconName, InputField, Menu, Popup, TextInput, TextIn
 use vcs::ObjectId;
 
 use super::model::{LogData, RefKind};
+use crate::branches::RefTarget;
 use crate::branches::menu::{CommandHandler, RefMenu, ref_menu};
-use crate::branches::{BranchCommand, RefTarget};
+use crate::commands::Command;
 use crate::i18n::{fill, t};
 use crate::project::{Project, ProjectEvent};
 
@@ -158,7 +159,7 @@ pub enum BranchesEvent {
     /// Show these commits in the log.
     Navigate(Vec<BranchTarget>),
     /// The user picked a command from the menu of a branch or tag.
-    Command(BranchCommand),
+    Command(Command),
 }
 
 /// The tree of branches and tags beside the log.

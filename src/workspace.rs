@@ -22,6 +22,7 @@ use crate::branches::popup::{BranchPopup, BranchPopupEvent};
 use crate::branches::{BranchCommand, operations};
 use crate::changes::panel::{CommitPanel, CommitPanelEvent};
 use crate::changes::rollback::RollbackDialog;
+use crate::commands::Command;
 use crate::console::ConsoleView;
 use crate::diff::view::{DiffViewEvent, title_of};
 use crate::diff::{DiffRequest, DiffView};
@@ -30,6 +31,12 @@ use crate::log::LogView;
 use crate::log::model::RefKind;
 use crate::log::view::LogViewEvent;
 use crate::project::{Notice, Project, ProjectEvent, Report};
+use crate::remote::RemoteCommand;
+use crate::remote::askpass;
+use crate::remote::dialogs::{
+    CredentialsDialog, PullDialog, PushRejectedDialog, UpdateChoice, UpdateProjectDialog,
+};
+use crate::remote::push::PushDialog;
 
 pub const TITLE_BAR_HEIGHT: gpui::Pixels = px(40.);
 const COMMIT_PANEL_WIDTH: Pixels = px(320.);
@@ -41,7 +48,9 @@ actions!(
         FocusCommitMessage,
         Refresh,
         ShowBranches,
-        NewBranch
+        NewBranch,
+        UpdateProject,
+        Push
     ]
 );
 
@@ -53,6 +62,8 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-r", Refresh, context),
         KeyBinding::new("ctrl-shift-`", ShowBranches, context),
         KeyBinding::new("alt-cmd-n", NewBranch, context),
+        KeyBinding::new("cmd-t", UpdateProject, context),
+        KeyBinding::new("cmd-shift-k", Push, context),
     ]);
 }
 
@@ -111,8 +122,14 @@ pub struct Workspace {
     popup: Option<Popup>,
     active_tab: Tab,
     theme_mode: ThemeMode,
+    /// How updating brings in remote commits, once the user asked not to be asked again:
+    /// by rebasing or by merging.
+    update_rebases: Option<bool>,
+    /// A push asked for while the history was being read again, to open once it is read.
+    pending_push: Option<RemoteCommand>,
     focus_handle: FocusHandle,
     _subscriptions: Vec<Subscription>,
+    _credentials: gpui::Task<()>,
 }
 
 impl Focusable for Workspace {
@@ -127,44 +144,63 @@ impl Workspace {
         let console = cx.new(|cx| ConsoleView::new(project.clone(), cx));
         let commit_panel = cx.new(|cx| CommitPanel::new(project.clone(), window, cx));
         let toasts = cx.new(|_| Toasts::new());
-        let subscriptions =
-            vec![
-                cx.observe_window_appearance(window, |this, window, cx| {
-                    this.apply_appearance(window, cx)
-                }),
-                cx.observe(&project, |_, _, cx| cx.notify()),
-                cx.subscribe_in(
-                    &project,
-                    window,
-                    |this, _, event: &ProjectEvent, window, cx| {
-                        if let ProjectEvent::OperationFinished { title, result, .. } = event {
-                            this.report(title, result, window, cx);
-                        }
-                    },
-                ),
-                cx.subscribe_in(&log, window, |this, _, event: &LogViewEvent, window, cx| {
-                    match event {
-                        LogViewEvent::OpenDiff { requests, index } => {
-                            this.open_diff(requests.clone(), *index, window, cx)
-                        }
-                        LogViewEvent::BranchCommand(command) => {
-                            this.run_branch_command(command.clone(), window, cx)
+        let subscriptions = vec![
+            cx.observe_window_appearance(window, |this, window, cx| {
+                this.apply_appearance(window, cx)
+            }),
+            cx.observe(&project, |_, _, cx| cx.notify()),
+            cx.subscribe_in(
+                &project,
+                window,
+                |this, _, event: &ProjectEvent, window, cx| {
+                    if let ProjectEvent::OperationFinished { title, result, .. } = event {
+                        this.report(title, result, window, cx);
+                    }
+                },
+            ),
+            cx.subscribe_in(
+                &log,
+                window,
+                |this, _, event: &LogViewEvent, window, cx| match event {
+                    LogViewEvent::OpenDiff { requests, index } => {
+                        this.open_diff(requests.clone(), *index, window, cx)
+                    }
+                    LogViewEvent::Command(command) => this.run_command(command.clone(), window, cx),
+                    LogViewEvent::DataChanged => {
+                        if let Some(command) = this.pending_push.take() {
+                            this.run_remote_command(command, window, cx);
                         }
                     }
-                }),
-                cx.subscribe_in(
-                    &commit_panel,
-                    window,
-                    |this, _, event: &CommitPanelEvent, window, cx| match event {
-                        CommitPanelEvent::OpenDiff { requests, index } => {
-                            this.open_diff(requests.clone(), *index, window, cx)
-                        }
-                        CommitPanelEvent::Rollback(files) => {
-                            this.confirm_rollback(files.clone(), window, cx)
-                        }
-                    },
-                ),
-            ];
+                },
+            ),
+            cx.subscribe_in(
+                &commit_panel,
+                window,
+                |this, _, event: &CommitPanelEvent, window, cx| match event {
+                    CommitPanelEvent::OpenDiff { requests, index } => {
+                        this.open_diff(requests.clone(), *index, window, cx)
+                    }
+                    CommitPanelEvent::Rollback(files) => {
+                        this.confirm_rollback(files.clone(), window, cx)
+                    }
+                    CommitPanelEvent::Command(command) => {
+                        this.run_command(command.clone(), window, cx)
+                    }
+                },
+            ),
+        ];
+        // Git asks for passwords from threads of its own; the prompts are picked up here.
+        let credentials = cx.spawn_in(window, async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(150))
+                    .await;
+                let asked = this.update_in(cx, |this, window, cx| this.ask_credentials(window, cx));
+                if asked.is_err() {
+                    break;
+                }
+            }
+        });
         let mut workspace = Self {
             project,
             log,
@@ -179,8 +215,11 @@ impl Workspace {
             popup: None,
             active_tab: Tab::Log,
             theme_mode: ThemeMode::System,
+            update_rebases: None,
+            pending_push: None,
             focus_handle: cx.focus_handle(),
             _subscriptions: subscriptions,
+            _credentials: credentials,
         };
         workspace.apply_appearance(window, cx);
         window.focus(&workspace.log.focus_handle(cx), cx);
@@ -298,7 +337,7 @@ impl Workspace {
             |this, _, event: &BranchPopupEvent, window, cx| match event {
                 BranchPopupEvent::Command(command) => {
                     this.popup = None;
-                    this.run_branch_command(command.clone(), window, cx);
+                    this.run_command(command.clone(), window, cx);
                 }
             },
         );
@@ -313,6 +352,115 @@ impl Workspace {
             .keep(subscription),
         );
         cx.notify();
+    }
+
+    /// Does what a command asks: opens the dialog that asks for more, or runs it.
+    pub fn run_command(&mut self, command: Command, window: &mut Window, cx: &mut Context<Self>) {
+        match command {
+            Command::Branch(command) => self.run_branch_command(command, window, cx),
+            Command::Remote(command) => self.run_remote_command(command, window, cx),
+        }
+    }
+
+    /// Shows the next password or passphrase git waits for, unless a dialog is open.
+    fn ask_credentials(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.modal.is_some() {
+            return;
+        }
+        let Some(request) = askpass::next_request() else {
+            return;
+        };
+        let dialog = cx.new(|cx| CredentialsDialog::new(request, window, cx));
+        self.open_modal(dialog, window, cx);
+    }
+
+    pub fn run_remote_command(
+        &mut self,
+        command: RemoteCommand,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let project = self.project.clone();
+        match command {
+            RemoteCommand::Push { repos, branch } => {
+                // The commits to push come from the graph, so it must show the latest refs,
+                // which a commit just made may not have reached yet.
+                let Some(data) = self.log.read(cx).current_data(cx).cloned() else {
+                    self.pending_push = Some(RemoteCommand::Push { repos, branch });
+                    return;
+                };
+                let dialog = cx.new(|cx| PushDialog::new(project, data, repos, branch, window, cx));
+                self.open_modal(dialog, window, cx);
+            }
+            RemoteCommand::ResolveRejected(pushes) => {
+                let elsewhere = crate::remote::operations::rejected_elsewhere(
+                    &pushes,
+                    project.read(cx).repos(),
+                );
+                if let Some(notice) = elsewhere {
+                    self.show_notice(notice, window, cx);
+                    return;
+                }
+                let dialog = cx.new(|cx| PushRejectedDialog::new(project, pushes, cx));
+                self.open_modal(dialog, window, cx);
+            }
+            RemoteCommand::Pull { repos } => {
+                let dialog = cx.new(|cx| PullDialog::new(project, repos, cx));
+                self.open_modal(dialog, window, cx);
+            }
+            RemoteCommand::UpdateProject {
+                repos,
+                rebase: None,
+            } => match self.update_rebases {
+                Some(rebase) => self.run_remote_command(
+                    RemoteCommand::UpdateProject {
+                        repos,
+                        rebase: Some(rebase),
+                    },
+                    window,
+                    cx,
+                ),
+                None => {
+                    let dialog = cx.new(UpdateProjectDialog::new);
+                    let subscription = cx.subscribe_in(
+                        &dialog,
+                        window,
+                        move |this, _, choice: &UpdateChoice, window, cx| {
+                            if choice.remember {
+                                this.update_rebases = Some(choice.rebase);
+                            }
+                            this.run_remote_command(
+                                RemoteCommand::UpdateProject {
+                                    repos: repos.clone(),
+                                    rebase: Some(choice.rebase),
+                                },
+                                window,
+                                cx,
+                            );
+                        },
+                    );
+                    self.popup = None;
+                    self.modal = Some(
+                        Modal::open(dialog, |this: &mut Workspace| &mut this.modal, window, cx)
+                            .keep(subscription),
+                    );
+                    cx.notify();
+                }
+            },
+            command => {
+                project.update(cx, |project, cx| {
+                    project.run_operation(
+                        command.title(),
+                        move |context| crate::remote::operations::run(context, command),
+                        cx,
+                    );
+                });
+            }
+        }
+    }
+
+    fn all_repos(&self, cx: &App) -> Vec<usize> {
+        (0..self.project.read(cx).repos().len()).collect()
     }
 
     /// Does what a branch command asks: opens the dialog that asks for more, or runs it.
@@ -461,7 +609,7 @@ impl Workspace {
                             ToastAction::new(action.label.clone(), move |window, cx| {
                                 workspace
                                     .update(cx, |this, cx| {
-                                        this.run_branch_command(command.clone(), window, cx)
+                                        this.run_command(command.clone(), window, cx)
                                     })
                                     .ok();
                             })
@@ -475,7 +623,7 @@ impl Workspace {
                     });
                 }
                 if let Some(next) = report.next.clone() {
-                    self.run_branch_command(next, window, cx);
+                    self.run_command(next, window, cx);
                 }
             }
             Err(error) => {
@@ -685,6 +833,44 @@ impl Workspace {
                         this.show_branches(point(position.x - px(12.), px(36.)), window, cx)
                     })),
             )
+            .child(
+                Button::new("update-project")
+                    .ghost()
+                    .small()
+                    .icon(IconName::ArrowDownToLine)
+                    .tooltip(t().update_project_tooltip)
+                    .shortcut("⌘T")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        let repos = this.all_repos(cx);
+                        this.run_remote_command(
+                            RemoteCommand::UpdateProject {
+                                repos,
+                                rebase: None,
+                            },
+                            window,
+                            cx,
+                        )
+                    })),
+            )
+            .child(
+                Button::new("push")
+                    .ghost()
+                    .small()
+                    .icon(IconName::ArrowUpFromLine)
+                    .tooltip(t().push_tooltip)
+                    .shortcut("⇧⌘K")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        let repos = this.all_repos(cx);
+                        this.run_remote_command(
+                            RemoteCommand::Push {
+                                repos,
+                                branch: None,
+                            },
+                            window,
+                            cx,
+                        )
+                    })),
+            )
             .child(div().flex_1())
             .when_some(running, |this, title| {
                 this.child(
@@ -877,8 +1063,30 @@ impl Render for Workspace {
                 this.show_branches(point(px(200.), px(36.)), window, cx)
             }))
             .on_action(cx.listener(|this, _: &NewBranch, window, cx| {
-                let repos = (0..this.project.read(cx).repos().len()).collect();
+                let repos = this.all_repos(cx);
                 this.run_branch_command(BranchCommand::NewBranch { repos, start: None }, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &UpdateProject, window, cx| {
+                let repos = this.all_repos(cx);
+                this.run_remote_command(
+                    RemoteCommand::UpdateProject {
+                        repos,
+                        rebase: None,
+                    },
+                    window,
+                    cx,
+                )
+            }))
+            .on_action(cx.listener(|this, _: &Push, window, cx| {
+                let repos = this.all_repos(cx);
+                this.run_remote_command(
+                    RemoteCommand::Push {
+                        repos,
+                        branch: None,
+                    },
+                    window,
+                    cx,
+                )
             }))
             .relative()
             .size_full()

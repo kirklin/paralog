@@ -1,0 +1,94 @@
+pub mod askpass;
+pub mod dialogs;
+pub mod operations;
+pub mod push;
+
+/// Which tags go along with a push.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PushTags {
+    None,
+    /// Annotated tags on the commits pushed.
+    Following,
+    All,
+}
+
+/// One branch to push from a repository.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PushSpec {
+    pub repo: usize,
+    pub remote: String,
+    /// The local branch.
+    pub source: String,
+    /// The branch on the remote.
+    pub target: String,
+    pub set_upstream: bool,
+    pub force: bool,
+    pub tags: PushTags,
+    /// How many commits the push sends, for the notice.
+    pub commits: usize,
+}
+
+/// A pull of one remote branch into the current branches.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PullSpec {
+    pub repos: Vec<usize>,
+    pub remote: String,
+    /// The branch on the remote.
+    pub branch: String,
+    pub rebase: bool,
+    pub ff_only: bool,
+    pub no_ff: bool,
+    pub squash: bool,
+    pub no_commit: bool,
+}
+
+/// Something to do with remotes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RemoteCommand {
+    /// Opens the push dialog for `branch`, the current branch when absent.
+    Push {
+        repos: Vec<usize>,
+        branch: Option<String>,
+    },
+    PushNow(Vec<PushSpec>),
+    /// Asks what to do about pushes the remote turned down.
+    ResolveRejected(Vec<PushSpec>),
+    /// Brings each branch up to its remote with a merge or a rebase, then pushes again.
+    UpdateAndPush {
+        pushes: Vec<PushSpec>,
+        rebase: bool,
+    },
+    /// Opens the pull dialog.
+    Pull {
+        repos: Vec<usize>,
+    },
+    PullNow(PullSpec),
+    Fetch {
+        repos: Vec<usize>,
+    },
+    /// Brings each current branch up to its upstream; asks how when `rebase` is absent.
+    UpdateProject {
+        repos: Vec<usize>,
+        rebase: Option<bool>,
+    },
+}
+
+impl RemoteCommand {
+    /// What the command is called while it runs and in the notice when it fails.
+    pub fn title(&self) -> String {
+        use crate::i18n::{fill, t};
+        match self {
+            RemoteCommand::Push { .. } | RemoteCommand::ResolveRejected(_) => {
+                t().push_title.to_owned()
+            }
+            RemoteCommand::PushNow(pushes) | RemoteCommand::UpdateAndPush { pushes, .. } => {
+                let branch = pushes.first().map_or("HEAD", |push| push.source.as_str());
+                fill(t().pushing, &[("name", &branch)])
+            }
+            RemoteCommand::Pull { .. } => t().pull_title.to_owned(),
+            RemoteCommand::PullNow(pull) => fill(t().pulling, &[("name", &pull.remote)]),
+            RemoteCommand::Fetch { .. } => t().fetching.to_owned(),
+            RemoteCommand::UpdateProject { .. } => t().updating_project.to_owned(),
+        }
+    }
+}

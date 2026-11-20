@@ -16,11 +16,13 @@ use vcs::status::{LocalChange, StatusKind};
 
 use super::commit::{self, CommitPlan, PlanError};
 use super::model::{FileKey, Inclusion, LocalChanges, LocalChangesEvent};
+use crate::commands::Command;
 use crate::diff::{DiffRequest, Source};
 use crate::file_icon::icon_for;
 use crate::i18n::{fill, t};
 use crate::path_tree::{self, PathRow};
 use crate::project::{Project, ProjectEvent};
+use crate::remote::RemoteCommand;
 
 actions!(commit_panel, [CommitChanges, ShowDiff, RollbackChanges]);
 
@@ -100,6 +102,16 @@ pub enum CommitPanelEvent {
     },
     /// The user asked to roll these changes back.
     Rollback(Vec<(usize, LocalChange)>),
+    /// Something to run next, such as pushing what was just committed.
+    Command(Command),
+}
+
+/// A commit that is running and what to do once it is made.
+struct PendingCommit {
+    id: u64,
+    message: String,
+    /// The repositories to push afterwards, when the user asked to.
+    push: Option<Vec<usize>>,
 }
 
 /// The changes of the working trees as a tree with boxes to choose what to commit, the commit
@@ -129,7 +141,7 @@ pub struct CommitPanel {
     history: Vec<String>,
     error: Option<SharedString>,
     /// The commit running now and its message.
-    pending: Option<(u64, String)>,
+    pending: Option<PendingCommit>,
     popup: Option<Popup>,
     focus_handle: FocusHandle,
     _subscriptions: Vec<Subscription>,
@@ -795,6 +807,15 @@ impl CommitPanel {
     }
 
     pub fn commit(&mut self, cx: &mut Context<Self>) {
+        self.commit_then(false, cx);
+    }
+
+    /// Commits, then asks to push the repositories committed to.
+    pub fn commit_and_push(&mut self, cx: &mut Context<Self>) {
+        self.commit_then(true, cx);
+    }
+
+    fn commit_then(&mut self, push: bool, cx: &mut Context<Self>) {
         if self.pending.is_some() {
             return;
         }
@@ -827,6 +848,10 @@ impl CommitPanel {
             author: (!author.is_empty()).then_some(author),
         };
         self.error = None;
+        let mut repos: Vec<usize> = plan.repos.iter().map(|(repo, _)| *repo).collect();
+        if repos.is_empty() {
+            repos.push(0);
+        }
         let id = self.project.update(cx, |project, cx| {
             project.run_operation(
                 t().commit,
@@ -834,22 +859,34 @@ impl CommitPanel {
                 cx,
             )
         });
-        self.pending = Some((id, message));
+        self.pending = Some(PendingCommit {
+            id,
+            message,
+            push: push.then_some(repos),
+        });
         cx.notify();
     }
 
     fn operation_finished(&mut self, id: u64, succeeded: bool, cx: &mut Context<Self>) {
-        let Some((pending, message)) = self.pending.take_if(|(pending, _)| *pending == id) else {
+        let Some(pending) = self.pending.take_if(|pending| pending.id == id) else {
             return;
         };
-        debug_assert_eq!(pending, id);
         if succeeded {
-            self.history.retain(|previous| *previous != message);
-            self.history.insert(0, message);
+            self.history.retain(|previous| *previous != pending.message);
+            self.history.insert(0, pending.message);
             self.history.truncate(RECENT_MESSAGES);
             self.message.update(cx, |input, cx| input.set_text("", cx));
             self.amend = false;
             self.message_before_amend = None;
+            if let Some(repos) = pending.push {
+                cx.emit(CommitPanelEvent::Command(
+                    RemoteCommand::Push {
+                        repos,
+                        branch: None,
+                    }
+                    .into(),
+                ));
+            }
         }
         cx.notify();
     }
@@ -1592,13 +1629,22 @@ impl CommitPanel {
                     ),
             )
             .child(
-                div().flex().gap(px(8.)).child(
-                    Button::new("commit")
-                        .primary()
-                        .label(t().commit)
-                        .disabled(pending)
-                        .on_click(cx.listener(|this, _, _, cx| this.commit(cx))),
-                ),
+                div()
+                    .flex()
+                    .gap(px(8.))
+                    .child(
+                        Button::new("commit")
+                            .primary()
+                            .label(t().commit)
+                            .disabled(pending)
+                            .on_click(cx.listener(|this, _, _, cx| this.commit(cx))),
+                    )
+                    .child(
+                        Button::new("commit-and-push")
+                            .label(t().commit_and_push)
+                            .disabled(pending)
+                            .on_click(cx.listener(|this, _, _, cx| this.commit_and_push(cx))),
+                    ),
             )
     }
 }

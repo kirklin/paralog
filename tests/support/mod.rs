@@ -152,21 +152,94 @@ const AUTHORS: [(&str, &str); 3] = [
 ];
 
 impl Fixture {
-    pub fn empty() -> Self {
-        let fixture = Self {
+    fn blank() -> Self {
+        Self {
             dir: tempfile::tempdir().expect("a temporary folder can be created"),
             clock: Cell::new(chrono::Utc::now().timestamp() - 86_400 * 9),
             author: Cell::new(0),
-        };
+        }
+    }
+
+    fn configure(&self) {
+        self.git(&["config", "commit.gpgsign", "false"]);
+        self.git(&["config", "tag.gpgsign", "false"]);
+        self.git(&["config", "core.autocrlf", "false"]);
+        self.git(&["config", "user.name", AUTHORS[0].0]);
+        self.git(&["config", "user.email", AUTHORS[0].1]);
+    }
+
+    pub fn empty() -> Self {
+        let fixture = Self::blank();
         fixture.git(&["init", "-q", "-b", "main"]);
-        fixture.git(&["config", "commit.gpgsign", "false"]);
-        fixture.git(&["config", "tag.gpgsign", "false"]);
-        fixture.git(&["config", "core.autocrlf", "false"]);
-        fixture.git(&["config", "user.name", AUTHORS[0].0]);
-        fixture.git(&["config", "user.email", AUTHORS[0].1]);
+        fixture.configure();
         fixture
     }
 
+    /// A small history pushed to a bare repository, which the fixture tracks as `origin`.
+    pub fn with_origin() -> (Self, Origin) {
+        let fixture = Self::empty();
+        fixture.commit("README.md", "hello", "chore: initialize the project");
+        fixture.commit(
+            "src/main.rs",
+            "fn main() {}",
+            "feat: add the command line entry",
+        );
+        let origin = Origin {
+            dir: tempfile::tempdir().expect("a temporary folder can be created"),
+        };
+        let path = origin
+            .path()
+            .to_str()
+            .expect("temporary paths are plain text");
+        fixture.git(&["init", "-q", "--bare", "-b", "main", path]);
+        fixture.git(&["remote", "add", "origin", path]);
+        fixture.git(&["push", "-q", "-u", "origin", "main"]);
+        (fixture, origin)
+    }
+
+    /// Another clone of `origin`, for commits that reach it from someone else.
+    pub fn clone_of(origin: &Origin) -> Self {
+        let fixture = Self::blank();
+        let path = origin
+            .path()
+            .to_str()
+            .expect("temporary paths are plain text");
+        fixture.git(&["clone", "-q", path, "."]);
+        fixture.configure();
+        fixture.by(1);
+        fixture
+    }
+}
+
+/// A bare repository standing in for a server.
+pub struct Origin {
+    pub dir: TempDir,
+}
+
+impl Origin {
+    pub fn path(&self) -> &Path {
+        self.dir.path()
+    }
+
+    /// What `reference` points to on the remote, or nothing when it doesn't exist.
+    pub fn resolve(&self, reference: &str) -> Option<String> {
+        let output = Command::new("git")
+            .args(["rev-parse", "--verify", "--quiet", reference])
+            .current_dir(self.path())
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("HOME", self.path())
+            .output()
+            .expect("git can be started");
+        output.status.success().then(|| {
+            String::from_utf8(output.stdout)
+                .unwrap()
+                .trim_end()
+                .to_owned()
+        })
+    }
+}
+
+impl Fixture {
     pub fn path(&self) -> &Path {
         self.dir.path()
     }

@@ -13,8 +13,8 @@ use vcs::command::{Console, GitCommand, Output};
 use vcs::history::CommitStore;
 use vcs::refs::{self, Refs};
 
-use crate::branches::BranchCommand;
 use crate::changes::model::LocalChanges;
+use crate::commands::Command;
 use crate::log::model::RefKind;
 
 /// One repository of the project and what was last read from it.
@@ -29,7 +29,7 @@ pub struct RepoState {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NoticeAction {
     pub label: String,
-    pub command: BranchCommand,
+    pub command: Command,
 }
 
 /// What an operation tells the user when it ends.
@@ -71,10 +71,10 @@ impl Notice {
         self
     }
 
-    pub fn action(mut self, label: impl Into<String>, command: BranchCommand) -> Self {
+    pub fn action(mut self, label: impl Into<String>, command: impl Into<Command>) -> Self {
         self.actions.push(NoticeAction {
             label: label.into(),
-            command,
+            command: command.into(),
         });
         self
     }
@@ -85,14 +85,14 @@ impl Notice {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Report {
     pub notice: Option<Notice>,
-    pub next: Option<BranchCommand>,
+    pub next: Option<Command>,
 }
 
 impl Report {
-    pub fn next(command: BranchCommand) -> Self {
+    pub fn next(command: impl Into<Command>) -> Self {
         Self {
             notice: None,
-            next: Some(command),
+            next: Some(command.into()),
         }
     }
 }

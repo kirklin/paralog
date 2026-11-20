@@ -4,11 +4,13 @@ use gpui::{App, Window};
 use ui::{IconName, MenuBuilder};
 
 use super::{BranchCommand, Mode, RefTarget};
+use crate::commands::Command;
 use crate::i18n::{fill, t};
 use crate::log::model::RefKind;
+use crate::remote::RemoteCommand;
 
-/// Runs a branch command picked from a menu.
-pub type CommandHandler = Rc<dyn Fn(BranchCommand, &mut Window, &mut App)>;
+/// Runs a command picked from a menu.
+pub type CommandHandler = Rc<dyn Fn(Command, &mut Window, &mut App)>;
 
 /// What the menu of a branch or tag needs to know about it.
 pub struct RefMenu<'a> {
@@ -25,10 +27,11 @@ pub fn ref_menu(menu: MenuBuilder, info: RefMenu, emit: CommandHandler) -> MenuB
     let name = target.name.as_str();
     let current = info.current.unwrap_or("HEAD");
     let is_current = target.kind == RefKind::Local && info.current == Some(name);
-    let run = |command: BranchCommand| {
+    let run_command = |command: Command| {
         let emit = emit.clone();
         move |window: &mut Window, cx: &mut App| emit(command.clone(), window, cx)
     };
+    let run = |command: BranchCommand| run_command(command.into());
     let mut menu = menu;
     if !is_current {
         menu = menu.entry_with(
@@ -108,6 +111,21 @@ pub fn ref_menu(menu: MenuBuilder, info: RefMenu, emit: CommandHandler) -> MenuB
             None,
             false,
             run(BranchCommand::Update(target.clone())),
+        );
+    }
+    if target.kind == RefKind::Local {
+        menu = menu.entry_with(
+            t().push_ellipsis,
+            Some(IconName::ArrowUpFromLine),
+            None,
+            false,
+            run_command(
+                RemoteCommand::Push {
+                    repos: target.repos.clone(),
+                    branch: Some(name.to_owned()),
+                }
+                .into(),
+            ),
         );
     }
     if target.kind == RefKind::Local {

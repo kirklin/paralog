@@ -11,9 +11,11 @@ use ui::{ActiveTheme, Icon, IconName, InputField, Menu, TextInput, TextInputEven
 
 use super::menu::{CommandHandler, RefMenu, ref_menu};
 use super::{BranchCommand, Mode, RefTarget};
+use crate::commands::Command;
 use crate::i18n::t;
 use crate::log::model::RefKind;
 use crate::project::Project;
+use crate::remote::RemoteCommand;
 
 const ROW_HEIGHT: Pixels = px(26.);
 const MAX_LIST_HEIGHT: Pixels = px(440.);
@@ -44,14 +46,26 @@ enum PopupAction {
     NewBranch,
     CheckoutRevision,
     NewTag,
+    Fetch,
+    Pull,
 }
 
 impl PopupAction {
+    const ALL: [PopupAction; 5] = [
+        PopupAction::NewBranch,
+        PopupAction::CheckoutRevision,
+        PopupAction::NewTag,
+        PopupAction::Fetch,
+        PopupAction::Pull,
+    ];
+
     fn label(self) -> &'static str {
         match self {
             PopupAction::NewBranch => t().new_branch_action,
             PopupAction::CheckoutRevision => t().checkout_revision_action,
             PopupAction::NewTag => t().new_tag_action,
+            PopupAction::Fetch => t().fetch_action,
+            PopupAction::Pull => t().pull_action,
         }
     }
 
@@ -60,6 +74,8 @@ impl PopupAction {
             PopupAction::NewBranch => IconName::Plus,
             PopupAction::CheckoutRevision => IconName::GitCommitHorizontal,
             PopupAction::NewTag => IconName::Tag,
+            PopupAction::Fetch => IconName::RefreshCw,
+            PopupAction::Pull => IconName::ArrowDownToLine,
         }
     }
 }
@@ -73,7 +89,7 @@ enum PopupRow {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BranchPopupEvent {
-    Command(BranchCommand),
+    Command(Command),
 }
 
 /// Every branch and tag of the project, for the popup.
@@ -295,11 +311,7 @@ impl BranchPopup {
     fn rebuild(&mut self, cx: &mut Context<Self>) {
         let query = self.search.read(cx).text().trim().to_lowercase();
         let mut rows = Vec::new();
-        for action in [
-            PopupAction::NewBranch,
-            PopupAction::CheckoutRevision,
-            PopupAction::NewTag,
-        ] {
+        for action in PopupAction::ALL {
             if query.is_empty() || action.label().to_lowercase().contains(&query) {
                 rows.push(PopupRow::Action(action));
             }
@@ -358,8 +370,8 @@ impl BranchPopup {
         }
     }
 
-    fn emit(&mut self, command: BranchCommand, cx: &mut Context<Self>) {
-        cx.emit(BranchPopupEvent::Command(command));
+    fn emit(&mut self, command: impl Into<Command>, cx: &mut Context<Self>) {
+        cx.emit(BranchPopupEvent::Command(command.into()));
     }
 
     fn activate(&mut self, row: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -387,6 +399,18 @@ impl BranchPopup {
                 BranchCommand::NewTag {
                     repos: self.repos.clone(),
                     target: None,
+                },
+                cx,
+            ),
+            PopupRow::Action(PopupAction::Fetch) => self.emit(
+                RemoteCommand::Fetch {
+                    repos: self.repos.clone(),
+                },
+                cx,
+            ),
+            PopupRow::Action(PopupAction::Pull) => self.emit(
+                RemoteCommand::Pull {
+                    repos: self.repos.clone(),
                 },
                 cx,
             ),
