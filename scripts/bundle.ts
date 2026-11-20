@@ -1,5 +1,6 @@
 // Builds Paralog.app for macOS: the release binary, its icon drawn from assets/app-icon.svg,
-// and the description the system reads. Run with `node scripts/bundle.ts`.
+// the licenses of the material it includes from others, and the description the system reads.
+// Run with `node scripts/bundle.ts`.
 
 import { execFileSync } from 'node:child_process'
 import { copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
@@ -45,6 +46,10 @@ rmSync(bundle, { recursive: true, force: true })
 mkdirSync(join(contents, 'MacOS'), { recursive: true })
 mkdirSync(join(contents, 'Resources'), { recursive: true })
 copyFileSync(join(release, 'paralog'), join(contents, 'MacOS', name))
+copyFileSync(
+  join(root, 'THIRD-PARTY-NOTICES.txt'),
+  join(contents, 'Resources', 'THIRD-PARTY-NOTICES.txt'),
+)
 
 // The icon at every size the system asks for, scaled down from one drawing of 1024 pixels.
 const work = mkdtempSync(join(tmpdir(), 'paralog-icon-'))

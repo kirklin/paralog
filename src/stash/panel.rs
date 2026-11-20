@@ -16,7 +16,7 @@ use vcs::stash::StashContents;
 use super::StashCommand;
 use crate::commands::Command;
 use crate::diff::{DiffRequest, Source};
-use crate::file_icon::{change_color, icon_for};
+use crate::file_icon::{change_color, file_icon};
 use crate::format::{relative_time, short_hash};
 use crate::i18n::t;
 use crate::project::{Project, ProjectEvent};
@@ -500,11 +500,7 @@ impl StashPanel {
                 };
                 let color = change_color(change.kind, theme);
                 base.pl(px(34.))
-                    .child(
-                        Icon::new(icon_for(&change.path))
-                            .size(px(14.))
-                            .text_color(color),
-                    )
+                    .child(file_icon(&change.path, px(14.), theme))
                     .child(div().flex_none().text_color(color).child(name))
                     .child(
                         div()

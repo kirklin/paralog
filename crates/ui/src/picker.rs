@@ -1,7 +1,9 @@
+use std::sync::Arc;
+
 use gpui::{
-    App, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable, IntoElement,
+    App, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable, Image, IntoElement,
     KeyContext, Pixels, Render, ScrollStrategy, SharedString, Subscription,
-    UniformListScrollHandle, Window, div, prelude::*, px, uniform_list,
+    UniformListScrollHandle, Window, div, img, prelude::*, px, uniform_list,
 };
 
 use crate::actions::{Cancel, Confirm, SelectNext, SelectPrevious};
@@ -16,6 +18,8 @@ pub struct PickerOption {
     pub label: SharedString,
     pub detail: Option<SharedString>,
     pub icon: Option<IconName>,
+    /// A picture in its own colors in place of the icon, such as the mark of a kind of file.
+    pub image: Option<Arc<Image>>,
 }
 
 impl PickerOption {
@@ -25,7 +29,13 @@ impl PickerOption {
             label: label.into(),
             detail: None,
             icon: None,
+            image: None,
         }
+    }
+
+    pub fn image(mut self, image: Arc<Image>) -> Self {
+        self.image = Some(image);
+        self
     }
 
     pub fn detail(mut self, detail: impl Into<SharedString>) -> Self {
@@ -262,6 +272,9 @@ impl Render for Picker {
                                                         .size(px(14.))
                                                         .text_color(theme.text_muted),
                                                 )
+                                            })
+                                            .when_some(option.image.clone(), |this, image| {
+                                                this.child(img(image).flex_none().size(px(14.)))
                                             })
                                             .child(
                                                 div()

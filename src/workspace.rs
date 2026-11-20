@@ -4,7 +4,7 @@ use anyhow::Result;
 use gpui::{
     Animation, AnimationExt as _, AnyElement, App, AppContext as _, Context, Entity, FocusHandle,
     Focusable, FontWeight, IntoElement, KeyBinding, KeyContext, Pixels, Render, SharedString,
-    Subscription, Window, actions, div, point, prelude::*, pulsating_between, px,
+    Subscription, Window, actions, div, img, point, prelude::*, pulsating_between, px,
 };
 use ui::{ActiveTheme, Button, Icon, IconName, Modal, Popup, ToastAction, ToastKind, Toasts};
 
@@ -25,6 +25,7 @@ use crate::diff::view::{DiffViewEvent, title_of};
 use crate::diff::{DiffRequest, DiffView};
 use crate::file_history::FileCommand;
 use crate::file_history::view::{FileHistoryEvent, FileHistoryView};
+use crate::file_icon::{FileKind, kind_of};
 use crate::history::HistoryCommand;
 use crate::history::dialogs::{MessageDialog, MessageFor, ResetDialog};
 use crate::history::menu::Selection;
@@ -182,8 +183,20 @@ impl PageView {
 struct Page {
     view: PageView,
     title: SharedString,
-    icon: IconName,
+    icon: PageIcon,
     _subscription: Subscription,
+}
+
+/// The sign on a page's tab: the mark of the file it compares, or what kind of page it is.
+pub enum PageIcon {
+    Plain(IconName),
+    File(FileKind),
+}
+
+impl From<IconName> for PageIcon {
+    fn from(icon: IconName) -> Self {
+        PageIcon::Plain(icon)
+    }
 }
 
 /// The root of a window: the title bar, the tabs and the panel of the active tab.
@@ -1572,7 +1585,7 @@ impl Workspace {
         &mut self,
         view: PageView,
         title: SharedString,
-        icon: IconName,
+        icon: impl Into<PageIcon>,
         subscription: Subscription,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -1580,7 +1593,7 @@ impl Workspace {
         self.pages.push(Page {
             view,
             title,
-            icon,
+            icon: icon.into(),
             _subscription: subscription,
         });
         let index = self.pages.len() - 1;
@@ -1699,7 +1712,7 @@ impl Workspace {
                         )
                     {
                         page.title = title_of(&request);
-                        page.icon = crate::file_icon::icon_for(&request.path);
+                        page.icon = PageIcon::File(kind_of(&request.path));
                         cx.notify();
                     }
                 }
@@ -1711,7 +1724,7 @@ impl Workspace {
         self.open_page(
             PageView::Diff(view),
             title_of(&request),
-            crate::file_icon::icon_for(&request.path),
+            PageIcon::File(kind_of(&request.path)),
             subscription,
             window,
             cx,
@@ -2019,7 +2032,13 @@ impl Workspace {
                         this.text_color(theme.text_secondary)
                             .hover(|style| style.bg(theme.hover))
                     })
-                    .child(Icon::new(tab.icon).size(px(13.)))
+                    .child(match tab.icon {
+                        PageIcon::Plain(icon) => Icon::new(icon).size(px(13.)).into_any_element(),
+                        PageIcon::File(kind) => img(kind.image(theme.appearance))
+                            .flex_none()
+                            .size(px(13.))
+                            .into_any_element(),
+                    })
                     .child(div().max_w(px(220.)).truncate().child(tab.title.clone()))
                     .child(
                         div()

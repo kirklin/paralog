@@ -7,7 +7,7 @@ use gpui::{
     Window, actions, canvas, div, point, prelude::*, px,
 };
 use rustc_hash::FxHashSet;
-use ui::{ActiveTheme, Button, Icon, IconName, Menu, Popup};
+use ui::{ActiveTheme, Button, IconName, Menu, Popup};
 use vcs::ObjectId;
 use vcs::diff::{DiffOptions, Whitespace};
 
@@ -1018,8 +1018,4 @@ pub fn title_of(request: &DiffRequest) -> SharedString {
         .unwrap_or(&request.path)
         .to_owned()
         .into()
-}
-
-pub fn icon_of(request: &DiffRequest) -> Icon {
-    Icon::new(crate::file_icon::icon_for(&request.path))
 }

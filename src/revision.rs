@@ -14,7 +14,7 @@ use crate::commands::Command;
 use crate::diff::{DiffRequest, Source};
 use crate::editor::CodeEditor;
 use crate::file_history::FileCommand;
-use crate::file_icon::icon_for;
+use crate::file_icon::file_icon;
 use crate::format::short_hash;
 use crate::i18n::{fill, t};
 use crate::path_tree::{self, PathRow};
@@ -513,11 +513,7 @@ impl RevisionView {
                 depth,
             } => base
                 .pl(px(6.) + INDENT * *depth as f32 + px(17.))
-                .child(
-                    Icon::new(icon_for(&self.files()[*index]))
-                        .size(px(14.))
-                        .text_color(theme.text_secondary),
-                )
+                .child(file_icon(&self.files()[*index], px(14.), theme))
                 .child(div().truncate().child(label.clone()))
                 .on_mouse_down(
                     MouseButton::Right,
@@ -687,7 +683,7 @@ impl RevisionView {
                         .text_size(px(12.))
                         .border_b_1()
                         .border_color(theme.border)
-                        .child(Icon::new(icon_for(path)).size(px(13.)))
+                        .child(file_icon(path, px(13.), theme))
                         .child(
                             div()
                                 .truncate()

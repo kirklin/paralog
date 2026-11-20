@@ -21,7 +21,7 @@ use crate::commands::Command;
 use crate::diff::view::{DiffView, DiffViewEvent};
 use crate::diff::{DiffRequest, Source};
 use crate::file_history::FileCommand;
-use crate::file_icon::icon_for;
+use crate::file_icon::file_icon;
 use crate::history::HistoryCommand;
 use crate::i18n::{fill, t};
 use crate::path_tree::{self, PathRow};
@@ -1596,6 +1596,8 @@ impl CommitPanel {
         let mut struck = false;
         let mut icon = IconName::Folder;
         let mut icon_color = theme.text_muted;
+        // A file shows the mark of its kind; the other rows show a plain sign.
+        let mut file: Option<String> = None;
         let detail: Option<SharedString>;
         match row.kind {
             RowKind::Group => {
@@ -1625,11 +1627,9 @@ impl CommitPanel {
             }
             RowKind::File => {
                 let entry = &self.entries[row.entries[0]];
-                icon = if entry.key.path.ends_with('/') {
-                    IconName::Folder
-                } else {
-                    icon_for(entry.path())
-                };
+                if !entry.key.path.ends_with('/') {
+                    file = Some(entry.path().to_owned());
+                }
                 label_color = match (&entry.change, entry.group) {
                     (Some(change), _) => match change.kind {
                         StatusKind::Added => theme.git_added,
@@ -1712,7 +1712,13 @@ impl CommitPanel {
                         ),
                 )
             })
-            .child(Icon::new(icon).size(px(14.)).text_color(icon_color))
+            .child(match file {
+                Some(path) => file_icon(&path, px(14.), theme).into_any_element(),
+                None => Icon::new(icon)
+                    .size(px(14.))
+                    .text_color(icon_color)
+                    .into_any_element(),
+            })
             .child(
                 div()
                     .flex_none()

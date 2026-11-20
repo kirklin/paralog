@@ -9,7 +9,7 @@ use gpui::{
     Pixels, Point, Render, SharedString, Subscription, Task, UniformListScrollHandle, Window, div,
     prelude::*, px, uniform_list,
 };
-use ui::{ActiveTheme, Button, Icon, IconName, Menu, Popup, Theme};
+use ui::{ActiveTheme, Button, IconName, Menu, Popup, Theme};
 use vcs::ObjectId;
 use vcs::changes::ChangeKind;
 use vcs::file_history::Revision;
@@ -550,7 +550,7 @@ impl Render for FileHistoryView {
             .px(px(14.))
             .border_b_1()
             .border_color(theme.border)
-            .child(Icon::new(crate::file_icon::icon_for(&self.path)).size(px(14.)))
+            .child(crate::file_icon::file_icon(&self.path, px(14.), &theme))
             .child(
                 div()
                     .min_w_0()

@@ -2,11 +2,11 @@ use gpui::{
     App, AppContext as _, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable,
     IntoElement, KeyContext, Render, SharedString, Subscription, Window, div, prelude::*, px,
 };
-use ui::{ActiveTheme, Button, CheckState, Checkbox, Icon, InputField, TextInput, TextInputEvent};
+use ui::{ActiveTheme, Button, CheckState, Checkbox, InputField, TextInput, TextInputEvent};
 
 use super::operations;
 use super::{BranchCommand, Mode, RefTarget};
-use crate::file_icon::icon_for;
+use crate::file_icon::file_icon;
 use crate::i18n::{fill, t};
 use crate::project::Project;
 
@@ -694,11 +694,7 @@ impl Render for BlockedDialog {
                 .items_center()
                 .gap(px(6.))
                 .h(px(22.))
-                .child(
-                    Icon::new(icon_for(path))
-                        .size(px(14.))
-                        .text_color(theme.git_modified),
-                )
+                .child(file_icon(path, px(14.), &theme))
                 .child(div().truncate().child(path.clone()))
         });
         ui::dialog_panel(t().blocked_title, px(480.), cx)

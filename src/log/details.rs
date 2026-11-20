@@ -18,7 +18,7 @@ use super::view::CommitKey;
 use crate::commands::Command;
 use crate::diff::{DiffRequest, Source};
 use crate::file_history::FileCommand;
-use crate::file_icon::{change_color, icon_for};
+use crate::file_icon::{change_color, file_icon};
 use crate::format::{absolute_time, short_hash};
 use crate::i18n::{fill, t};
 use crate::path_tree::{self, PathRow};
@@ -435,11 +435,7 @@ impl DetailsPanel {
                 let change = &self.files[*file];
                 let color = change_color(change.kind, theme);
                 base.pl(px(6.) + INDENT * *depth as f32 + px(17.))
-                    .child(
-                        Icon::new(icon_for(&change.path))
-                            .size(px(14.))
-                            .text_color(color),
-                    )
+                    .child(file_icon(&change.path, px(14.), theme))
                     .child(
                         div()
                             .truncate()

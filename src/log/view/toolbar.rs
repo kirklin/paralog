@@ -372,6 +372,7 @@ impl LogView {
     }
 
     fn path_picker(&self, window: &mut Window, cx: &mut Context<Self>) -> Option<Entity<Picker>> {
+        let appearance = cx.theme().appearance;
         let project = self.project.read(cx);
         let root = project.root().to_path_buf();
         let mut options = Vec::new();
@@ -388,12 +389,12 @@ impl LogView {
             let paths = vcs::tree::paths(&state.repo.gix(), head).ok()?;
             for entry in paths {
                 let path = prefix.join(&entry.path).to_string_lossy().into_owned();
-                let icon = if entry.folder {
-                    IconName::Folder
+                let option = PickerOption::new(path.clone(), path.clone());
+                options.push(if entry.folder {
+                    option.icon(IconName::Folder)
                 } else {
-                    crate::file_icon::icon_for(&path)
-                };
-                options.push(PickerOption::new(path.clone(), path).icon(icon));
+                    option.image(crate::file_icon::kind_of(&path).image(appearance))
+                });
             }
         }
         let chosen = self

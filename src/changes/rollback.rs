@@ -2,10 +2,10 @@ use gpui::{
     App, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable, IntoElement,
     KeyContext, Render, Window, div, prelude::*, px,
 };
-use ui::{ActiveTheme, Button, CheckState, Checkbox, Icon};
+use ui::{ActiveTheme, Button, CheckState, Checkbox};
 use vcs::status::{LocalChange, StatusKind};
 
-use crate::file_icon::icon_for;
+use crate::file_icon::file_icon;
 use crate::i18n::{fill, t};
 use crate::project::Project;
 
@@ -81,11 +81,7 @@ impl Render for RollbackDialog {
                 .items_center()
                 .gap(px(6.))
                 .h(px(22.))
-                .child(
-                    Icon::new(icon_for(&change.path))
-                        .size(px(14.))
-                        .text_color(color),
-                )
+                .child(file_icon(&change.path, px(14.), &theme))
                 .child(
                     div()
                         .truncate()

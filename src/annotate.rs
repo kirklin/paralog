@@ -9,7 +9,7 @@ use gpui::{
 };
 use rustc_hash::FxHashMap;
 use syntax::Language;
-use ui::{ActiveTheme, Button, Icon, IconName, Menu, Popup};
+use ui::{ActiveTheme, Button, IconName, Menu, Popup};
 use vcs::ObjectId;
 
 use crate::commands::Command;
@@ -663,7 +663,7 @@ impl Render for AnnotateView {
             .px(px(14.))
             .border_b_1()
             .border_color(theme.border)
-            .child(Icon::new(crate::file_icon::icon_for(&self.path)).size(px(14.)))
+            .child(crate::file_icon::file_icon(&self.path, px(14.), &theme))
             .child(
                 div()
                     .min_w_0()

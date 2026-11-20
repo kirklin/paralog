@@ -5,11 +5,11 @@ use gpui::{
     IntoElement, KeyContext, Pixels, Render, ScrollStrategy, SharedString, Subscription,
     UniformListScrollHandle, Window, div, prelude::*, px, uniform_list,
 };
-use ui::{ActiveTheme, Button, Icon, Theme};
+use ui::{ActiveTheme, Button, Theme};
 use vcs::status::StatusKind;
 
 use crate::changes::model::LocalChangesEvent;
-use crate::file_icon::icon_for;
+use crate::file_icon::file_icon;
 use crate::history::HistoryCommand;
 use crate::i18n::t;
 use crate::project::Project;
@@ -219,11 +219,7 @@ impl ConflictsDialog {
                     .rounded(px(5.))
                     .when(selected, |this| this.bg(theme.selected))
                     .when(!selected, |this| this.hover(|style| style.bg(theme.hover)))
-                    .child(
-                        Icon::new(icon_for(&file.path))
-                            .size(px(14.))
-                            .text_color(theme.git_conflict),
-                    )
+                    .child(file_icon(&file.path, px(14.), theme))
                     .child(
                         div()
                             .flex_1()
