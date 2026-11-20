@@ -1,0 +1,26 @@
+[workspace]
+members = ["crates/*"]
+resolver = "3"
+
+[workspace.package]
+edition = "2024"
+license = "MIT"
+publish = false
+
+[workspace.dependencies]
+anyhow = "1.0.104"
+bstr = "1.14.0"
+gix = { version = "0.90.0", features = ["blame"] }
+rayon = "1.12.0"
+rustc-hash = "2.1.3"
+smallvec = "1.16.6"
+tempfile = "3.27.0"
+
+[profile.dev]
+debug = "limited"
+
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.release]
+debug = "limited"
