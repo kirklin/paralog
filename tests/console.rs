@@ -1,10 +1,13 @@
 mod support;
 
-use gpui::{Modifiers, TestAppContext};
+use gpui::{
+    Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, TestAppContext, TextRun,
+    VisualTestContext, point, px,
+};
 use paralog::project::{Notice, Report};
 use paralog::workspace::Tab;
-use support::{Fixture, open_workspace, wait};
-use ui::ToastKind;
+use support::{Fixture, click, open_workspace, wait};
+use ui::{ActiveTheme as _, ToastKind};
 use vcs::command::ConsoleLine;
 
 const LONG_MESSAGE: &str = "release notes: the console keeps every command on one line, \
@@ -165,4 +168,96 @@ fn notices_leave_by_themselves_except_failures(cx: &mut TestAppContext) {
         .advance_clock(std::time::Duration::from_secs(7));
     cx.run_until_parked();
     assert_eq!(titles(cx), ["签出失败"]);
+}
+
+fn copied(cx: &mut VisualTestContext) -> String {
+    cx.dispatch_action(ui::Copy);
+    cx.read_from_clipboard()
+        .and_then(|item| item.text())
+        .expect("the selection is copied")
+}
+
+#[gpui::test]
+fn selects_lines_with_the_mouse_and_copies_them(cx: &mut TestAppContext) {
+    let fixture = Fixture::project();
+    let (workspace, cx) = open_workspace(&fixture, cx);
+    let project = workspace.read_with(cx, |workspace, _| workspace.project().clone());
+    project.update(cx, |project, cx| {
+        project.run_operation(
+            "新建分支",
+            |context| {
+                context.git(0, |git| git.args(["branch", "topic"]))?;
+                context.git(0, |git| git.args(["branch", "second"]))?;
+                Ok(Report::default())
+            },
+            cx,
+        );
+    });
+    wait(cx, |cx| {
+        project.read_with(cx, |project, _| {
+            project.running().is_none() && project.loading().is_none()
+        })
+    });
+    click("button-tab-console", cx);
+    let console = workspace.read_with(cx, |workspace, _| workspace.console().clone());
+    let bounds = console.read_with(cx, |console, _| console.scroll_handle().bounds());
+    let row = |row: u32| bounds.top() + px(6.) + px(20.) * row as f32 + px(10.);
+
+    cx.dispatch_action(ui::SelectAll);
+    let all = copied(cx);
+    let lines: Vec<&str> = all.lines().collect();
+    assert_eq!(lines.len(), 2, "{all}");
+    assert!(lines[0].ends_with("] git branch topic"), "{all}");
+    assert!(lines[1].ends_with("] git branch second"), "{all}");
+
+    let start = point(bounds.left() + px(2.), row(0));
+    let end = point(bounds.right() - px(40.), row(1));
+    cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::none());
+    cx.simulate_mouse_move(end, Some(MouseButton::Left), Modifiers::none());
+    cx.simulate_mouse_up(end, MouseButton::Left, Modifiers::none());
+    assert_eq!(copied(cx), all, "dragging takes whole lines");
+
+    let width = cx.update(|window, cx| {
+        let run = TextRun {
+            len: 1,
+            font: gpui::font(cx.theme().mono_font.clone()),
+            color: gpui::black(),
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        };
+        window
+            .text_system()
+            .shape_line("m".into(), px(12.), &[run], None)
+            .width
+    });
+    let column = lines[1].find("second").unwrap() as f32 + 2.5;
+    let word = point(bounds.left() + px(12.) + width * column, row(1));
+    cx.simulate_event(MouseDownEvent {
+        button: MouseButton::Left,
+        position: word,
+        modifiers: Modifiers::none(),
+        click_count: 2,
+        first_mouse: false,
+    });
+    cx.simulate_event(MouseUpEvent {
+        button: MouseButton::Left,
+        position: word,
+        modifiers: Modifiers::none(),
+        click_count: 2,
+    });
+    assert_eq!(copied(cx), "second", "a double click takes the word");
+
+    cx.simulate_event(MouseDownEvent {
+        button: MouseButton::Left,
+        position: point(bounds.left() + px(2.), row(0)),
+        modifiers: Modifiers::none(),
+        click_count: 3,
+        first_mouse: false,
+    });
+    assert_eq!(
+        copied(cx),
+        format!("{}\n", lines[0]),
+        "a triple click takes the line"
+    );
 }

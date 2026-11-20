@@ -2,9 +2,9 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui::{
-    App, AppContext as _, Context, Entity, EventEmitter, FocusHandle, Focusable, IntoElement,
-    KeyBinding, KeyContext, Render, ScrollHandle, SharedString, Subscription, Task, Window,
-    actions, canvas, div, point, prelude::*, px,
+    App, AppContext as _, ClipboardItem, Context, Entity, EventEmitter, FocusHandle, Focusable,
+    IntoElement, KeyBinding, KeyContext, Render, ScrollHandle, SharedString, Subscription, Task,
+    Window, actions, canvas, div, point, prelude::*, px,
 };
 use rustc_hash::FxHashSet;
 use ui::{ActiveTheme, Button, Icon, IconName, Menu, Popup};
@@ -14,10 +14,14 @@ use vcs::diff::{DiffOptions, Whitespace};
 use super::model::{
     self, DiffContent, DiffLayout, DiffRequest, Segment, Source, TextDiff, UnifiedRow, unified_rows,
 };
-use super::paint::{self, CONTROLS_WIDTH, DiffMode, HunkControls, LINE_HEIGHT, PaintInput};
+use super::paint::{
+    self, CONTROLS_WIDTH, DiffMode, HunkControls, LINE_HEIGHT, PaintInput, SelectEvent,
+};
+use super::selection::{DiffSelection, Pane, Rows};
 use crate::changes::model::{FileKey, Inclusion, LocalChanges, LocalChangesEvent};
 use crate::i18n::{fill, t};
 use crate::project::Project;
+use crate::text_selection::{Place, TextSelection, word_at};
 
 actions!(
     diff,
@@ -33,6 +37,8 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("alt-up", PreviousDifference, context),
         KeyBinding::new("alt-right", NextFile, context),
         KeyBinding::new("alt-left", PreviousFile, context),
+        KeyBinding::new("cmd-c", ui::Copy, context),
+        KeyBinding::new("cmd-a", ui::SelectAll, context),
     ]);
 }
 
@@ -68,6 +74,11 @@ pub struct DiffView {
     unified: Arc<Vec<UnifiedRow>>,
     scroll: ScrollHandle,
     current: Option<u32>,
+    selection: Option<DiffSelection>,
+    /// Whether the mouse is selecting text, its button still down.
+    selecting: bool,
+    /// The column the mouse last selected in, which selecting everything takes.
+    pane: Pane,
     focus_handle: FocusHandle,
     loading: Option<Task<()>>,
     popup: Option<Popup>,
@@ -108,6 +119,9 @@ impl DiffView {
             unified: Arc::new(Vec::new()),
             scroll: ScrollHandle::new(),
             current: None,
+            selection: None,
+            selecting: false,
+            pane: Pane::New,
             focus_handle: cx.focus_handle(),
             loading: None,
             popup: None,
@@ -164,6 +178,8 @@ impl DiffView {
     pub fn set_mode(&mut self, mode: DiffMode, cx: &mut Context<Self>) {
         if self.mode != mode {
             self.mode = mode;
+            self.selection = None;
+            self.selecting = false;
             self.scroll.set_offset(point(px(0.), px(0.)));
             if let Some(hunk) = self.current {
                 self.go_to(hunk, cx);
@@ -262,6 +278,134 @@ impl DiffView {
         };
         self.unified = Arc::new(unified_rows(&layout));
         self.layout = Arc::new(layout);
+        self.selection = None;
+        self.selecting = false;
+    }
+
+    /// The rows as laid out, when a text comparison shows.
+    fn rows(&self) -> Option<Rows> {
+        match &self.state {
+            State::Text { diff, .. } => Some(Rows {
+                diff: diff.clone(),
+                layout: self.layout.clone(),
+                unified: self.unified.clone(),
+            }),
+            _ => None,
+        }
+    }
+
+    pub fn selection(&self) -> Option<DiffSelection> {
+        self.selection
+    }
+
+    /// Where the lines are drawn.
+    pub fn body_bounds(&self) -> gpui::Bounds<gpui::Pixels> {
+        self.scroll.bounds()
+    }
+
+    /// Where the text of `pane` starts across, as drawn.
+    pub fn text_left(
+        &self,
+        pane: Pane,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::Pixels> {
+        let rows = self.rows()?;
+        let gutter = paint::gutter_width(&rows.diff, cx.theme(), window);
+        Some(paint::text_left(
+            self.scroll.bounds(),
+            self.mode,
+            self.controls(cx).is_some(),
+            pane,
+            gutter,
+            -self.scroll.offset().x,
+        ))
+    }
+
+    /// The selected text, as copying takes it.
+    pub fn selected_text(&self) -> Option<String> {
+        let selection = self
+            .selection
+            .filter(|selection| !selection.range.is_empty())?;
+        Some(self.rows()?.selected_text(&selection))
+    }
+
+    /// Selects as the mouse asks: from a press, a word on a double click, a line and its
+    /// break on a triple click, stretching while the button is down, scrolling when it goes
+    /// past the top or the bottom.
+    pub fn select(&mut self, event: SelectEvent, cx: &mut Context<Self>) {
+        let Some(rows) = self.rows() else {
+            return;
+        };
+        match event {
+            SelectEvent::Press {
+                pane,
+                place,
+                extend,
+                clicks,
+            } => {
+                self.pane = pane;
+                self.selecting = true;
+                let range = match self.selection {
+                    Some(selection) if extend && selection.pane == pane => {
+                        TextSelection::new(selection.range.anchor, place)
+                    }
+                    _ if clicks == 2 => {
+                        let text = rows.text(pane, place.row);
+                        let word = word_at(&text, place.offset);
+                        TextSelection::new(
+                            Place::new(place.row, word.start),
+                            Place::new(place.row, word.end),
+                        )
+                    }
+                    _ if clicks >= 3 => {
+                        let end = if place.row + 1 < rows.count(pane) {
+                            Place::new(place.row + 1, 0)
+                        } else {
+                            Place::new(place.row, rows.text(pane, place.row).len())
+                        };
+                        TextSelection::new(Place::new(place.row, 0), end)
+                    }
+                    _ => TextSelection::at(place),
+                };
+                self.selection = Some(DiffSelection { pane, range });
+            }
+            SelectEvent::Drag { place, overshoot } => {
+                if !self.selecting {
+                    return;
+                }
+                if let Some(selection) = &mut self.selection {
+                    selection.range.head = place;
+                }
+                if overshoot != px(0.) {
+                    let offset = self.scroll.offset();
+                    let lowest = -self.scroll.max_offset().y;
+                    let y = (offset.y - overshoot).max(lowest).min(px(0.));
+                    self.scroll.set_offset(point(offset.x, y));
+                }
+            }
+            SelectEvent::Release => self.selecting = false,
+        }
+        cx.notify();
+    }
+
+    fn copy(&mut self, _: &ui::Copy, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(text) = self.selected_text() {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+        }
+    }
+
+    fn select_all(&mut self, _: &ui::SelectAll, _: &mut Window, cx: &mut Context<Self>) {
+        let Some(rows) = self.rows() else {
+            return;
+        };
+        let pane = match (self.mode, self.pane) {
+            (DiffMode::Unified, _) => Pane::Unified,
+            (DiffMode::SideBySide, Pane::Unified) => Pane::New,
+            (DiffMode::SideBySide, pane) => pane,
+        };
+        self.selection = rows.all(pane);
+        cx.notify();
     }
 
     fn expand_fold(&mut self, segment: u32, cx: &mut Context<Self>) {
@@ -749,6 +893,12 @@ impl DiffView {
             view.update(cx, |this, cx| this.expand_fold(segment, cx))
                 .ok();
         });
+        let view = cx.entity().downgrade();
+        let on_select: paint::SelectHandler = Rc::new(move |event, _, cx| {
+            view.update(cx, |this, cx| this.select(event, cx)).ok();
+        });
+        let selection = self.selection;
+        let selecting = self.selecting;
         let scrollbar = ui::vertical_scrollbar("diff-scrollbar", &self.scroll, window, cx);
         div()
             .relative()
@@ -776,12 +926,16 @@ impl DiffView {
                             current,
                             on_fold,
                             controls,
+                            selection,
+                            selecting,
+                            on_select,
                         };
+                        let text_hitboxes = paint::text_hitboxes(bounds, &input, window);
                         let hitboxes = paint::hitboxes(bounds, &input, window);
-                        (input, hitboxes)
+                        (input, hitboxes, text_hitboxes)
                     },
-                    move |bounds, (input, hitboxes), window, cx| {
-                        paint::paint(bounds, input, hitboxes, window, cx)
+                    move |bounds, (input, hitboxes, text_hitboxes), window, cx| {
+                        paint::paint(bounds, input, hitboxes, text_hitboxes, window, cx)
                     },
                 )
                 .absolute()
@@ -809,6 +963,8 @@ impl Render for DiffView {
             .on_action(cx.listener(Self::previous_difference))
             .on_action(cx.listener(|this, _: &NextFile, _, cx| this.step_file(1, cx)))
             .on_action(cx.listener(|this, _: &PreviousFile, _, cx| this.step_file(-1, cx)))
+            .on_action(cx.listener(Self::copy))
+            .on_action(cx.listener(Self::select_all))
             .on_mouse_down(
                 gpui::MouseButton::Left,
                 cx.listener(|this, _, window, cx| {

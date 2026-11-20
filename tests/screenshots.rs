@@ -9,6 +9,9 @@ use paralog::about::{About, GitVersion};
 use paralog::branches::dialogs::{BlockedDialog, NewBranchDialog};
 use paralog::branches::{BranchCommand, Mode, RefTarget};
 use paralog::changes::LeftTab;
+use paralog::diff::model::{UnifiedRow, unified_rows};
+use paralog::diff::paint::SelectEvent;
+use paralog::diff::selection::Pane;
 use paralog::file_history::FileCommand;
 use paralog::history::dialogs::{MessageDialog, ResetDialog};
 use paralog::history::rebase_dialog::RebaseDialog;
@@ -23,6 +26,7 @@ use paralog::remote::dialogs::{CredentialsDialog, PullDialog, PullOption, Update
 use paralog::remote::push::PushDialog;
 use paralog::settings::dialog::{Category, SettingsDialog};
 use paralog::stash::StashCommand;
+use paralog::text_selection::Place;
 use paralog::welcome::{Page, Welcome};
 use paralog::workspace::{Tab, Workspace};
 use support::Fixture;
@@ -263,6 +267,40 @@ fn main() {
             harness.cx.run_until_parked();
             harness.capture(window, "scratch");
             harness.capture(window, &format!("diff-unified-{}", variant.suffix));
+            harness
+                .cx
+                .update(|cx| {
+                    window.update(cx, |workspace, _, cx| {
+                        let diff = workspace.active_diff().unwrap().clone();
+                        diff.update(cx, |diff, cx| {
+                            let changed = unified_rows(diff.layout())
+                                .iter()
+                                .position(|row| matches!(row, UnifiedRow::Removed { .. }))
+                                .unwrap() as u32;
+                            diff.select(
+                                SelectEvent::Press {
+                                    pane: Pane::Unified,
+                                    place: Place::new(changed - 2, 4),
+                                    extend: false,
+                                    clicks: 1,
+                                },
+                                cx,
+                            );
+                            diff.select(
+                                SelectEvent::Drag {
+                                    place: Place::new(changed + 2, 18),
+                                    overshoot: px(0.),
+                                },
+                                cx,
+                            );
+                            diff.select(SelectEvent::Release, cx);
+                        });
+                    })
+                })
+                .unwrap();
+            harness.cx.run_until_parked();
+            harness.capture(window, "scratch");
+            harness.capture(window, &format!("diff-selection-{}", variant.suffix));
             harness.close(window);
         }
     }

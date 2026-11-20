@@ -1,9 +1,15 @@
 mod support;
 
-use gpui::{TestAppContext, VisualTestContext};
-use paralog::diff::paint::DiffMode;
+use gpui::{
+    Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, Pixels, Point, TestAppContext, TextRun,
+    VisualTestContext, point, px,
+};
+use paralog::diff::paint::{DiffMode, FONT_SIZE, LINE_HEIGHT};
+use paralog::diff::selection::Pane;
+use paralog::diff::{DiffRequest, Source};
 use paralog::workspace::Workspace;
 use support::{Fixture, GO_SERVICE_PATH, open_workspace, wait};
+use ui::ActiveTheme as _;
 
 fn open_go_service_diff<'a>(
     fixture: &Fixture,
@@ -124,4 +130,135 @@ fn the_same_file_reuses_its_tab(cx: &mut TestAppContext) {
     cx.run_until_parked();
     let second = workspace.read_with(cx, |workspace, _| workspace.active_diff().unwrap().clone());
     assert_eq!(first, second);
+}
+
+/// How wide a character of the code font is.
+fn character_width(cx: &mut VisualTestContext) -> Pixels {
+    cx.update(|window, cx| {
+        let run = TextRun {
+            len: 1,
+            font: gpui::font(cx.theme().mono_font.clone()),
+            color: gpui::black(),
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        };
+        window
+            .text_system()
+            .shape_line("m".into(), FONT_SIZE, &[run], None)
+            .width
+    })
+}
+
+fn press(position: Point<Pixels>, clicks: usize, modifiers: Modifiers, cx: &mut VisualTestContext) {
+    cx.simulate_event(MouseDownEvent {
+        button: MouseButton::Left,
+        position,
+        modifiers,
+        click_count: clicks,
+        first_mouse: false,
+    });
+    cx.simulate_event(MouseUpEvent {
+        button: MouseButton::Left,
+        position,
+        modifiers,
+        click_count: clicks,
+    });
+}
+
+fn drag(from: Point<Pixels>, to: Point<Pixels>, cx: &mut VisualTestContext) {
+    cx.simulate_mouse_down(from, MouseButton::Left, Modifiers::none());
+    cx.simulate_mouse_move(to, Some(MouseButton::Left), Modifiers::none());
+    cx.simulate_mouse_up(to, MouseButton::Left, Modifiers::none());
+}
+
+fn copied(cx: &mut VisualTestContext) -> String {
+    cx.dispatch_action(ui::Copy);
+    cx.read_from_clipboard()
+        .and_then(|item| item.text())
+        .expect("the selection is copied")
+}
+
+#[gpui::test]
+fn selects_text_with_the_mouse_and_copies_it(cx: &mut TestAppContext) {
+    let fixture = Fixture::empty();
+    fixture.commit("notes.txt", "first", "docs: start the notes");
+    fixture.commit("notes.txt", "second", "docs: add a line");
+    fixture.write("notes.txt", "first\nsecond changed\nthird\n");
+    let (workspace, cx) = open_workspace(&fixture, cx);
+    workspace.update_in(cx, |workspace, window, cx| {
+        workspace.open_diff(
+            vec![DiffRequest {
+                repo: 0,
+                path: "notes.txt".into(),
+                old_path: "notes.txt".into(),
+                old: Source::Head,
+                new: Source::Worktree,
+                old_label: "HEAD".into(),
+                new_label: "本地".into(),
+            }],
+            0,
+            window,
+            cx,
+        )
+    });
+    let diff = workspace.read_with(cx, |workspace, _| workspace.active_diff().unwrap().clone());
+    wait(cx, |cx| {
+        diff.read_with(cx, |diff, _| diff.text_diff().is_some())
+    });
+    cx.run_until_parked();
+    let width = character_width(cx);
+    let bounds = diff.read_with(cx, |diff, _| diff.body_bounds());
+    let left_of = |pane: Pane, cx: &mut VisualTestContext| {
+        diff.update_in(cx, |diff, window, cx| diff.text_left(pane, window, cx))
+            .unwrap()
+    };
+    let (old_left, new_left) = (left_of(Pane::Old, cx), left_of(Pane::New, cx));
+    let row = |row: u32| bounds.top() + LINE_HEIGHT * row as f32 + LINE_HEIGHT / 2.;
+    let at = |left: Pixels, column: f32, line: u32| point(left + width * column, row(line));
+    let middle = bounds.left() + bounds.size.width / 2.;
+
+    press(at(new_left, 9.5, 1), 2, Modifiers::none(), cx);
+    assert_eq!(copied(cx), "changed", "a double click takes the word");
+
+    drag(at(old_left, 0.2, 0), point(middle - px(40.), row(1)), cx);
+    assert_eq!(copied(cx), "first\nsecond");
+    assert_eq!(
+        diff.read_with(cx, |diff, _| diff.selection().unwrap().pane),
+        Pane::Old
+    );
+
+    press(at(new_left, 2.5, 0), 3, Modifiers::none(), cx);
+    assert_eq!(copied(cx), "first\n", "a triple click takes the line");
+    press(at(new_left, 3.2, 2), 3, Modifiers::none(), cx);
+    assert_eq!(copied(cx), "third");
+
+    press(at(new_left, 3.2, 0), 1, Modifiers::none(), cx);
+    press(at(new_left, 3.2, 1), 1, Modifiers::shift(), cx);
+    assert_eq!(copied(cx), "st\nsec", "shift stretches the selection");
+
+    drag(
+        at(new_left, 0.2, 1),
+        point(bounds.right() - px(20.), bounds.bottom() + px(30.)),
+        cx,
+    );
+    assert_eq!(
+        copied(cx),
+        "second changed\nthird",
+        "dragging past the bottom takes the rest"
+    );
+
+    press(at(old_left, 1.2, 0), 1, Modifiers::none(), cx);
+    cx.dispatch_action(ui::SelectAll);
+    assert_eq!(
+        copied(cx),
+        "first\nsecond",
+        "everything on the side clicked"
+    );
+
+    diff.update(cx, |diff, cx| diff.set_mode(DiffMode::Unified, cx));
+    cx.run_until_parked();
+    assert!(diff.read_with(cx, |diff, _| diff.selection().is_none()));
+    cx.dispatch_action(ui::SelectAll);
+    assert_eq!(copied(cx), "first\nsecond\nsecond changed\nthird");
 }

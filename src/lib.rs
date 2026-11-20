@@ -20,6 +20,7 @@ pub mod project;
 pub mod remote;
 pub mod settings;
 pub mod stash;
+pub mod text_selection;
 pub mod welcome;
 pub mod windows;
 pub mod workspace;
@@ -36,6 +37,7 @@ pub fn init(cx: &mut App, settings_file: PathBuf) {
     ui::init(cx);
     settings::init(settings_file, cx);
     about::bind_keys(cx);
+    console::bind_keys(cx);
     diff::view::bind_keys(cx);
     editor::bind_keys(cx);
     changes::panel::bind_keys(cx);

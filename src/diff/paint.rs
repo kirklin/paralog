@@ -4,14 +4,16 @@ use std::sync::Arc;
 
 use gpui::{
     App, Bounds, ContentMask, DispatchPhase, Font, Hitbox, HitboxBehavior, Hsla, MouseButton,
-    MouseDownEvent, PathBuilder, Pixels, Point, SharedString, TextAlign, TextRun, Window, fill,
-    point, px, size,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathBuilder, Pixels, Point, SharedString,
+    TextAlign, TextRun, Window, fill, point, px, size,
 };
 use syntax::{Highlight, Span};
 use ui::Theme;
 
 use super::model::{DiffLayout, RowContent, Segment, Side, TextDiff, UnifiedRow};
+use super::selection::{DiffSelection, Pane, Rows};
 use crate::i18n::{fill as fill_text, t};
+use crate::text_selection::Place;
 
 pub const LINE_HEIGHT: Pixels = px(20.);
 pub const FONT_SIZE: Pixels = px(12.5);
@@ -53,7 +55,30 @@ pub enum Target {
     Revert(u32),
 }
 
+/// What the mouse does to the selected text.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum SelectEvent {
+    /// The button went down at `place` of `pane`, `clicks` times in a row; with `extend`, the
+    /// selection stretches to there.
+    Press {
+        pane: Pane,
+        place: Place,
+        extend: bool,
+        clicks: usize,
+    },
+    /// The mouse moved to `place` with the button down, `overshoot` above (negative) or
+    /// below the comparison.
+    Drag {
+        place: Place,
+        overshoot: Pixels,
+    },
+    Release,
+}
+
+pub type SelectHandler = Rc<dyn Fn(SelectEvent, &mut Window, &mut App)>;
+
 /// Everything the body of a comparison needs for one frame.
+#[derive(Clone)]
 pub struct PaintInput {
     pub diff: Arc<TextDiff>,
     pub layout: Arc<DiffLayout>,
@@ -64,9 +89,100 @@ pub struct PaintInput {
     pub current: Option<u32>,
     pub on_fold: FoldHandler,
     pub controls: Option<HunkControls>,
+    pub selection: Option<DiffSelection>,
+    /// Whether the mouse is selecting text, its button still down.
+    pub selecting: bool,
+    pub on_select: SelectHandler,
 }
 
 impl PaintInput {
+    fn rows(&self) -> Rows {
+        Rows {
+            diff: self.diff.clone(),
+            layout: self.layout.clone(),
+            unified: self.unified.clone(),
+        }
+    }
+
+    /// The bytes of row `row` of `pane` the selection covers, and whether its line break is
+    /// selected too.
+    fn selected(&self, pane: Pane, row: u32, len: usize) -> Option<(Range<usize>, bool)> {
+        let selection = self.selection.filter(|selection| selection.pane == pane)?;
+        let range = selection.range.covers(row, len)?;
+        Some((range, selection.range.covers_break(row)))
+    }
+
+    /// Where `position` falls in the comparison: a column of lines and a place in it. With
+    /// `pane` given, the place is in that column wherever the position is, and above or below
+    /// the lines it is the start of the first row or the end of the last, as when a selection
+    /// is dragged out of the comparison.
+    #[allow(clippy::too_many_arguments)]
+    fn place_at(
+        &self,
+        bounds: Bounds<Pixels>,
+        gutter: Pixels,
+        font: &Font,
+        position: Point<Pixels>,
+        pane: Option<Pane>,
+        window: &mut Window,
+    ) -> Option<(Pane, Place)> {
+        let dragging = pane.is_some();
+        let (pane, top) = match self.mode {
+            DiffMode::SideBySide => {
+                let pane_width = (bounds.size.width - DIVIDER_WIDTH) / 2.;
+                let pane = match pane {
+                    Some(pane) => pane,
+                    None if position.x < bounds.origin.x + pane_width => Pane::Old,
+                    None if position.x >= bounds.origin.x + pane_width + DIVIDER_WIDTH => Pane::New,
+                    None => return None,
+                };
+                let (left_top, right_top) = self.side_tops(bounds.size.height);
+                (pane, if pane.is_old() { left_top } else { right_top })
+            }
+            DiffMode::Unified => {
+                if pane.is_none() && position.x < self.unified_area(bounds).origin.x {
+                    return None;
+                }
+                (Pane::Unified, self.scroll.y)
+            }
+        };
+        let text_left = text_left(
+            bounds,
+            self.mode,
+            self.controls.is_some(),
+            pane,
+            gutter,
+            self.scroll.x,
+        );
+        let rows = self.rows();
+        let count = rows.count(pane);
+        let last = count.checked_sub(1)?;
+        let row = ((position.y - bounds.origin.y + top) / LINE_HEIGHT).floor();
+        let row = if row < 0. {
+            if !dragging {
+                return None;
+            }
+            return Some((pane, Place::new(0, 0)));
+        } else if row as u32 > last {
+            if !dragging {
+                return None;
+            }
+            return Some((pane, Place::new(last, rows.text(pane, last).len())));
+        } else {
+            row as u32
+        };
+        let text = rows.text(pane, row);
+        let offset = if rows.is_fold(pane, row) {
+            if position.x < text_left {
+                0
+            } else {
+                text.len()
+            }
+        } else {
+            offset_at(&text, position.x - text_left, font, window)
+        };
+        Some((pane, Place::new(row, offset)))
+    }
     /// Where the lines of a single-column comparison go, right of the controls.
     fn unified_area(&self, bounds: Bounds<Pixels>) -> Bounds<Pixels> {
         if self.controls.is_some() && self.mode == DiffMode::Unified {
@@ -188,18 +304,108 @@ pub fn line_runs(
     theme: &Theme,
     word_background: Hsla,
 ) -> (SharedString, Vec<TextRun>) {
-    let text = if text.len() > MAX_LINE_BYTES {
-        let mut end = MAX_LINE_BYTES;
-        while !text.is_char_boundary(end) {
-            end -= 1;
-        }
-        &text[..end]
-    } else {
-        text
-    };
-    let expanded = expand_tabs(text);
+    let expanded = expand_tabs(drawn_part(text));
     let runs = styled_runs(&expanded, spans, words, font, theme, word_background);
     (expanded.display.into(), runs)
+}
+
+/// How wide one column of the line numbers of `diff` is.
+pub fn gutter_width(diff: &TextDiff, theme: &Theme, window: &mut Window) -> Pixels {
+    number_width(diff, window, &gpui::font(theme.mono_font.clone()))
+}
+
+/// Where the text of `pane` starts across, in a comparison drawn in `bounds` in `mode`, with
+/// the strip of hunk controls when `controls`, its lines scrolled `scroll_x` sideways.
+pub fn text_left(
+    bounds: Bounds<Pixels>,
+    mode: DiffMode,
+    controls: bool,
+    pane: Pane,
+    gutter: Pixels,
+    scroll_x: Pixels,
+) -> Pixels {
+    let start = match mode {
+        DiffMode::SideBySide if pane.is_old() => bounds.origin.x + gutter,
+        DiffMode::SideBySide => {
+            bounds.origin.x + (bounds.size.width - DIVIDER_WIDTH) / 2. + DIVIDER_WIDTH + gutter
+        }
+        DiffMode::Unified if controls => bounds.origin.x + CONTROLS_WIDTH + gutter * 2.,
+        DiffMode::Unified => bounds.origin.x + gutter * 2.,
+    };
+    start + TEXT_PADDING - scroll_x
+}
+
+/// The start of `text` that is drawn: very long lines are cut.
+fn drawn_part(text: &str) -> &str {
+    if text.len() <= MAX_LINE_BYTES {
+        return text;
+    }
+    let mut end = MAX_LINE_BYTES;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
+/// The line `text` as drawn: its expanded form and its shape in `font`.
+fn shape(text: &str, font: &Font, window: &mut Window) -> (Expanded, gpui::ShapedLine) {
+    let expanded = expand_tabs(drawn_part(text));
+    let runs = [TextRun {
+        len: expanded.display.len(),
+        font: font.clone(),
+        color: gpui::black(),
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    }];
+    let shaped =
+        window
+            .text_system()
+            .shape_line(expanded.display.clone().into(), FONT_SIZE, &runs, None);
+    (expanded, shaped)
+}
+
+/// The byte of line `text` closest to `x` from where it starts.
+fn offset_at(text: &str, x: Pixels, font: &Font, window: &mut Window) -> usize {
+    if text.is_empty() || x <= px(0.) {
+        return 0;
+    }
+    let (expanded, shaped) = shape(text, font, window);
+    expanded.to_source(shaped.closest_index_for_x(x))
+}
+
+/// Paints the part `range` of line `text`, drawn at `origin`, as selected; with
+/// `line_break`, a space after the line shows its break is selected too.
+#[allow(clippy::too_many_arguments)]
+fn paint_selection(
+    text: &str,
+    range: Range<usize>,
+    line_break: bool,
+    origin: Point<Pixels>,
+    font: &Font,
+    theme: &Theme,
+    window: &mut Window,
+) {
+    let (expanded, shaped) = shape(text, font, window);
+    let start = shaped.x_for_index(expanded.to_display(range.start));
+    let mut end = shaped.x_for_index(expanded.to_display(range.end));
+    if line_break {
+        let font_id = window.text_system().resolve_font(font);
+        end += window
+            .text_system()
+            .advance(font_id, FONT_SIZE, ' ')
+            .expect("the code font has a space")
+            .width;
+    }
+    if end > start {
+        window.paint_quad(fill(
+            Bounds::from_corners(
+                point(origin.x + start, origin.y),
+                point(origin.x + end, origin.y + LINE_HEIGHT),
+            ),
+            theme.text_selection,
+        ));
+    }
 }
 
 /// The runs that color `expanded` by `spans`, with `words` on `word_background`.
@@ -328,12 +534,14 @@ fn paint_number(
         .expect("painting shaped text succeeds");
 }
 
-/// Paints one visible line of one side: background, number and colored text.
+/// Paints one visible line of one side: background, number, selected text and colored
+/// text.
 #[allow(clippy::too_many_arguments)]
 fn paint_line(
     side: &Side,
     line: u32,
     changed: Option<(Hsla, Hsla, Vec<Range<u32>>)>,
+    selected: Option<(Range<usize>, bool)>,
     area: Bounds<Pixels>,
     top: Pixels,
     gutter: Pixels,
@@ -373,14 +581,20 @@ fn paint_line(
         .map(Vec::as_slice)
         .unwrap_or(&[]);
     let (text, runs) = line_runs(side.line(line), spans, &words, font, theme, word_background);
+    let origin = point(area.origin.x + gutter + TEXT_PADDING - scroll_x, top);
     window.with_content_mask(Some(ContentMask { bounds: text_area }), |window| {
-        paint_text(
-            text,
-            &runs,
-            point(area.origin.x + gutter + TEXT_PADDING - scroll_x, top),
-            window,
-            cx,
-        );
+        if let Some((range, line_break)) = selected {
+            paint_selection(
+                side.line(line),
+                range,
+                line_break,
+                origin,
+                font,
+                theme,
+                window,
+            );
+        }
+        paint_text(text, &runs, origin, window, cx);
     });
 }
 
@@ -389,6 +603,7 @@ fn paint_fold(
     side: &Side,
     first_line: u32,
     len: u32,
+    selected: bool,
     area: Bounds<Pixels>,
     top: Pixels,
     font: &Font,
@@ -401,6 +616,9 @@ fn paint_fold(
         size(area.size.width, LINE_HEIGHT),
     );
     window.paint_quad(fill(row, theme.hover));
+    if selected {
+        window.paint_quad(fill(row, theme.text_selection));
+    }
     let mut label = fill_text(t().unchanged_lines, &[("count", &len)]);
     if let Some(header) = side
         .header(first_line + len.saturating_sub(1))
@@ -601,11 +819,13 @@ fn paint_checkbox(
     }
 }
 
-/// Draws the comparison into `bounds`; `hitboxes` unfold folded rows and run the controls.
+/// Draws the comparison into `bounds`; `hitboxes` unfold folded rows and run the controls,
+/// and the mouse selects text over `text_hitboxes`.
 pub fn paint(
     bounds: Bounds<Pixels>,
     input: PaintInput,
     hitboxes: Vec<(Hitbox, Target)>,
+    text_hitboxes: Vec<Hitbox>,
     window: &mut Window,
     cx: &mut App,
 ) {
@@ -674,6 +894,10 @@ pub fn paint(
             }
         });
     }
+    for hitbox in &text_hitboxes {
+        window.set_cursor_style(gpui::CursorStyle::IBeam, hitbox);
+    }
+    listen_for_selection(bounds, Rc::new(input.clone()), gutter, font.clone(), window);
     if hitboxes.is_empty() {
         return;
     }
@@ -703,6 +927,120 @@ pub fn paint(
     });
 }
 
+/// Lets the mouse select text: pressing places or stretches the selection, double and triple
+/// clicks take a word or a line, and while the button is down, moving stretches it, past
+/// the edges too.
+fn listen_for_selection(
+    bounds: Bounds<Pixels>,
+    input: Rc<PaintInput>,
+    gutter: Pixels,
+    font: Font,
+    window: &mut Window,
+) {
+    let font = Rc::new(font);
+    {
+        let input = input.clone();
+        let font = font.clone();
+        window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
+            if phase != DispatchPhase::Bubble
+                || event.button != MouseButton::Left
+                || !bounds.contains(&event.position)
+            {
+                return;
+            }
+            let Some((pane, place)) =
+                input.place_at(bounds, gutter, &font, event.position, None, window)
+            else {
+                return;
+            };
+            (input.on_select)(
+                SelectEvent::Press {
+                    pane,
+                    place,
+                    extend: event.modifiers.shift,
+                    clicks: event.click_count,
+                },
+                window,
+                cx,
+            );
+        });
+    }
+    let Some(pane) = input
+        .selection
+        .filter(|_| input.selecting)
+        .map(|selection| selection.pane)
+    else {
+        return;
+    };
+    {
+        let input = input.clone();
+        window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
+            if phase != DispatchPhase::Bubble || event.pressed_button != Some(MouseButton::Left) {
+                return;
+            }
+            let Some((_, place)) =
+                input.place_at(bounds, gutter, &font, event.position, Some(pane), window)
+            else {
+                return;
+            };
+            let overshoot = if event.position.y < bounds.top() {
+                event.position.y - bounds.top()
+            } else if event.position.y > bounds.bottom() {
+                event.position.y - bounds.bottom()
+            } else {
+                px(0.)
+            };
+            (input.on_select)(SelectEvent::Drag { place, overshoot }, window, cx);
+        });
+    }
+    window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
+        if phase == DispatchPhase::Bubble && event.button == MouseButton::Left {
+            (input.on_select)(SelectEvent::Release, window, cx);
+        }
+    });
+}
+
+/// The areas of text, where the mouse selects. Call while preparing to paint.
+pub fn text_hitboxes(
+    bounds: Bounds<Pixels>,
+    input: &PaintInput,
+    window: &mut Window,
+) -> Vec<Hitbox> {
+    let font = gpui::font(input.theme.mono_font.clone());
+    let gutter = number_width(&input.diff, window, &font);
+    let areas = match input.mode {
+        DiffMode::SideBySide => {
+            let pane_width = (bounds.size.width - DIVIDER_WIDTH) / 2.;
+            let width = (pane_width - gutter).max(px(0.));
+            vec![
+                Bounds::new(
+                    point(bounds.origin.x + gutter, bounds.origin.y),
+                    size(width, bounds.size.height),
+                ),
+                Bounds::new(
+                    point(
+                        bounds.origin.x + pane_width + DIVIDER_WIDTH + gutter,
+                        bounds.origin.y,
+                    ),
+                    size(width, bounds.size.height),
+                ),
+            ]
+        }
+        DiffMode::Unified => {
+            let area = input.unified_area(bounds);
+            let numbers = gutter * 2.;
+            vec![Bounds::new(
+                point(area.origin.x + numbers, area.origin.y),
+                size((area.size.width - numbers).max(px(0.)), area.size.height),
+            )]
+        }
+    };
+    areas
+        .into_iter()
+        .map(|area| window.insert_hitbox(area, HitboxBehavior::Normal))
+        .collect()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn paint_side_by_side(
     bounds: Bounds<Pixels>,
@@ -725,16 +1063,19 @@ fn paint_side_by_side(
     let height = bounds.size.height;
     let (left_top, right_top) = input.side_tops(height);
 
+    let rows = input.rows();
     for (old_side, area, top_px, side, total) in [
         (true, left, left_top, &diff.old, layout.old_rows),
         (false, right, right_top, &diff.new, layout.new_rows),
     ] {
+        let pane = if old_side { Pane::Old } else { Pane::New };
         let first = (top_px / LINE_HEIGHT).floor().max(0.) as u32;
         let last = (((top_px + height) / LINE_HEIGHT).ceil().max(0.) as u32).min(total);
         for row in first..last {
             let top = area.origin.y + LINE_HEIGHT * row as f32 - top_px;
             match layout.row_content(old_side, row) {
                 Some(RowContent::Line { line, changed }) => {
+                    let selected = input.selected(pane, row, side.line(line).len());
                     let changed = changed.map(|hunk| {
                         let (line_background, word_background) = if old_side {
                             (theme.diff_removed, theme.diff_removed_word)
@@ -751,6 +1092,7 @@ fn paint_side_by_side(
                         side,
                         line,
                         changed,
+                        selected,
                         area,
                         top,
                         gutter,
@@ -765,10 +1107,14 @@ fn paint_side_by_side(
                     let Segment::Fold { old, new, .. } = layout.segments[segment as usize] else {
                         continue;
                     };
+                    let selected = input
+                        .selected(pane, row, rows.text(pane, row).len())
+                        .is_some_and(|(range, line_break)| !range.is_empty() || line_break);
                     paint_fold(
                         side,
                         if old_side { old } else { new },
                         len,
+                        selected,
                         area,
                         top,
                         font,
@@ -915,8 +1261,11 @@ fn paint_unified(
     let first = (input.scroll.y / LINE_HEIGHT).floor().max(0.) as usize;
     let last = (((input.scroll.y + height) / LINE_HEIGHT).ceil() as usize).min(rows.len());
     let double_gutter = gutter * 2.;
+    let texts = input.rows();
     for (index, row) in rows.iter().enumerate().take(last).skip(first) {
         let top = bounds.origin.y + LINE_HEIGHT * index as f32 - input.scroll.y;
+        let row_text = texts.text(Pane::Unified, index as u32);
+        let selected = input.selected(Pane::Unified, index as u32, row_text.len());
         let row_bounds = Bounds::new(
             point(bounds.origin.x, top),
             size(bounds.size.width, LINE_HEIGHT),
@@ -949,7 +1298,11 @@ fn paint_unified(
                 let Segment::Fold { new, .. } = input.layout.segments[segment as usize] else {
                     continue;
                 };
-                paint_fold(&diff.new, new, len, bounds, top, font, theme, window, cx);
+                let selected =
+                    selected.is_some_and(|(range, line_break)| !range.is_empty() || line_break);
+                paint_fold(
+                    &diff.new, new, len, selected, bounds, top, font, theme, window, cx,
+                );
                 continue;
             }
         };
@@ -992,17 +1345,23 @@ fn paint_unified(
             .map(Vec::as_slice)
             .unwrap_or(&[]);
         let (text, runs) = line_runs(side.line(line), spans, &words, font, theme, word_background);
+        let origin = point(
+            bounds.origin.x + double_gutter + TEXT_PADDING - input.scroll.x,
+            top,
+        );
         window.with_content_mask(Some(ContentMask { bounds: text_area }), |window| {
-            paint_text(
-                text,
-                &runs,
-                point(
-                    bounds.origin.x + double_gutter + TEXT_PADDING - input.scroll.x,
-                    top,
-                ),
-                window,
-                cx,
-            );
+            if let Some((range, line_break)) = selected.clone() {
+                paint_selection(
+                    side.line(line),
+                    range,
+                    line_break,
+                    origin,
+                    font,
+                    theme,
+                    window,
+                );
+            }
+            paint_text(text, &runs, origin, window, cx);
         });
     }
 }
