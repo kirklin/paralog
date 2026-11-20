@@ -10,7 +10,11 @@ use crate::ActiveTheme;
 pub struct Modal {
     view: AnyView,
     _dismiss: Subscription,
+    kept: Vec<Subscription>,
 }
+
+/// The layer dialogs are drawn in; popups opened inside a dialog go above it.
+pub const MODAL_PRIORITY: usize = 3;
 
 impl Modal {
     pub fn open<V, T>(
@@ -39,7 +43,14 @@ impl Modal {
         Self {
             view: content.into(),
             _dismiss: dismiss,
+            kept: Vec::new(),
         }
+    }
+
+    /// Keeps `subscription`, such as one to the dialog's own events, while it is open.
+    pub fn keep(mut self, subscription: Subscription) -> Self {
+        self.kept.push(subscription);
+        self
     }
 
     /// The dialog shown, when it is a `T`.
@@ -64,7 +75,7 @@ impl Modal {
                 .occlude()
                 .child(self.view.clone()),
         )
-        .with_priority(3)
+        .with_priority(MODAL_PRIORITY)
         .into_any_element()
     }
 }

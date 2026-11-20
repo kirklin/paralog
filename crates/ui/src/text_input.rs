@@ -188,6 +188,11 @@ impl TextInput {
         self.multiline
     }
 
+    /// Whether the text shows as dots, for passwords.
+    pub fn is_masked(&self) -> bool {
+        self.masked
+    }
+
     pub fn text(&self) -> &SharedString {
         &self.text
     }

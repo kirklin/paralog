@@ -102,7 +102,16 @@ impl Popup {
         self.view.clone().downcast::<T>().ok()
     }
 
+    /// Draws the popup above layers up to `priority`, for popups opened inside dialogs.
+    pub fn render_above(&self, priority: usize) -> AnyElement {
+        self.render_with_priority(priority + 1)
+    }
+
     pub fn render(&self) -> AnyElement {
+        self.render_with_priority(1)
+    }
+
+    fn render_with_priority(&self, priority: usize) -> AnyElement {
         let placement = match self.placement {
             Placement::At(position) => anchored()
                 .position(position)
@@ -116,7 +125,7 @@ impl Popup {
                 .offset(point(px(0.), px(-4.))),
         };
         deferred(placement.child(self.view.clone()))
-            .with_priority(1)
+            .with_priority(priority)
             .into_any_element()
     }
 }
