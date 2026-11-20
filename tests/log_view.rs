@@ -1,6 +1,6 @@
 mod support;
 
-use gpui::{Modifiers, TestAppContext, VisualTestContext};
+use gpui::{Focusable, Modifiers, TestAppContext, VisualTestContext};
 use paralog::project::Project;
 use paralog::workspace::Workspace;
 use support::Fixture;
@@ -10,13 +10,16 @@ fn open<'a>(
     cx: &'a mut TestAppContext,
 ) -> (gpui::Entity<Workspace>, &'a mut VisualTestContext) {
     cx.update(paralog::init);
+    paralog::i18n::set_locale(paralog::i18n::Locale::ZhCn);
     let project = cx
         .update(|cx| Project::open(fixture.path(), cx))
         .expect("the fixture opens");
     let (workspace, cx) = cx.add_window_view(|window, cx| Workspace::new(project, window, cx));
     for _ in 0..200 {
         cx.run_until_parked();
-        if workspace.read_with(cx, |workspace, cx| workspace.log().read(cx).snapshot().is_some()) {
+        if workspace.read_with(cx, |workspace, cx| {
+            workspace.log().read(cx).snapshot().is_some()
+        }) {
             break;
         }
         std::thread::sleep(std::time::Duration::from_millis(5));
@@ -24,7 +27,10 @@ fn open<'a>(
     (workspace, cx)
 }
 
-fn selected_subjects(workspace: &gpui::Entity<Workspace>, cx: &mut VisualTestContext) -> Vec<String> {
+fn selected_subjects(
+    workspace: &gpui::Entity<Workspace>,
+    cx: &mut VisualTestContext,
+) -> Vec<String> {
     workspace.read_with(cx, |workspace, cx| {
         let log = workspace.log().read(cx);
         let snapshot = log.snapshot().expect("the history is loaded").clone();
@@ -73,6 +79,54 @@ fn selects_head_first_and_moves_with_the_keyboard(cx: &mut TestAppContext) {
     assert_eq!(
         selected_subjects(&workspace, cx),
         ["fix(trim): drop the blank line left by the readme cleanup"]
+    );
+}
+
+#[gpui::test]
+fn branch_tree_navigates_to_branches_and_narrows_to_the_search(cx: &mut TestAppContext) {
+    let fixture = Fixture::project();
+    let (workspace, cx) = open(&fixture, cx);
+    let branches = workspace.read_with(cx, |workspace, cx| {
+        workspace.log().read(cx).branches().clone()
+    });
+    let labels = branches.read_with(cx, |branches, _| branches.row_labels());
+    let labels: Vec<&str> = labels.iter().map(|label| label.as_ref()).collect();
+    assert_eq!(
+        labels,
+        [
+            "HEAD（当前分支）",
+            "本地",
+            "main",
+            "feat",
+            "login",
+            "wechat",
+            "远程",
+            "origin",
+            "feat",
+            "login",
+            "main",
+            "标签"
+        ]
+    );
+
+    let wechat = labels.iter().position(|label| *label == "wechat").unwrap();
+    let bounds = cx
+        .debug_bounds(Box::leak(format!("branch-row-{wechat}").into_boxed_str()))
+        .expect("the branch row is on screen");
+    cx.simulate_click(bounds.center(), Modifiers::none());
+    assert_eq!(
+        selected_subjects(&workspace, cx),
+        ["fix(wechat): 签名校验失败时返回明确的错误"]
+    );
+
+    let search = branches.read_with(cx, |branches, _| branches.search().clone());
+    cx.update(|window, cx| window.focus(&search.read(cx).focus_handle(cx), cx));
+    cx.simulate_input("LOG");
+    let labels = branches.read_with(cx, |branches, _| branches.row_labels());
+    let labels: Vec<&str> = labels.iter().map(|label| label.as_ref()).collect();
+    assert_eq!(
+        labels,
+        ["本地", "feat", "login", "远程", "origin", "feat", "login"]
     );
 }
 

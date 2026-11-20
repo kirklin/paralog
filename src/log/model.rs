@@ -45,6 +45,10 @@ pub struct LogData {
     pub mainline: Vec<bool>,
     /// The node HEAD points at, per repository.
     pub heads: Vec<Option<u32>>,
+    /// Per repository, the node of each store index in the graph.
+    node_index: Vec<FxHashMap<u32, u32>>,
+    /// Commits ahead of and behind the upstream, per repository and local branch name.
+    pub tracking: FxHashMap<(usize, String), (u32, u32)>,
 }
 
 impl LogData {
@@ -55,6 +59,8 @@ impl LogData {
         let mut labels: FxHashMap<u32, SmallVec<[RefLabel; 2]>> = FxHashMap::default();
         let mut primary_tips = Vec::new();
         let mut heads = Vec::with_capacity(repos.len());
+        let mut node_index = Vec::with_capacity(repos.len());
+        let mut upstream_pairs = Vec::new();
 
         for (repo_index, state) in repos.iter().enumerate() {
             let offset = nodes.len() as u32;
@@ -128,17 +134,41 @@ impl LogData {
                     .or_else(|| refs.remote_branch(&default).map(|branch| branch.target));
                 primary_tips.extend(target.and_then(|target| node_of(&target)));
             }
+            for branch in &refs.branches {
+                let upstream = branch
+                    .upstream
+                    .as_deref()
+                    .and_then(|upstream| refs.remote_branch(upstream));
+                if let (Some(local), Some(remote)) = (
+                    node_of(&branch.target),
+                    upstream.and_then(|upstream| node_of(&upstream.target)),
+                ) {
+                    upstream_pairs.push((repo_index, branch.name.clone(), local, remote));
+                }
+            }
 
             histories.push(RepoHistory {
                 name: state.repo.name().to_owned().into(),
                 store: state.store.clone(),
                 refs: state.refs.clone(),
             });
+            node_index.push(node_of_index);
         }
         for list in labels.values_mut() {
             list.sort_by(|a, b| (!a.current, a.kind, &a.name).cmp(&(!b.current, b.kind, &b.name)));
         }
         let mainline = dag.first_parent_chains(&primary_tips);
+        let tracking = if upstream_pairs.is_empty() {
+            FxHashMap::default()
+        } else {
+            let rank = graph::ranks(&graph::sort(&dag, SortMode::Standard));
+            upstream_pairs
+                .into_iter()
+                .map(|(repo, name, local, remote)| {
+                    ((repo, name), dag.ahead_behind(&rank, local, remote))
+                })
+                .collect()
+        };
         Self {
             repos: histories,
             nodes,
@@ -146,12 +176,20 @@ impl LogData {
             labels,
             mainline,
             heads,
+            node_index,
+            tracking,
         }
     }
 
     pub fn commit(&self, node: u32) -> (usize, CommitRow<'_>) {
         let (repo, index) = self.nodes[node as usize];
         (repo as usize, self.repos[repo as usize].store.row(index))
+    }
+
+    /// The node of commit `id` in repository `repo`.
+    pub fn node_of(&self, repo: usize, id: &vcs::ObjectId) -> Option<u32> {
+        let index = self.repos.get(repo)?.store.index_of(id)?;
+        self.node_index[repo].get(&index).copied()
     }
 }
 
@@ -176,6 +214,8 @@ pub struct LogSnapshot {
     pub layout: Layout,
     /// When the graph is a filtered one, the node of `data` behind each of its nodes.
     filtered: Option<Vec<u32>>,
+    /// The reverse of `filtered`: for each node of `data`, its node in the filtered graph.
+    filtered_index: Option<Vec<u32>>,
 }
 
 impl LogSnapshot {
@@ -202,6 +242,7 @@ impl LogSnapshot {
                     data,
                     layout,
                     filtered: None,
+                    filtered_index: None,
                 }
             }
             Some(keep) => {
@@ -212,10 +253,15 @@ impl LogSnapshot {
                     .collect();
                 let order = graph::sort(&dag, options.sort);
                 let layout = graph::layout(&dag, order, &mainline, layout_options, LANE_COLORS);
+                let mut index = vec![u32::MAX; data.nodes.len()];
+                for (position, node) in kept.iter().enumerate() {
+                    index[*node as usize] = position as u32;
+                }
                 Self {
                     data,
                     layout,
                     filtered: Some(kept),
+                    filtered_index: Some(index),
                 }
             }
         }
@@ -252,23 +298,23 @@ impl LogSnapshot {
 
     /// The row showing node `node` of [`LogData`].
     pub fn row_of_node(&self, node: u32) -> Option<usize> {
-        match &self.filtered {
-            Some(kept) => kept
-                .iter()
-                .position(|kept| *kept == node)
-                .and_then(|position| self.layout.row_of(position as u32)),
+        match &self.filtered_index {
+            Some(index) => index
+                .get(node as usize)
+                .copied()
+                .filter(|position| *position != u32::MAX)
+                .and_then(|position| self.layout.row_of(position)),
             None => self.layout.row_of(node),
         }
     }
 
     /// The row showing commit `id` of repository `repo`.
     pub fn row_of_commit(&self, repo: usize, id: &vcs::ObjectId) -> Option<usize> {
-        let index = self.data.repos.get(repo)?.store.index_of(id)?;
-        let node = self
-            .data
-            .nodes
-            .iter()
-            .position(|entry| *entry == (repo as u16, index))? as u32;
-        self.row_of_node(node)
+        self.row_of_node(self.data.node_of(repo, id)?)
+    }
+
+    /// Whether the graph only shows the commits that passed a filter.
+    pub fn is_filtered(&self) -> bool {
+        self.filtered.is_some()
     }
 }

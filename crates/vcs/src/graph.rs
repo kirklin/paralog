@@ -151,6 +151,66 @@ impl Dag {
         }
         (dag, kept)
     }
+
+    /// How many commits `a` has that `b` lacks, and how many `b` has that `a` lacks.
+    /// `rank` is a topological order position of every node (children before parents);
+    /// the walk stops as soon as only shared history is left.
+    pub fn ahead_behind(&self, rank: &[u32], a: u32, b: u32) -> (u32, u32) {
+        const A: u8 = 1;
+        const B: u8 = 2;
+        let mut flags: rustc_hash::FxHashMap<u32, u8> = rustc_hash::FxHashMap::default();
+        let mut queue: BinaryHeap<Reverse<(u32, u32)>> = BinaryHeap::new();
+        let mut unshared = 0usize;
+        for (node, flag) in [(a, A), (b, B)] {
+            let entry = flags.entry(node).or_insert(0);
+            if *entry == 0 {
+                queue.push(Reverse((rank[node as usize], node)));
+                unshared += 1;
+            }
+            *entry |= flag;
+        }
+        if a == b {
+            return (0, 0);
+        }
+        let (mut ahead, mut behind) = (0u32, 0u32);
+        while unshared > 0 {
+            let Some(Reverse((_, node))) = queue.pop() else {
+                break;
+            };
+            let flag = flags[&node];
+            if flag != A | B {
+                unshared -= 1;
+            }
+            match flag {
+                A => ahead += 1,
+                B => behind += 1,
+                _ => {}
+            }
+            for &parent in self.parents(node) {
+                let entry = flags.entry(parent).or_insert(0);
+                let old = *entry;
+                *entry |= flag;
+                if old == 0 {
+                    queue.push(Reverse((rank[parent as usize], parent)));
+                    if *entry != A | B {
+                        unshared += 1;
+                    }
+                } else if old != A | B && *entry == A | B {
+                    unshared -= 1;
+                }
+            }
+        }
+        (ahead, behind)
+    }
+}
+
+/// Position of every node in `order`, for walks that need children before parents.
+pub fn ranks(order: &[u32]) -> Vec<u32> {
+    let mut rank = vec![0u32; order.len()];
+    for (position, &node) in order.iter().enumerate() {
+        rank[node as usize] = position as u32;
+    }
+    rank
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -719,6 +779,27 @@ mod tests {
         assert_eq!(simple.parents(new_of(2)), &[new_of(4)]);
         assert!(simple.parents(new_of(4)).is_empty());
         assert_topological(&simple, &sort(&simple, SortMode::Standard));
+    }
+
+    #[test]
+    fn counts_commits_ahead_and_behind() {
+        let dag = merge_graph();
+        let rank = ranks(&sort(&dag, SortMode::Standard));
+        assert_eq!(dag.ahead_behind(&rank, 1, 3), (1, 1));
+        assert_eq!(dag.ahead_behind(&rank, 0, 2), (3, 0));
+        assert_eq!(dag.ahead_behind(&rank, 2, 0), (0, 3));
+        assert_eq!(dag.ahead_behind(&rank, 4, 4), (0, 0));
+
+        // A long shared history below a short divergence is not walked to the end.
+        let mut long = Dag::with_capacity(1003);
+        long.push(10_000, 0, [2]);
+        long.push(10_001, 1, [2]);
+        for index in 2..1002u32 {
+            long.push(10_000 - index as i64, index, [index + 1]);
+        }
+        long.push(0, 1002, []);
+        let rank = ranks(&sort(&long, SortMode::Standard));
+        assert_eq!(long.ahead_behind(&rank, 0, 1), (1, 1));
     }
 
     #[test]

@@ -11,6 +11,7 @@ use rustc_hash::FxHashSet;
 use ui::{ActiveTheme, Icon, IconName, Pill, Theme};
 use vcs::ObjectId;
 
+use super::branches::{BranchesEvent, BranchesPanel};
 use super::graph::{NodeStyle, graph_width, paint_row};
 use super::model::{LogData, LogOptions, LogSnapshot, RefKind, RefLabel};
 use crate::format::relative_time;
@@ -18,6 +19,8 @@ use crate::i18n::{fill, t};
 use crate::project::{Project, ProjectEvent};
 
 pub const ROW_HEIGHT: Pixels = px(24.);
+const BRANCHES_WIDTH: Pixels = px(240.);
+const MIN_PANEL_WIDTH: Pixels = px(160.);
 const AUTHOR_WIDTH: Pixels = px(132.);
 const DATE_WIDTH: Pixels = px(156.);
 const MAX_LABELS: usize = 2;
@@ -32,6 +35,9 @@ pub struct CommitKey {
 /// The history of the project as a list of commits with their graph.
 pub struct LogView {
     project: Entity<Project>,
+    branches: Entity<BranchesPanel>,
+    branches_width: Pixels,
+    resize_from: Pixels,
     data: Option<Arc<LogData>>,
     snapshot: Option<Arc<LogSnapshot>>,
     options: LogOptions,
@@ -55,13 +61,38 @@ impl Focusable for LogView {
 
 impl LogView {
     pub fn new(project: Entity<Project>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let subscriptions = vec![cx.subscribe_in(&project, window, |this, _, event, _, cx| {
-            if *event == ProjectEvent::HistoryChanged {
-                this.rebuild_data(cx);
-            }
-        })];
+        let branches = cx.new(|cx| BranchesPanel::new(window, cx));
+        let subscriptions = vec![
+            cx.subscribe_in(&project, window, |this, _, event, _, cx| {
+                if *event == ProjectEvent::HistoryChanged {
+                    this.rebuild_data(cx);
+                }
+            }),
+            cx.subscribe(
+                &branches,
+                |this, _, event: &BranchesEvent, cx| match event {
+                    BranchesEvent::Navigate(targets) => {
+                        let row = targets
+                            .iter()
+                            .filter_map(|target| {
+                                this.row_of(&CommitKey {
+                                    repo: target.repo,
+                                    id: target.id,
+                                })
+                            })
+                            .min();
+                        if let Some(row) = row {
+                            this.reveal_row(row, cx);
+                        }
+                    }
+                },
+            ),
+        ];
         let mut view = Self {
             project,
+            branches,
+            branches_width: BRANCHES_WIDTH,
+            resize_from: BRANCHES_WIDTH,
             data: None,
             snapshot: None,
             options: LogOptions::default(),
@@ -90,6 +121,10 @@ impl LogView {
         &self.selected
     }
 
+    pub fn branches(&self) -> &Entity<BranchesPanel> {
+        &self.branches
+    }
+
     /// Reads the project's repositories into one graph, off the main thread.
     fn rebuild_data(&mut self, cx: &mut Context<Self>) {
         let repos = self.project.read(cx).repos().to_vec();
@@ -102,6 +137,8 @@ impl LogView {
         self.building = Some(cx.spawn(async move |this, cx| {
             let (data, snapshot) = build.await;
             this.update(cx, |this, cx| {
+                this.branches
+                    .update(cx, |branches, cx| branches.set_data(&data, cx));
                 this.data = Some(data);
                 this.set_snapshot(Arc::new(snapshot), cx);
             })
@@ -419,6 +456,41 @@ fn render_labels(labels: &[RefLabel], theme: &Theme) -> Vec<AnyElement> {
     elements
 }
 
+impl LogView {
+    fn render_branches(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let border = cx.theme().border;
+        let view = cx.entity();
+        let resize_view = view.clone();
+        let handle = ui::splitter(
+            "branches-splitter",
+            gpui::Axis::Horizontal,
+            window,
+            cx,
+            move |_, cx| view.update(cx, |this, _| this.resize_from = this.branches_width),
+            move |delta, _, cx| {
+                resize_view.update(cx, |this, cx| {
+                    this.branches_width =
+                        (this.resize_from + delta).clamp(MIN_PANEL_WIDTH, px(480.));
+                    cx.notify();
+                })
+            },
+        );
+        div()
+            .relative()
+            .flex_none()
+            .w(self.branches_width)
+            .h_full()
+            .border_r_1()
+            .border_color(border)
+            .child(self.branches.clone())
+            .child(div().absolute().top_0().right_0().h_full().child(handle))
+    }
+}
+
 impl Render for LogView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
@@ -428,7 +500,8 @@ impl Render for LogView {
         let status = self.render_status(cx);
         let scroll_handle = self.scroll.0.borrow().base_handle.clone();
         let scrollbar = ui::vertical_scrollbar("log-scrollbar", &scroll_handle, window, cx);
-        div()
+        let branches = self.render_branches(window, cx);
+        let table = div()
             .key_context(context)
             .track_focus(&self.focus_handle)
             .on_action(
@@ -455,11 +528,11 @@ impl Render for LogView {
                 let page = this.page_rows();
                 this.move_cursor(-page, false, cx)
             }))
-            .size_full()
+            .flex_1()
+            .min_w_0()
+            .h_full()
             .flex()
             .flex_col()
-            .text_size(px(13.))
-            .bg(theme.panel)
             .child(match status {
                 Some(status) => status,
                 None => div()
@@ -473,6 +546,13 @@ impl Render for LogView {
                     )
                     .child(scrollbar)
                     .into_any_element(),
-            })
+            });
+        div()
+            .size_full()
+            .flex()
+            .text_size(px(13.))
+            .text_color(theme.text)
+            .child(branches)
+            .child(table)
     }
 }
