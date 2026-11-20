@@ -1,3 +1,4 @@
+pub mod console;
 pub mod diff;
 pub mod file_icon;
 pub mod format;

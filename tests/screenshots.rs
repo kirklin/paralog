@@ -8,7 +8,7 @@ use gpui::{AppContext as _, HeadlessAppContext, WindowHandle, px, size};
 use paralog::i18n::{Locale, set_locale};
 use paralog::log::view::FilterKind;
 use paralog::project::Project;
-use paralog::workspace::Workspace;
+use paralog::workspace::{Tab, Workspace};
 use support::Fixture;
 use ui::ThemeMode;
 
@@ -228,6 +228,83 @@ fn main() {
                     .is_ok_and(|workspace| !workspace.log().read(cx).is_filtering())
             });
             harness.capture(window, &format!("filter-{}", variant.suffix));
+            harness.close(window);
+        }
+    }
+    if wanted("console") {
+        for variant in &VARIANTS[..2] {
+            // The operations change the repository, so each round gets its own.
+            let fixture = Fixture::project();
+            let window = harness.open(fixture.path(), variant);
+            let project = harness
+                .cx
+                .update(|cx| window.read(cx).map(|workspace| workspace.project().clone()))
+                .expect("the window is open");
+            harness.cx.update(|cx| {
+                project.update(cx, |project, cx| {
+                    project.run_operation(
+                        "删除分支",
+                        |context| {
+                            context.git(0, |git| git.args(["branch", "-d", "feat/wechat"]))?;
+                            Ok(None)
+                        },
+                        cx,
+                    );
+                    project.run_operation(
+                        "合并",
+                        |context| {
+                            context.git(0, |git| {
+                                git.args([
+                                    "merge",
+                                    "--no-ff",
+                                    "feat/wechat",
+                                    "-m",
+                                    "Merge branch 'feat/wechat'",
+                                ])
+                            })?;
+                            Ok(Some("已将 feat/wechat 合并到 main".to_owned()))
+                        },
+                        cx,
+                    );
+                    project.run_operation(
+                        "新建标记",
+                        |context| {
+                            context.git(0, |git| {
+                                git.args([
+                                    "tag",
+                                    "-a",
+                                    "v0.3.0",
+                                    "-m",
+                                    "v0.3.0: payments move to one service on stripe 23, the trace \
+                                     view ships with the new palette, wechat pay callbacks verify \
+                                     their signatures and the config errors exit with a code",
+                                ])
+                            })?;
+                            Ok(Some("已新建标记 v0.3.0".to_owned()))
+                        },
+                        cx,
+                    );
+                })
+            });
+            harness.capture(window, "scratch");
+            harness.capture(window, &format!("operation-running-{}", variant.suffix));
+            harness.settle(Duration::from_secs(30), |cx| {
+                let project = project.read(cx);
+                project.running().is_none() && project.loading().is_none()
+            });
+            harness.capture(window, "scratch");
+            harness.capture(window, &format!("operation-notices-{}", variant.suffix));
+            harness
+                .cx
+                .update(|cx| {
+                    window.update(cx, |workspace, window, cx| {
+                        workspace.activate(Tab::Console, window, cx)
+                    })
+                })
+                .expect("the window is open");
+            harness.cx.run_until_parked();
+            harness.capture(window, "scratch");
+            harness.capture(window, &format!("console-{}", variant.suffix));
             harness.close(window);
         }
     }

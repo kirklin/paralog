@@ -12,6 +12,7 @@ mod scrollbar;
 mod splitter;
 mod text_input;
 mod theme;
+mod toast;
 mod tooltip;
 
 use std::borrow::Cow;
@@ -32,6 +33,7 @@ pub use scrollbar::*;
 pub use splitter::*;
 pub use text_input::*;
 pub use theme::*;
+pub use toast::*;
 pub use tooltip::*;
 
 /// Loads the icon font, installs the light palette and binds the keys the components

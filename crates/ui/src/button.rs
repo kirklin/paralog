@@ -242,9 +242,11 @@ impl RenderOnce for Button {
             .clone()
             .map(|text| (text, self.shortcut.clone()));
         let disabled = self.disabled;
+        let selector = self.id.clone();
 
         div()
             .id(self.id)
+            .debug_selector(move || format!("button-{selector}"))
             .flex()
             .flex_none()
             .items_center()

@@ -1,25 +1,31 @@
 use std::path::Path;
+use std::time::Duration;
 
 use anyhow::Result;
 use gpui::{
-    AnyElement, App, AppContext as _, Bounds, Context, Entity, FocusHandle, Focusable, FontWeight,
-    IntoElement, Render, SharedString, Subscription, TitlebarOptions, Window, WindowBounds,
-    WindowHandle, WindowOptions, div, point, prelude::*, px, size,
+    Animation, AnimationExt as _, AnyElement, App, AppContext as _, Bounds, Context, Entity,
+    FocusHandle, Focusable, FontWeight, IntoElement, Render, SharedString, Subscription,
+    TitlebarOptions, Window, WindowBounds, WindowHandle, WindowOptions, div, point, prelude::*,
+    pulsating_between, px, size,
 };
-use ui::{ActiveTheme, Appearance, Button, Icon, IconName, ThemeMode};
+use ui::{
+    ActiveTheme, Appearance, Button, Icon, IconName, ThemeMode, ToastAction, ToastKind, Toasts,
+};
 
+use crate::console::ConsoleView;
 use crate::diff::view::{DiffViewEvent, title_of};
 use crate::diff::{DiffRequest, DiffView};
 use crate::i18n::{fill, t};
 use crate::log::LogView;
 use crate::log::view::LogViewEvent;
-use crate::project::Project;
+use crate::project::{Project, ProjectEvent};
 
 pub const TITLE_BAR_HEIGHT: gpui::Pixels = px(40.);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tab {
     Log,
+    Console,
     /// Comparison number `n` of the open ones.
     Diff(usize),
 }
@@ -35,7 +41,9 @@ struct DiffTab {
 pub struct Workspace {
     project: Entity<Project>,
     log: Entity<LogView>,
+    console: Entity<ConsoleView>,
     diffs: Vec<DiffTab>,
+    toasts: Entity<Toasts>,
     active_tab: Tab,
     theme_mode: ThemeMode,
     focus_handle: FocusHandle,
@@ -51,12 +59,19 @@ impl Focusable for Workspace {
 impl Workspace {
     pub fn new(project: Entity<Project>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let log = cx.new(|cx| LogView::new(project.clone(), window, cx));
+        let console = cx.new(|cx| ConsoleView::new(project.clone(), cx));
+        let toasts = cx.new(|_| Toasts::new());
         let subscriptions =
             vec![
                 cx.observe_window_appearance(window, |this, window, cx| {
                     this.apply_appearance(window, cx)
                 }),
                 cx.observe(&project, |_, _, cx| cx.notify()),
+                cx.subscribe(&project, |this, _, event: &ProjectEvent, cx| {
+                    if let ProjectEvent::OperationFinished { title, result } = event {
+                        this.report(title, result, cx);
+                    }
+                }),
                 cx.subscribe_in(&log, window, |this, _, event: &LogViewEvent, window, cx| {
                     match event {
                         LogViewEvent::OpenDiff { requests, index } => {
@@ -68,7 +83,9 @@ impl Workspace {
         let mut workspace = Self {
             project,
             log,
+            console,
             diffs: Vec::new(),
+            toasts,
             active_tab: Tab::Log,
             theme_mode: ThemeMode::System,
             focus_handle: cx.focus_handle(),
@@ -87,6 +104,14 @@ impl Workspace {
         &self.log
     }
 
+    pub fn console(&self) -> &Entity<ConsoleView> {
+        &self.console
+    }
+
+    pub fn toasts(&self) -> &Entity<Toasts> {
+        &self.toasts
+    }
+
     pub fn active_tab(&self) -> Tab {
         self.active_tab
     }
@@ -95,7 +120,45 @@ impl Workspace {
     pub fn active_diff(&self) -> Option<&Entity<DiffView>> {
         match self.active_tab {
             Tab::Diff(index) => self.diffs.get(index).map(|tab| &tab.view),
-            Tab::Log => None,
+            Tab::Log | Tab::Console => None,
+        }
+    }
+
+    /// Tells the user how an operation ended: a notice for what it reports and for every
+    /// failure, with a way to the console where the commands and their output are.
+    fn report(
+        &mut self,
+        title: &SharedString,
+        result: &Result<Option<String>, String>,
+        cx: &mut Context<Self>,
+    ) {
+        match result {
+            Ok(None) => {}
+            Ok(Some(message)) => {
+                let message = message.clone();
+                self.toasts.update(cx, |toasts, cx| {
+                    toasts.show(ToastKind::Success, message, None, Vec::new(), cx)
+                });
+            }
+            Err(error) => {
+                let workspace = cx.entity().downgrade();
+                let show_console = ToastAction::new(t().show_details, move |window, cx| {
+                    workspace
+                        .update(cx, |this, cx| this.activate(Tab::Console, window, cx))
+                        .ok();
+                });
+                let title = fill(t().operation_failed, &[("title", title)]);
+                let detail = SharedString::from(error.clone());
+                self.toasts.update(cx, |toasts, cx| {
+                    toasts.show(
+                        ToastKind::Error,
+                        title,
+                        Some(detail),
+                        vec![show_console],
+                        cx,
+                    )
+                });
+            }
         }
     }
 
@@ -163,6 +226,7 @@ impl Workspace {
         self.active_tab = tab;
         match tab {
             Tab::Log => window.focus(&self.log.focus_handle(cx), cx),
+            Tab::Console => window.focus(&self.console.focus_handle(cx), cx),
             Tab::Diff(index) => {
                 if let Some(diff) = self.diffs.get(index) {
                     window.focus(&diff.view.focus_handle(cx), cx);
@@ -206,6 +270,8 @@ impl Workspace {
             many => fill(t().repository_count, &[("count", &many.len())]).into(),
         };
         let loading = project.loading();
+        let running = project.running().cloned();
+        let waiting = project.waiting();
         let project_for_refresh = self.project.clone();
         div()
             .id("title-bar")
@@ -232,6 +298,39 @@ impl Workspace {
                     .child(branch),
             )
             .child(div().flex_1())
+            .when_some(running, |this, title| {
+                this.child(
+                    div()
+                        .id("running-operation")
+                        .debug_selector(|| "running-operation".to_owned())
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .text_size(px(12.))
+                        .text_color(theme.text_secondary)
+                        .child(
+                            div()
+                                .size(px(7.))
+                                .rounded_full()
+                                .bg(theme.brand)
+                                .with_animation(
+                                    "running-pulse",
+                                    Animation::new(Duration::from_millis(1400))
+                                        .repeat()
+                                        .with_easing(pulsating_between(0.3, 1.)),
+                                    |dot, delta| dot.opacity(delta),
+                                ),
+                        )
+                        .child(fill(t().operation_running, &[("title", &title)]))
+                        .when(waiting > 0, |this| {
+                            this.child(
+                                div()
+                                    .text_color(theme.text_muted)
+                                    .child(fill(t().operations_waiting, &[("count", &waiting)])),
+                            )
+                        }),
+                )
+            })
             .when_some(loading, |this, count| {
                 this.child(div().text_size(px(12.)).text_color(theme.text_muted).child(
                     if count > 0 {
@@ -263,6 +362,15 @@ impl Workspace {
                 .label(t().tab_log)
                 .selected(self.active_tab == Tab::Log)
                 .on_click(cx.listener(|this, _, window, cx| this.activate(Tab::Log, window, cx)))
+                .into_any_element(),
+            Button::new("tab-console")
+                .ghost()
+                .small()
+                .label(t().tab_console)
+                .selected(self.active_tab == Tab::Console)
+                .on_click(
+                    cx.listener(|this, _, window, cx| this.activate(Tab::Console, window, cx)),
+                )
                 .into_any_element(),
         ];
         for (index, tab) in self.diffs.iter().enumerate() {
@@ -330,6 +438,7 @@ impl Render for Workspace {
         let tabs = self.render_tabs(cx);
         let content: AnyElement = match self.active_tab {
             Tab::Log => self.log.clone().into_any_element(),
+            Tab::Console => self.console.clone().into_any_element(),
             Tab::Diff(index) => match self.diffs.get(index) {
                 Some(tab) => tab.view.clone().into_any_element(),
                 None => self.log.clone().into_any_element(),
@@ -338,6 +447,7 @@ impl Render for Workspace {
         div()
             .id("workspace")
             .track_focus(&self.focus_handle)
+            .relative()
             .size_full()
             .flex()
             .flex_col()
@@ -361,6 +471,7 @@ impl Render for Workspace {
                         .child(div().flex_1().min_h_0().child(content)),
                 ),
             )
+            .child(self.toasts.clone())
     }
 }
 

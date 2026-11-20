@@ -160,7 +160,10 @@ impl Fixture {
         };
         fixture.git(&["init", "-q", "-b", "main"]);
         fixture.git(&["config", "commit.gpgsign", "false"]);
+        fixture.git(&["config", "tag.gpgsign", "false"]);
         fixture.git(&["config", "core.autocrlf", "false"]);
+        fixture.git(&["config", "user.name", AUTHORS[0].0]);
+        fixture.git(&["config", "user.email", AUTHORS[0].1]);
         fixture
     }
 
@@ -316,4 +319,40 @@ impl Fixture {
         repo.git(&["branch", "--set-upstream-to=origin/main", "main"]);
         repo
     }
+}
+
+/// Runs tasks until `done` holds. Reading history also uses threads of its own, so this
+/// waits a little between rounds.
+pub fn wait(cx: &mut gpui::VisualTestContext, done: impl Fn(&mut gpui::VisualTestContext) -> bool) {
+    for _ in 0..400 {
+        cx.run_until_parked();
+        if done(cx) {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    panic!("the view never got there");
+}
+
+/// Opens `fixture` in a window with Chinese text and waits for its history.
+pub fn open_workspace<'a>(
+    fixture: &Fixture,
+    cx: &'a mut gpui::TestAppContext,
+) -> (
+    gpui::Entity<paralog::workspace::Workspace>,
+    &'a mut gpui::VisualTestContext,
+) {
+    cx.update(paralog::init);
+    paralog::i18n::set_locale(paralog::i18n::Locale::ZhCn);
+    let project = cx
+        .update(|cx| paralog::project::Project::open(fixture.path(), cx))
+        .expect("the fixture opens");
+    let (workspace, cx) =
+        cx.add_window_view(|window, cx| paralog::workspace::Workspace::new(project, window, cx));
+    wait(cx, |cx| {
+        workspace.read_with(cx, |workspace, cx| {
+            workspace.log().read(cx).snapshot().is_some()
+        })
+    });
+    (workspace, cx)
 }

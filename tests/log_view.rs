@@ -1,31 +1,8 @@
 mod support;
 
 use gpui::{Focusable, Modifiers, TestAppContext, VisualTestContext};
-use paralog::project::Project;
 use paralog::workspace::Workspace;
-use support::Fixture;
-
-fn open<'a>(
-    fixture: &Fixture,
-    cx: &'a mut TestAppContext,
-) -> (gpui::Entity<Workspace>, &'a mut VisualTestContext) {
-    cx.update(paralog::init);
-    paralog::i18n::set_locale(paralog::i18n::Locale::ZhCn);
-    let project = cx
-        .update(|cx| Project::open(fixture.path(), cx))
-        .expect("the fixture opens");
-    let (workspace, cx) = cx.add_window_view(|window, cx| Workspace::new(project, window, cx));
-    for _ in 0..200 {
-        cx.run_until_parked();
-        if workspace.read_with(cx, |workspace, cx| {
-            workspace.log().read(cx).snapshot().is_some()
-        }) {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(5));
-    }
-    (workspace, cx)
-}
+use support::{Fixture, open_workspace as open};
 
 fn selected_subjects(
     workspace: &gpui::Entity<Workspace>,

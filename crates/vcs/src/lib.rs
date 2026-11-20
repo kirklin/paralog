@@ -1,4 +1,5 @@
 pub mod changes;
+pub mod command;
 pub mod content;
 pub mod diff;
 pub mod graph;

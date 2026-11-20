@@ -2,34 +2,14 @@ mod support;
 
 use gpui::{TestAppContext, VisualTestContext};
 use paralog::diff::paint::DiffMode;
-use paralog::project::Project;
 use paralog::workspace::Workspace;
-use support::{Fixture, GO_SERVICE_PATH};
-
-fn wait(cx: &mut VisualTestContext, done: impl Fn(&mut VisualTestContext) -> bool) {
-    for _ in 0..400 {
-        cx.run_until_parked();
-        if done(cx) {
-            return;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(5));
-    }
-    panic!("the view never got there");
-}
+use support::{Fixture, GO_SERVICE_PATH, open_workspace, wait};
 
 fn open_go_service_diff<'a>(
     fixture: &Fixture,
     cx: &'a mut TestAppContext,
 ) -> (gpui::Entity<Workspace>, &'a mut VisualTestContext) {
-    cx.update(paralog::init);
-    paralog::i18n::set_locale(paralog::i18n::Locale::ZhCn);
-    let project = cx.update(|cx| Project::open(fixture.path(), cx)).unwrap();
-    let (workspace, cx) = cx.add_window_view(|window, cx| Workspace::new(project, window, cx));
-    wait(cx, |cx| {
-        workspace.read_with(cx, |workspace, cx| {
-            workspace.log().read(cx).snapshot().is_some()
-        })
-    });
+    let (workspace, cx) = open_workspace(fixture, cx);
     workspace.update(cx, |workspace, cx| {
         workspace.log().update(cx, |log, cx| {
             let snapshot = log.snapshot().unwrap().clone();

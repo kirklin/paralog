@@ -1,7 +1,7 @@
 use gpui::{
-    App, Bounds, Canvas, DispatchPhase, ElementId, Hitbox, HitboxBehavior, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollHandle, Window, canvas,
-    fill, point, prelude::*, px, size,
+    Along, App, Axis, Bounds, Canvas, DispatchPhase, ElementId, Hitbox, HitboxBehavior,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, ScrollHandle, Window,
+    canvas, fill, point, prelude::*, px, size,
 };
 
 use crate::ActiveTheme;
@@ -22,22 +22,29 @@ struct Geometry {
     max: Pixels,
 }
 
-fn geometry(handle: &ScrollHandle, track: Bounds<Pixels>) -> Option<Geometry> {
-    let viewport = handle.bounds().size.height;
-    let max = handle.max_offset().y;
+fn geometry(handle: &ScrollHandle, track: Bounds<Pixels>, axis: Axis) -> Option<Geometry> {
+    let viewport = handle.bounds().size.along(axis);
+    let max = handle.max_offset().along(axis);
     if max <= px(0.5) || viewport <= px(0.) {
         return None;
     }
     let content = viewport + max;
-    let thumb_height = (track.size.height * (viewport / content))
+    let track_length = track.size.along(axis);
+    let thumb_length = (track_length * (viewport / content))
         .max(MIN_THUMB)
-        .min(track.size.height);
-    let progress = (-handle.offset().y / max).clamp(0., 1.);
-    let top = track.origin.y + (track.size.height - thumb_height) * progress;
-    let thumb = Bounds::new(
-        point(track.right() - THUMB_WIDTH - px(2.), top),
-        size(THUMB_WIDTH, thumb_height),
-    );
+        .min(track_length);
+    let progress = (-handle.offset().along(axis) / max).clamp(0., 1.);
+    let start = track.origin.along(axis) + (track_length - thumb_length) * progress;
+    let thumb = match axis {
+        Axis::Vertical => Bounds::new(
+            point(track.right() - THUMB_WIDTH - px(2.), start),
+            size(THUMB_WIDTH, thumb_length),
+        ),
+        Axis::Horizontal => Bounds::new(
+            point(start, track.bottom() - THUMB_WIDTH - px(2.)),
+            size(thumb_length, THUMB_WIDTH),
+        ),
+    };
     Some(Geometry { track, thumb, max })
 }
 
@@ -49,7 +56,36 @@ pub fn vertical_scrollbar(
     window: &mut Window,
     cx: &mut App,
 ) -> Canvas<Hitbox> {
-    let drag = window.use_keyed_state(id.into(), cx, |_, _| Drag::default());
+    scrollbar(id.into(), handle, Axis::Vertical, window, cx)
+        .top_0()
+        .right_0()
+        .h_full()
+        .w(WIDTH)
+}
+
+/// A thin horizontal scrollbar laid over the bottom edge of its parent, which must be
+/// `relative()`.
+pub fn horizontal_scrollbar(
+    id: impl Into<ElementId>,
+    handle: &ScrollHandle,
+    window: &mut Window,
+    cx: &mut App,
+) -> Canvas<Hitbox> {
+    scrollbar(id.into(), handle, Axis::Horizontal, window, cx)
+        .left_0()
+        .bottom_0()
+        .w_full()
+        .h(WIDTH)
+}
+
+fn scrollbar(
+    id: ElementId,
+    handle: &ScrollHandle,
+    axis: Axis,
+    window: &mut Window,
+    cx: &mut App,
+) -> Canvas<Hitbox> {
+    let drag = window.use_keyed_state(id, cx, |_, _| Drag::default());
     let handle = handle.clone();
     let theme = cx.theme();
     let base = if theme.is_dark() {
@@ -62,7 +98,7 @@ pub fn vertical_scrollbar(
     canvas(
         |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
         move |bounds, hitbox: Hitbox, window, cx| {
-            let Some(current) = geometry(&handle, bounds) else {
+            let Some(current) = geometry(&handle, bounds, axis) else {
                 return;
             };
             let dragging = drag.read(cx).active;
@@ -85,14 +121,15 @@ pub fn vertical_scrollbar(
                         return;
                     }
                     cx.stop_propagation();
-                    let Some(geometry) = geometry(&handle, bounds) else {
+                    let Some(geometry) = geometry(&handle, bounds, axis) else {
                         return;
                     };
+                    let position = event.position.along(axis);
                     let grab = if geometry.thumb.contains(&event.position) {
-                        event.position.y - geometry.thumb.origin.y
+                        position - geometry.thumb.origin.along(axis)
                     } else {
-                        let grab = geometry.thumb.size.height / 2.;
-                        scroll_to(&handle, &geometry, event.position.y - grab);
+                        let grab = geometry.thumb.size.along(axis) / 2.;
+                        scroll_to(&handle, &geometry, axis, position - grab);
                         window.refresh();
                         grab
                     };
@@ -107,8 +144,13 @@ pub fn vertical_scrollbar(
                     if phase != DispatchPhase::Bubble || !state.active {
                         return;
                     }
-                    if let Some(geometry) = geometry(&handle, bounds) {
-                        scroll_to(&handle, &geometry, event.position.y - state.grab);
+                    if let Some(geometry) = geometry(&handle, bounds, axis) {
+                        scroll_to(
+                            &handle,
+                            &geometry,
+                            axis,
+                            event.position.along(axis) - state.grab,
+                        );
                         window.refresh();
                     }
                     cx.stop_propagation();
@@ -129,21 +171,14 @@ pub fn vertical_scrollbar(
         },
     )
     .absolute()
-    .top_0()
-    .right_0()
-    .h_full()
-    .w(WIDTH)
 }
 
-fn scroll_to(handle: &ScrollHandle, geometry: &Geometry, thumb_top: Pixels) {
-    let travel = geometry.track.size.height - geometry.thumb.size.height;
+fn scroll_to(handle: &ScrollHandle, geometry: &Geometry, axis: Axis, thumb_start: Pixels) {
+    let travel = geometry.track.size.along(axis) - geometry.thumb.size.along(axis);
     if travel <= px(0.) {
         return;
     }
-    let progress = ((thumb_top - geometry.track.origin.y) / travel).clamp(0., 1.);
+    let progress = ((thumb_start - geometry.track.origin.along(axis)) / travel).clamp(0., 1.);
     let offset = handle.offset();
-    handle.set_offset(Point {
-        x: offset.x,
-        y: -(geometry.max * progress),
-    });
+    handle.set_offset(offset.apply_along(axis, |_| -(geometry.max * progress)));
 }
