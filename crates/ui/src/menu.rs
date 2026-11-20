@@ -182,6 +182,12 @@ impl Menu {
         self
     }
 
+    /// Highlights the first item that can be picked, for menus opened from the keyboard.
+    pub fn highlight_first(&mut self, cx: &mut Context<Self>) {
+        self.highlighted = None;
+        self.move_highlight(1, cx);
+    }
+
     fn select_next(&mut self, _: &SelectNext, _: &mut Window, cx: &mut Context<Self>) {
         self.move_highlight(1, cx);
     }
@@ -313,8 +319,19 @@ impl Menu {
         cx.notify();
     }
 
+    /// Whether any item shows an icon, so items without one keep its place and labels line up.
+    fn has_icons(&self) -> bool {
+        self.items.iter().any(|item| {
+            matches!(
+                item,
+                MenuItem::Entry { icon: Some(_), .. } | MenuItem::Submenu { icon: Some(_), .. }
+            )
+        })
+    }
+
     fn render_item(&self, index: usize, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme();
+        let icon_slot = self.has_icons();
         let item_bounds = self.item_bounds.clone();
         let measure = canvas(
             move |bounds, _, _| {
@@ -380,6 +397,9 @@ impl Menu {
                                 .text_color(theme.text_secondary),
                         )
                     })
+                    .when(icon.is_none() && icon_slot, |this| {
+                        this.child(div().flex_none().w(px(14.)))
+                    })
                     .child(div().flex_1().whitespace_nowrap().child(label.clone()))
                     .when_some(shortcut.clone(), |this, shortcut| {
                         this.child(
@@ -422,6 +442,9 @@ impl Menu {
                                 .size(px(14.))
                                 .text_color(theme.text_secondary),
                         )
+                    })
+                    .when(icon.is_none() && icon_slot, |this| {
+                        this.child(div().flex_none().w(px(14.)))
                     })
                     .child(div().flex_1().whitespace_nowrap().child(label.clone()))
                     .child(

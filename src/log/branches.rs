@@ -1,17 +1,22 @@
 use std::sync::Arc;
 
+use std::rc::Rc;
+
 use gpui::{
     AnyElement, App, ClickEvent, Context, Entity, EventEmitter, FocusHandle, Focusable, FontWeight,
-    IntoElement, KeyContext, Render, ScrollStrategy, SharedString, Subscription,
-    UniformListScrollHandle, Window, div, prelude::*, px, uniform_list,
+    IntoElement, KeyContext, MouseButton, MouseDownEvent, Render, ScrollStrategy, SharedString,
+    Subscription, UniformListScrollHandle, Window, div, prelude::*, px, uniform_list,
 };
 use rustc_hash::FxHashSet;
 use smallvec::SmallVec;
-use ui::{ActiveTheme, Icon, IconName, InputField, TextInput, TextInputEvent, Theme};
+use ui::{ActiveTheme, Icon, IconName, InputField, Menu, Popup, TextInput, TextInputEvent, Theme};
 use vcs::ObjectId;
 
 use super::model::{LogData, RefKind};
+use crate::branches::menu::{CommandHandler, RefMenu, ref_menu};
+use crate::branches::{BranchCommand, RefTarget};
 use crate::i18n::{fill, t};
+use crate::project::{Project, ProjectEvent};
 
 const ROW_HEIGHT: gpui::Pixels = px(24.);
 const INDENT: gpui::Pixels = px(12.);
@@ -31,19 +36,32 @@ pub struct BranchItem {
     pub repos: SmallVec<[SharedString; 1]>,
     pub current: bool,
     pub favorite: bool,
+    pub has_upstream: bool,
     pub ahead: u32,
     pub behind: u32,
 }
 
-/// Every branch and tag of the project, sorted by kind and name.
-pub fn collect_items(data: &LogData) -> Vec<BranchItem> {
+impl BranchItem {
+    /// The branch or tag as branch commands name it.
+    pub fn ref_target(&self) -> RefTarget {
+        RefTarget::new(
+            self.kind,
+            self.name.clone(),
+            self.targets.iter().map(|target| target.repo).collect(),
+        )
+    }
+}
+
+/// Every branch and tag of the project, sorted by kind and name; `favorites` are the ones
+/// the user starred.
+pub fn collect_items(data: &LogData, favorites: &FxHashSet<(RefKind, String)>) -> Vec<BranchItem> {
     let mut items: Vec<BranchItem> = Vec::new();
     let mut add = |kind: RefKind,
                    name: &str,
                    repo: usize,
                    id: ObjectId,
                    current: bool,
-                   favorite: bool,
+                   has_upstream: bool,
                    tracking: (u32, u32)| {
         let repo_name = data.repos[repo].name.clone();
         match items
@@ -54,7 +72,7 @@ pub fn collect_items(data: &LogData) -> Vec<BranchItem> {
                 item.targets.push(BranchTarget { repo, id });
                 item.repos.push(repo_name);
                 item.current |= current;
-                item.favorite |= favorite;
+                item.has_upstream |= has_upstream;
                 item.ahead += tracking.0;
                 item.behind += tracking.1;
             }
@@ -64,7 +82,8 @@ pub fn collect_items(data: &LogData) -> Vec<BranchItem> {
                 targets: SmallVec::from_elem(BranchTarget { repo, id }, 1),
                 repos: SmallVec::from_elem(repo_name, 1),
                 current,
-                favorite,
+                favorite: favorites.contains(&(kind, name.to_owned())),
+                has_upstream,
                 ahead: tracking.0,
                 behind: tracking.1,
             }),
@@ -73,11 +92,7 @@ pub fn collect_items(data: &LogData) -> Vec<BranchItem> {
     for (repo, history) in data.repos.iter().enumerate() {
         let refs = &history.refs;
         let current = refs.head.branch();
-        let default = refs.default_branch();
         for branch in &refs.branches {
-            let favorite = default.as_deref().is_some_and(|default| {
-                default == branch.name || default.ends_with(&format!("/{}", branch.name))
-            }) || matches!(branch.name.as_str(), "main" | "master");
             let tracking = data
                 .tracking
                 .get(&(repo, branch.name.clone()))
@@ -89,20 +104,18 @@ pub fn collect_items(data: &LogData) -> Vec<BranchItem> {
                 repo,
                 branch.target,
                 current == Some(branch.name.as_str()),
-                favorite,
+                branch.upstream.is_some(),
                 tracking,
             );
         }
         for branch in &refs.remote_branches {
-            let short = branch.short();
-            let favorite = default.as_deref() == Some(short.as_str());
             add(
                 RefKind::Remote,
-                &short,
+                &branch.short(),
                 repo,
                 branch.target,
                 false,
-                favorite,
+                false,
                 (0, 0),
             );
         }
@@ -144,10 +157,15 @@ struct Row {
 pub enum BranchesEvent {
     /// Show these commits in the log.
     Navigate(Vec<BranchTarget>),
+    /// The user picked a command from the menu of a branch or tag.
+    Command(BranchCommand),
 }
 
 /// The tree of branches and tags beside the log.
 pub struct BranchesPanel {
+    project: Entity<Project>,
+    data: Option<Arc<LogData>>,
+    popup: Option<Popup>,
     search: Entity<TextInput>,
     items: Vec<BranchItem>,
     head: Vec<BranchTarget>,
@@ -173,7 +191,7 @@ fn group_key(kind: RefKind) -> String {
 }
 
 impl BranchesPanel {
-    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(project: Entity<Project>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let search =
             cx.new(|cx| TextInput::new(window, cx).with_placeholder(t().branches_placeholder));
         let subscriptions = vec![
@@ -182,10 +200,20 @@ impl BranchesPanel {
                     this.rebuild_rows(cx);
                 }
             }),
+            cx.subscribe(&project, |this, _, event: &ProjectEvent, cx| {
+                if *event == ProjectEvent::FavoritesChanged
+                    && let Some(data) = this.data.clone()
+                {
+                    this.set_data(&data, cx);
+                }
+            }),
         ];
         let mut collapsed = FxHashSet::default();
         collapsed.insert(group_key(RefKind::Tag));
         Self {
+            project,
+            data: None,
+            popup: None,
             search,
             items: Vec::new(),
             head: Vec::new(),
@@ -200,7 +228,8 @@ impl BranchesPanel {
     }
 
     pub fn set_data(&mut self, data: &Arc<LogData>, cx: &mut Context<Self>) {
-        self.items = collect_items(data);
+        self.data = Some(data.clone());
+        self.items = collect_items(data, self.project.read(cx).favorites());
         self.multi_repo = data.repos.len() > 1;
         self.head = data
             .repos
@@ -411,6 +440,54 @@ impl BranchesPanel {
         }
     }
 
+    /// Opens the commands of the branch or tag in row `index` at `position`.
+    fn open_menu(
+        &mut self,
+        index: usize,
+        position: gpui::Point<gpui::Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(Node::Item(item)) = self.rows.get(index).map(|row| row.node.clone()) else {
+            return;
+        };
+        window.focus(&self.focus_handle, cx);
+        self.select(index, false, cx);
+        let item = self.items[item].clone();
+        let target: RefTarget = item.ref_target();
+        let current = self.data.as_ref().and_then(|data| {
+            data.repos
+                .get(target.repos[0])
+                .and_then(|history| history.refs.head.branch().map(str::to_owned))
+        });
+        let panel = cx.entity().downgrade();
+        let emit: CommandHandler = Rc::new(move |command, _, cx| {
+            panel
+                .update(cx, |_, cx| cx.emit(BranchesEvent::Command(command)))
+                .ok();
+        });
+        let menu = Menu::build(window, cx, |menu| {
+            ref_menu(
+                menu,
+                RefMenu {
+                    target: &target,
+                    current: current.as_deref(),
+                    has_upstream: item.has_upstream,
+                    favorite: item.favorite,
+                },
+                emit,
+            )
+        });
+        self.popup = Some(Popup::at(
+            menu,
+            position,
+            |this: &mut BranchesPanel| &mut this.popup,
+            window,
+            cx,
+        ));
+        cx.notify();
+    }
+
     fn on_row_click(
         &mut self,
         index: usize,
@@ -454,17 +531,16 @@ impl BranchesPanel {
             }
             _ => row.label.clone(),
         };
-        div()
+        let content = div()
             .id(("branch-row", index))
             .debug_selector(|| format!("branch-row-{index}"))
-            .h(ROW_HEIGHT)
+            .size_full()
             .flex()
             .items_center()
             .gap(px(4.))
             .pl(px(8.) + INDENT * row.depth as f32)
             .pr(px(8.))
             .rounded(px(4.))
-            .mx(px(4.))
             .when(selected, |this| this.bg(theme.selected))
             .when(!selected, |this| this.hover(|style| style.bg(theme.hover)))
             .child(div().w(px(12.)).flex_none().when(row.expandable, |this| {
@@ -543,6 +619,17 @@ impl BranchesPanel {
             .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                 this.on_row_click(index, event, window, cx)
             }))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                    this.open_menu(index, event.position, window, cx)
+                }),
+            );
+        div()
+            .w_full()
+            .h(ROW_HEIGHT)
+            .px(px(4.))
+            .child(content)
             .into_any_element()
     }
 }
@@ -602,5 +689,6 @@ impl Render for BranchesPanel {
                         .pb(px(8.)),
                     ),
             )
+            .children(self.popup.as_ref().map(|popup| popup.render()))
     }
 }

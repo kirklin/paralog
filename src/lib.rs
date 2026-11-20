@@ -1,3 +1,4 @@
+pub mod branches;
 pub mod changes;
 pub mod console;
 pub mod diff;

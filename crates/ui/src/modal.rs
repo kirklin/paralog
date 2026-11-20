@@ -42,6 +42,11 @@ impl Modal {
         }
     }
 
+    /// The dialog shown, when it is a `T`.
+    pub fn view<T: 'static>(&self) -> Option<Entity<T>> {
+        self.view.clone().downcast::<T>().ok()
+    }
+
     pub fn render(&self, cx: &App) -> AnyElement {
         let theme = cx.theme();
         deferred(

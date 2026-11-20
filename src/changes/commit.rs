@@ -6,7 +6,7 @@ use vcs::status::StatusKind;
 
 use super::model::{FileKey, Inclusion, LocalChanges};
 use crate::i18n::{fill, t};
-use crate::project::{Notice, OperationContext};
+use crate::project::{Notice, OperationContext, Report};
 
 /// A file the commit takes, before the parts of partly chosen files are worked out.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -93,11 +93,7 @@ pub fn plan(changes: &LocalChanges) -> Result<CommitPlan, PlanError> {
 }
 
 /// Makes the commit `plan` describes in each of its repositories. Runs off the main thread.
-pub fn run(
-    context: &OperationContext,
-    plan: CommitPlan,
-    options: CommitOptions,
-) -> Result<Option<Notice>> {
+pub fn run(context: &OperationContext, plan: CommitPlan, options: CommitOptions) -> Result<Report> {
     let count = plan.file_count();
     let repos = if plan.repos.is_empty() {
         // Amending with nothing chosen only rewrites the message of the first repository.
@@ -145,5 +141,5 @@ pub fn run(
     } else {
         fill(t().committed, &[("count", &count)])
     };
-    Ok(Some(Notice::new(title).detail(subject)))
+    Ok(Notice::new(title).detail(subject).into())
 }

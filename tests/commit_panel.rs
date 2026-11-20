@@ -1,8 +1,8 @@
 mod support;
 
-use gpui::{Entity, Modifiers, TestAppContext, VisualTestContext};
+use gpui::{Entity, TestAppContext, VisualTestContext};
 use paralog::workspace::Workspace;
-use support::{Fixture, GO_SERVICE_PATH, open_workspace, settle, wait};
+use support::{Fixture, GO_SERVICE_PATH, click, open_workspace, settle, toast_titles, wait};
 
 fn row_labels(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) -> Vec<(usize, String)> {
     workspace.read_with(cx, |workspace, cx| {
@@ -17,32 +17,11 @@ fn row_of(workspace: &Entity<Workspace>, label: &str, cx: &mut VisualTestContext
         .unwrap_or_else(|| panic!("no row is labeled {label}"))
 }
 
-fn click(selector: String, cx: &mut VisualTestContext) {
-    cx.run_until_parked();
-    let bounds = cx
-        .debug_bounds(Box::leak(selector.clone().into_boxed_str()))
-        .unwrap_or_else(|| panic!("{selector} is on screen"));
-    cx.simulate_click(bounds.center(), Modifiers::none());
-    cx.run_until_parked();
-}
-
 fn type_message(workspace: &Entity<Workspace>, text: &str, cx: &mut VisualTestContext) {
     workspace.update(cx, |workspace, cx| {
         let message = workspace.commit_panel().read(cx).message().clone();
         message.update(cx, |input, cx| input.set_text(text.to_owned(), cx));
     });
-}
-
-fn toast_titles(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) -> Vec<String> {
-    workspace.read_with(cx, |workspace, cx| {
-        workspace
-            .toasts()
-            .read(cx)
-            .titles()
-            .into_iter()
-            .map(|title| title.to_string())
-            .collect()
-    })
 }
 
 #[gpui::test]

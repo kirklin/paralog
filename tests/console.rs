@@ -1,7 +1,7 @@
 mod support;
 
 use gpui::{Modifiers, TestAppContext};
-use paralog::project::Notice;
+use paralog::project::{Notice, Report};
 use paralog::workspace::Tab;
 use support::{Fixture, open_workspace, wait};
 use ui::ToastKind;
@@ -23,7 +23,7 @@ fn operations_run_in_order_and_report_in_notices_and_the_console(cx: &mut TestAp
                 context.git(0, |git| {
                     git.args(["tag", "-a", "v9.9.9", "-m", LONG_MESSAGE])
                 })?;
-                Ok(Some(Notice::new("已新建标记 v9.9.9")))
+                Ok(Notice::new("已新建标记 v9.9.9").into())
             },
             cx,
         );
@@ -31,7 +31,7 @@ fn operations_run_in_order_and_report_in_notices_and_the_console(cx: &mut TestAp
             "删除分支",
             |context| {
                 context.git(0, |git| git.args(["branch", "-d", "no-such-branch"]))?;
-                Ok(None)
+                Ok(Report::default())
             },
             cx,
         );
@@ -39,7 +39,7 @@ fn operations_run_in_order_and_report_in_notices_and_the_console(cx: &mut TestAp
             "新建分支",
             |context| {
                 context.git(0, |git| git.args(["branch", "topic"]))?;
-                Ok(None)
+                Ok(Report::default())
             },
             cx,
         );
@@ -139,7 +139,7 @@ fn notices_leave_by_themselves_except_failures(cx: &mut TestAppContext) {
             "新建标记",
             |context| {
                 context.git(0, |git| git.args(["tag", "v1"]))?;
-                Ok(Some(Notice::new("已新建标记 v1")))
+                Ok(Notice::new("已新建标记 v1").into())
             },
             cx,
         );
@@ -147,7 +147,7 @@ fn notices_leave_by_themselves_except_failures(cx: &mut TestAppContext) {
             "签出",
             |context| {
                 context.git(0, |git| git.args(["switch", "no-such-branch"]))?;
-                Ok(None)
+                Ok(Report::default())
             },
             cx,
         );

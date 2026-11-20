@@ -98,13 +98,15 @@ pub enum LogViewEvent {
         requests: Vec<DiffRequest>,
         index: usize,
     },
+    /// The user picked a command for a branch or tag.
+    BranchCommand(crate::branches::BranchCommand),
 }
 
 impl EventEmitter<LogViewEvent> for LogView {}
 
 impl LogView {
     pub fn new(project: Entity<Project>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let branches = cx.new(|cx| BranchesPanel::new(window, cx));
+        let branches = cx.new(|cx| BranchesPanel::new(project.clone(), window, cx));
         let details = cx.new(|cx| DetailsPanel::new(project.clone(), cx));
         let text_filter =
             cx.new(|cx| TextInput::new(window, cx).with_placeholder(t().filter_text_placeholder));
@@ -136,6 +138,9 @@ impl LogView {
                         if let Some(row) = row {
                             this.reveal_row(row, cx);
                         }
+                    }
+                    BranchesEvent::Command(command) => {
+                        cx.emit(LogViewEvent::BranchCommand(command.clone()))
                     }
                 },
             ),
@@ -185,6 +190,11 @@ impl LogView {
 
     pub fn snapshot(&self) -> Option<&Arc<LogSnapshot>> {
         self.snapshot.as_ref()
+    }
+
+    /// The history of every repository as one graph, once read.
+    pub fn data(&self) -> Option<&Arc<LogData>> {
+        self.data.as_ref()
     }
 
     pub fn selected(&self) -> &[CommitKey] {

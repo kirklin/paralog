@@ -9,10 +9,17 @@ use gpui::{
     actions, div, point, prelude::*, pulsating_between, px, size,
 };
 use ui::{
-    ActiveTheme, Appearance, Button, Icon, IconName, Modal, ThemeMode, ToastAction, ToastKind,
-    Toasts,
+    ActiveTheme, Appearance, Button, Icon, IconName, Modal, Popup, ThemeMode, ToastAction,
+    ToastKind, Toasts,
 };
 
+use crate::branches::compare::CompareView;
+use crate::branches::dialogs::{
+    BlockedDialog, CheckoutRevisionDialog, ConfirmDialog, NewBranchDialog, NewTagDialog,
+    RenameDialog,
+};
+use crate::branches::popup::{BranchPopup, BranchPopupEvent};
+use crate::branches::{BranchCommand, operations};
 use crate::changes::panel::{CommitPanel, CommitPanelEvent};
 use crate::changes::rollback::RollbackDialog;
 use crate::console::ConsoleView;
@@ -20,13 +27,23 @@ use crate::diff::view::{DiffViewEvent, title_of};
 use crate::diff::{DiffRequest, DiffView};
 use crate::i18n::{fill, t};
 use crate::log::LogView;
+use crate::log::model::RefKind;
 use crate::log::view::LogViewEvent;
-use crate::project::{Notice, Project, ProjectEvent};
+use crate::project::{Notice, Project, ProjectEvent, Report};
 
 pub const TITLE_BAR_HEIGHT: gpui::Pixels = px(40.);
 const COMMIT_PANEL_WIDTH: Pixels = px(320.);
 
-actions!(workspace, [ToggleCommitPanel, FocusCommitMessage, Refresh]);
+actions!(
+    workspace,
+    [
+        ToggleCommitPanel,
+        FocusCommitMessage,
+        Refresh,
+        ShowBranches,
+        NewBranch
+    ]
+);
 
 pub fn bind_keys(cx: &mut App) {
     let context = Some("Workspace");
@@ -34,6 +51,8 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-0", ToggleCommitPanel, context),
         KeyBinding::new("cmd-k", FocusCommitMessage, context),
         KeyBinding::new("cmd-r", Refresh, context),
+        KeyBinding::new("ctrl-shift-`", ShowBranches, context),
+        KeyBinding::new("alt-cmd-n", NewBranch, context),
     ]);
 }
 
@@ -41,14 +60,39 @@ pub fn bind_keys(cx: &mut App) {
 pub enum Tab {
     Log,
     Console,
-    /// Comparison number `n` of the open ones.
-    Diff(usize),
+    /// Page number `n` of the open ones.
+    Page(usize),
 }
 
-struct DiffTab {
-    view: Entity<DiffView>,
+/// What an extra tab shows.
+#[derive(Clone)]
+pub enum PageView {
+    /// Two versions of a file.
+    Diff(Entity<DiffView>),
+    /// The commits two branches don't share.
+    Compare(Entity<CompareView>),
+}
+
+impl PageView {
+    fn focus_handle(&self, cx: &App) -> FocusHandle {
+        match self {
+            PageView::Diff(view) => view.focus_handle(cx),
+            PageView::Compare(view) => view.focus_handle(cx),
+        }
+    }
+
+    fn element(&self) -> AnyElement {
+        match self {
+            PageView::Diff(view) => view.clone().into_any_element(),
+            PageView::Compare(view) => view.clone().into_any_element(),
+        }
+    }
+}
+
+struct Page {
+    view: PageView,
     title: SharedString,
-    path: String,
+    icon: IconName,
     _subscription: Subscription,
 }
 
@@ -61,9 +105,10 @@ pub struct Workspace {
     commit_panel_open: bool,
     commit_panel_width: Pixels,
     resize_from: Pixels,
-    diffs: Vec<DiffTab>,
+    pages: Vec<Page>,
     toasts: Entity<Toasts>,
     modal: Option<Modal>,
+    popup: Option<Popup>,
     active_tab: Tab,
     theme_mode: ThemeMode,
     focus_handle: FocusHandle,
@@ -88,15 +133,22 @@ impl Workspace {
                     this.apply_appearance(window, cx)
                 }),
                 cx.observe(&project, |_, _, cx| cx.notify()),
-                cx.subscribe(&project, |this, _, event: &ProjectEvent, cx| {
-                    if let ProjectEvent::OperationFinished { title, result, .. } = event {
-                        this.report(title, result, cx);
-                    }
-                }),
+                cx.subscribe_in(
+                    &project,
+                    window,
+                    |this, _, event: &ProjectEvent, window, cx| {
+                        if let ProjectEvent::OperationFinished { title, result, .. } = event {
+                            this.report(title, result, window, cx);
+                        }
+                    },
+                ),
                 cx.subscribe_in(&log, window, |this, _, event: &LogViewEvent, window, cx| {
                     match event {
                         LogViewEvent::OpenDiff { requests, index } => {
                             this.open_diff(requests.clone(), *index, window, cx)
+                        }
+                        LogViewEvent::BranchCommand(command) => {
+                            this.run_branch_command(command.clone(), window, cx)
                         }
                     }
                 }),
@@ -121,9 +173,10 @@ impl Workspace {
             commit_panel_open: true,
             commit_panel_width: COMMIT_PANEL_WIDTH,
             resize_from: COMMIT_PANEL_WIDTH,
-            diffs: Vec::new(),
+            pages: Vec::new(),
             toasts,
             modal: None,
+            popup: None,
             active_tab: Tab::Log,
             theme_mode: ThemeMode::System,
             focus_handle: cx.focus_handle(),
@@ -186,6 +239,14 @@ impl Workspace {
     ) {
         let project = self.project.clone();
         let dialog = cx.new(|cx| RollbackDialog::new(project, files, cx));
+        self.open_modal(dialog, window, cx);
+    }
+
+    fn open_modal<T>(&mut self, dialog: Entity<T>, window: &mut Window, cx: &mut Context<Self>)
+    where
+        T: Render + Focusable + gpui::EventEmitter<gpui::DismissEvent>,
+    {
+        self.popup = None;
         self.modal = Some(Modal::open(
             dialog,
             |this: &mut Workspace| &mut this.modal,
@@ -195,6 +256,142 @@ impl Workspace {
         cx.notify();
     }
 
+    /// The dialog open in the window, to drive it from tests.
+    pub fn modal_view<T: 'static>(&self) -> Option<Entity<T>> {
+        self.modal.as_ref().and_then(|modal| modal.view::<T>())
+    }
+
+    pub fn branch_popup(&self) -> Option<Entity<BranchPopup>> {
+        self.popup
+            .as_ref()
+            .and_then(|popup| popup.view::<BranchPopup>())
+    }
+
+    /// Opens the list of branches with its actions at `position`, below the branch name.
+    pub fn show_branches(
+        &mut self,
+        position: gpui::Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let tracking = self
+            .log
+            .read(cx)
+            .data()
+            .map(|data| data.tracking.clone())
+            .unwrap_or_default();
+        let (entries, current, repos) = {
+            let project = self.project.read(cx);
+            (
+                crate::branches::popup::collect_entries(project, &tracking),
+                project
+                    .repos()
+                    .first()
+                    .and_then(|state| state.refs.head.branch().map(str::to_owned)),
+                project.repos().len(),
+            )
+        };
+        let popup = cx.new(|cx| BranchPopup::new(entries, current, repos, window, cx));
+        let subscription = cx.subscribe_in(
+            &popup,
+            window,
+            |this, _, event: &BranchPopupEvent, window, cx| match event {
+                BranchPopupEvent::Command(command) => {
+                    this.popup = None;
+                    this.run_branch_command(command.clone(), window, cx);
+                }
+            },
+        );
+        self.popup = Some(
+            Popup::at(
+                popup,
+                position,
+                |this: &mut Workspace| &mut this.popup,
+                window,
+                cx,
+            )
+            .keep(subscription),
+        );
+        cx.notify();
+    }
+
+    /// Does what a branch command asks: opens the dialog that asks for more, or runs it.
+    pub fn run_branch_command(
+        &mut self,
+        command: BranchCommand,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let project = self.project.clone();
+        match command {
+            BranchCommand::NewBranch { repos, start } => {
+                let dialog = cx.new(|cx| NewBranchDialog::new(project, repos, start, window, cx));
+                self.open_modal(dialog, window, cx);
+            }
+            BranchCommand::NewTag { repos, target } => {
+                let dialog = cx.new(|cx| NewTagDialog::new(project, repos, target, window, cx));
+                self.open_modal(dialog, window, cx);
+            }
+            BranchCommand::Rename(target) => {
+                let dialog = cx.new(|cx| RenameDialog::new(project, target, window, cx));
+                self.open_modal(dialog, window, cx);
+            }
+            BranchCommand::CheckoutRevision {
+                repos,
+                revision: None,
+                ..
+            } => {
+                let dialog = cx.new(|cx| CheckoutRevisionDialog::new(project, repos, window, cx));
+                self.open_modal(dialog, window, cx);
+            }
+            BranchCommand::ResolveBlocked { blocked, files } => {
+                let dialog = cx.new(|cx| BlockedDialog::new(project, *blocked, files, cx));
+                self.open_modal(dialog, window, cx);
+            }
+            BranchCommand::Delete(target) if target.kind == RefKind::Remote => {
+                let command = BranchCommand::Delete(target.clone());
+                let dialog = cx.new(|cx| {
+                    ConfirmDialog::new(
+                        fill(t().delete_remote_title, &[("name", &target.name)]),
+                        t().delete_remote_detail,
+                        t().delete_ref,
+                        move |cx| {
+                            project.update(cx, |project, cx| {
+                                project.run_operation(
+                                    command.title(),
+                                    move |context| operations::run(context, command),
+                                    cx,
+                                );
+                            });
+                        },
+                        cx,
+                    )
+                });
+                self.open_modal(dialog, window, cx);
+            }
+            BranchCommand::ToggleFavorite(target) => {
+                project.update(cx, |project, cx| {
+                    project.toggle_favorite(target.kind, &target.name, cx)
+                });
+            }
+            BranchCommand::Compare(target) => {
+                crate::branches::compare::open_compare(self, target, window, cx)
+            }
+            BranchCommand::DiffWithWorktree(target) => {
+                crate::branches::compare::open_worktree_diff(self, target, window, cx)
+            }
+            command => {
+                project.update(cx, |project, cx| {
+                    project.run_operation(
+                        command.title(),
+                        move |context| operations::run(context, command),
+                        cx,
+                    );
+                });
+            }
+        }
+    }
+
     pub fn active_tab(&self) -> Tab {
         self.active_tab
     }
@@ -202,27 +399,84 @@ impl Workspace {
     /// The comparison shown in the active tab.
     pub fn active_diff(&self) -> Option<&Entity<DiffView>> {
         match self.active_tab {
-            Tab::Diff(index) => self.diffs.get(index).map(|tab| &tab.view),
+            Tab::Page(index) => match &self.pages.get(index)?.view {
+                PageView::Diff(view) => Some(view),
+                PageView::Compare(_) => None,
+            },
             Tab::Log | Tab::Console => None,
         }
     }
 
+    /// The comparison of branches shown in the active tab.
+    pub fn active_compare(&self) -> Option<&Entity<CompareView>> {
+        match self.active_tab {
+            Tab::Page(index) => match &self.pages.get(index)?.view {
+                PageView::Compare(view) => Some(view),
+                PageView::Diff(_) => None,
+            },
+            Tab::Log | Tab::Console => None,
+        }
+    }
+
+    /// Opens `view` in a tab of its own and shows it.
+    pub fn open_page(
+        &mut self,
+        view: PageView,
+        title: SharedString,
+        icon: IconName,
+        subscription: Subscription,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.pages.push(Page {
+            view,
+            title,
+            icon,
+            _subscription: subscription,
+        });
+        let index = self.pages.len() - 1;
+        self.activate(Tab::Page(index), window, cx);
+    }
+
     /// Tells the user how an operation ended: a notice for what it reports and for every
-    /// failure, with a way to the console where the commands and their output are.
+    /// failure, with a way to the console where the commands and their output are. A report
+    /// that asks for more, such as how to deal with local changes, gets it asked.
     fn report(
         &mut self,
         title: &SharedString,
-        result: &Result<Option<Notice>, String>,
+        result: &Result<Report, String>,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         match result {
-            Ok(None) => {}
-            Ok(Some(notice)) => {
-                let title = notice.title.clone();
-                let detail = notice.detail.clone().map(SharedString::from);
-                self.toasts.update(cx, |toasts, cx| {
-                    toasts.show(ToastKind::Success, title, detail, Vec::new(), cx)
-                });
+            Ok(report) => {
+                if let Some(notice) = &report.notice {
+                    let workspace = cx.entity().downgrade();
+                    let actions = notice
+                        .actions
+                        .iter()
+                        .map(|action| {
+                            let workspace = workspace.clone();
+                            let command = action.command.clone();
+                            ToastAction::new(action.label.clone(), move |window, cx| {
+                                workspace
+                                    .update(cx, |this, cx| {
+                                        this.run_branch_command(command.clone(), window, cx)
+                                    })
+                                    .ok();
+                            })
+                        })
+                        .collect();
+                    let kind = notice.kind;
+                    let title = notice.title.clone();
+                    let detail = notice.detail.clone().map(SharedString::from);
+                    self.toasts.update(cx, |toasts, cx| {
+                        toasts.show(kind, title, detail, actions, cx)
+                    });
+                }
+                if let Some(next) = report.next.clone() {
+                    self.run_branch_command(next, window, cx);
+                }
             }
             Err(error) => {
                 let workspace = cx.entity().downgrade();
@@ -244,6 +498,20 @@ impl Workspace {
                 });
             }
         }
+    }
+
+    pub fn show_notice(&mut self, notice: Notice, window: &mut Window, cx: &mut Context<Self>) {
+        self.report(&SharedString::default(), &Ok(notice.into()), window, cx);
+    }
+
+    pub fn show_error(
+        &mut self,
+        title: impl Into<SharedString>,
+        error: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.report(&title.into(), &Err(error), window, cx);
     }
 
     pub fn set_theme_mode(&mut self, mode: ThemeMode, window: &mut Window, cx: &mut Context<Self>) {
@@ -270,43 +538,47 @@ impl Workspace {
         let Some(request) = requests.get(index).cloned() else {
             return;
         };
-        let existing = self.diffs.iter().position(|tab| {
-            tab.view
+        let existing = self.pages.iter().position(|page| match &page.view {
+            PageView::Diff(view) => view
                 .read(cx)
                 .request()
-                .is_some_and(|shown| *shown == request)
+                .is_some_and(|shown| *shown == request),
+            PageView::Compare(_) => false,
         });
-        let position = match existing {
-            Some(position) => position,
-            None => {
-                let view = crate::diff::view::open(&self.project, requests, index, cx);
-                let subscription =
-                    cx.subscribe(&view, |this, view, event: &DiffViewEvent, cx| match event {
-                        DiffViewEvent::FileChanged(_) => {
-                            let request = view.read(cx).request().cloned();
-                            if let Some(request) = request
-                                && let Some(tab) =
-                                    this.diffs.iter_mut().find(|tab| tab.view == view)
-                            {
-                                tab.title = title_of(&request);
-                                tab.path = request.path.clone();
-                                cx.notify();
-                            }
-                        }
-                        DiffViewEvent::Failed { title, error } => {
-                            this.report(title, &Err(error.clone()), cx)
-                        }
-                    });
-                self.diffs.push(DiffTab {
-                    title: title_of(&request),
-                    path: request.path.clone(),
-                    view,
-                    _subscription: subscription,
-                });
-                self.diffs.len() - 1
-            }
-        };
-        self.activate(Tab::Diff(position), window, cx);
+        if let Some(position) = existing {
+            self.activate(Tab::Page(position), window, cx);
+            return;
+        }
+        let view = crate::diff::view::open(&self.project, requests, index, cx);
+        let subscription = cx.subscribe_in(
+            &view,
+            window,
+            |this, view, event: &DiffViewEvent, window, cx| match event {
+                DiffViewEvent::FileChanged(_) => {
+                    let request = view.read(cx).request().cloned();
+                    if let Some(request) = request
+                        && let Some(page) = this.pages.iter_mut().find(
+                            |page| matches!(&page.view, PageView::Diff(shown) if shown == view),
+                        )
+                    {
+                        page.title = title_of(&request);
+                        page.icon = crate::file_icon::icon_for(&request.path);
+                        cx.notify();
+                    }
+                }
+                DiffViewEvent::Failed { title, error } => {
+                    this.report(title, &Err(error.clone()), window, cx)
+                }
+            },
+        );
+        self.open_page(
+            PageView::Diff(view),
+            title_of(&request),
+            crate::file_icon::icon_for(&request.path),
+            subscription,
+            window,
+            cx,
+        );
     }
 
     pub fn activate(&mut self, tab: Tab, window: &mut Window, cx: &mut Context<Self>) {
@@ -314,29 +586,29 @@ impl Workspace {
         match tab {
             Tab::Log => window.focus(&self.log.focus_handle(cx), cx),
             Tab::Console => window.focus(&self.console.focus_handle(cx), cx),
-            Tab::Diff(index) => {
-                if let Some(diff) = self.diffs.get(index) {
-                    window.focus(&diff.view.focus_handle(cx), cx);
+            Tab::Page(index) => {
+                if let Some(page) = self.pages.get(index) {
+                    window.focus(&page.view.focus_handle(cx), cx);
                 }
             }
         }
         cx.notify();
     }
 
-    fn close_diff(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
-        if index >= self.diffs.len() {
+    fn close_page(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if index >= self.pages.len() {
             return;
         }
-        self.diffs.remove(index);
+        self.pages.remove(index);
         let next = match self.active_tab {
-            Tab::Diff(active) if active == index => {
-                if self.diffs.is_empty() {
+            Tab::Page(active) if active == index => {
+                if self.pages.is_empty() {
                     Tab::Log
                 } else {
-                    Tab::Diff(index.min(self.diffs.len() - 1))
+                    Tab::Page(index.min(self.pages.len() - 1))
                 }
             }
-            Tab::Diff(active) if active > index => Tab::Diff(active - 1),
+            Tab::Page(active) if active > index => Tab::Page(active - 1),
             other => other,
         };
         self.activate(next, window, cx);
@@ -390,12 +662,28 @@ impl Workspace {
             )
             .child(
                 div()
+                    .id("branch-widget")
+                    .debug_selector(|| "branch-widget".to_owned())
                     .flex()
                     .items_center()
                     .gap(px(5.))
+                    .h(px(26.))
+                    .px(px(7.))
+                    .rounded(theme.radius)
+                    .cursor_pointer()
                     .text_color(theme.text_secondary)
+                    .hover(|style| style.bg(theme.hover))
                     .child(Icon::new(IconName::GitBranch).size(px(14.)))
-                    .child(branch),
+                    .child(branch)
+                    .child(Icon::new(IconName::ChevronDown).size(px(12.)))
+                    .tooltip(ui::Tooltip::text_with_shortcut(
+                        t().branch_popup_tooltip,
+                        "⌃⇧`",
+                    ))
+                    .on_click(cx.listener(|this, event: &gpui::ClickEvent, window, cx| {
+                        let position = event.position();
+                        this.show_branches(point(position.x - px(12.), px(36.)), window, cx)
+                    })),
             )
             .child(div().flex_1())
             .when_some(running, |this, title| {
@@ -476,12 +764,12 @@ impl Workspace {
                 )
                 .into_any_element(),
         ];
-        for (index, tab) in self.diffs.iter().enumerate() {
-            let active = self.active_tab == Tab::Diff(index);
+        for (index, tab) in self.pages.iter().enumerate() {
+            let active = self.active_tab == Tab::Page(index);
             tabs.push(
                 div()
-                    .id(("tab-diff", index))
-                    .debug_selector(move || format!("tab-diff-{index}"))
+                    .id(("tab-page", index))
+                    .debug_selector(move || format!("tab-page-{index}"))
                     .flex()
                     .items_center()
                     .gap(px(5.))
@@ -498,8 +786,8 @@ impl Workspace {
                         this.text_color(theme.text_secondary)
                             .hover(|style| style.bg(theme.hover))
                     })
-                    .child(Icon::new(crate::file_icon::icon_for(&tab.path)).size(px(13.)))
-                    .child(div().max_w(px(180.)).truncate().child(tab.title.clone()))
+                    .child(Icon::new(tab.icon).size(px(13.)))
+                    .child(div().max_w(px(220.)).truncate().child(tab.title.clone()))
                     .child(
                         div()
                             .id(("tab-close", index))
@@ -512,11 +800,11 @@ impl Workspace {
                             .child(Icon::new(IconName::X).size(px(11.)))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 cx.stop_propagation();
-                                this.close_diff(index, window, cx)
+                                this.close_page(index, window, cx)
                             })),
                     )
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        this.activate(Tab::Diff(index), window, cx)
+                        this.activate(Tab::Page(index), window, cx)
                     }))
                     .into_any_element(),
             );
@@ -542,8 +830,8 @@ impl Render for Workspace {
         let content: AnyElement = match self.active_tab {
             Tab::Log => self.log.clone().into_any_element(),
             Tab::Console => self.console.clone().into_any_element(),
-            Tab::Diff(index) => match self.diffs.get(index) {
-                Some(tab) => tab.view.clone().into_any_element(),
+            Tab::Page(index) => match self.pages.get(index) {
+                Some(page) => page.view.element(),
                 None => self.log.clone().into_any_element(),
             },
         };
@@ -584,6 +872,13 @@ impl Render for Workspace {
                     project.reload(cx);
                     project.refresh_changes(cx);
                 })
+            }))
+            .on_action(cx.listener(|this, _: &ShowBranches, window, cx| {
+                this.show_branches(point(px(200.), px(36.)), window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &NewBranch, window, cx| {
+                let repos = (0..this.project.read(cx).repos().len()).collect();
+                this.run_branch_command(BranchCommand::NewBranch { repos, start: None }, window, cx)
             }))
             .relative()
             .size_full()
@@ -635,6 +930,7 @@ impl Render for Workspace {
                     ),
             )
             .child(self.toasts.clone())
+            .children(self.popup.as_ref().map(|popup| popup.render()))
             .children(self.modal.as_ref().map(|modal| modal.render(cx)))
     }
 }

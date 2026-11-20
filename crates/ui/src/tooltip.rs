@@ -26,6 +26,16 @@ impl Tooltip {
         let text = text.into();
         move |window, cx| Tooltip::view(text.clone(), None, window, cx)
     }
+
+    /// A tooltip builder that shows `text` and the keys that do the same.
+    pub fn text_with_shortcut(
+        text: impl Into<SharedString>,
+        shortcut: impl Into<SharedString>,
+    ) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
+        let text = text.into();
+        let shortcut = shortcut.into();
+        move |window, cx| Tooltip::view(text.clone(), Some(shortcut.clone()), window, cx)
+    }
 }
 
 impl Render for Tooltip {

@@ -240,8 +240,7 @@ impl DetailsPanel {
         let base = div()
             .id(("file-row", index))
             .debug_selector(|| format!("file-row-{index}"))
-            .h(FILE_ROW_HEIGHT)
-            .mx(px(4.))
+            .size_full()
             .px(px(6.))
             .rounded(px(4.))
             .flex()
@@ -249,7 +248,7 @@ impl DetailsPanel {
             .gap(px(5.))
             .when(selected, |this| this.bg(theme.selected))
             .when(!selected, |this| this.hover(|style| style.bg(theme.hover)));
-        match &self.rows[index] {
+        let content = match &self.rows[index] {
             PathRow::Folder {
                 path,
                 label,
@@ -328,7 +327,13 @@ impl DetailsPanel {
                     )
                     .into_any_element()
             }
-        }
+        };
+        div()
+            .w_full()
+            .h(FILE_ROW_HEIGHT)
+            .px(px(4.))
+            .child(content)
+            .into_any_element()
     }
 
     fn render_message(&self, info: &CommitInfo, theme: &Theme) -> AnyElement {

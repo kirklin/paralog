@@ -18,6 +18,7 @@ pub struct Popup {
     view: AnyView,
     placement: Placement,
     _dismiss: Subscription,
+    kept: Vec<Subscription>,
 }
 
 impl Popup {
@@ -86,7 +87,19 @@ impl Popup {
             view: content.into(),
             placement,
             _dismiss: dismiss,
+            kept: Vec::new(),
         }
+    }
+
+    /// Keeps `subscription`, such as one to the popup's own events, as long as it is open.
+    pub fn keep(mut self, subscription: Subscription) -> Self {
+        self.kept.push(subscription);
+        self
+    }
+
+    /// The view shown, when it is a `T`.
+    pub fn view<T: 'static>(&self) -> Option<Entity<T>> {
+        self.view.clone().downcast::<T>().ok()
     }
 
     pub fn render(&self) -> AnyElement {

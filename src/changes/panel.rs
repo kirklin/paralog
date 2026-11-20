@@ -1203,11 +1203,10 @@ impl CommitPanel {
         } else {
             vec![index]
         };
-        div()
+        let content = div()
             .id(("change-row", index))
             .debug_selector(move || format!("change-row-{index}"))
-            .h(ROW_HEIGHT)
-            .mx(px(6.))
+            .size_full()
             .pr(px(6.))
             .pl(px(4.) + INDENT * row.depth as f32)
             .rounded(px(5.))
@@ -1294,7 +1293,12 @@ impl CommitPanel {
                 cx.listener(move |this, event: &MouseDownEvent, window, cx| {
                     this.open_context_menu(index, event.position, window, cx)
                 }),
-            )
+            );
+        div()
+            .w_full()
+            .h(ROW_HEIGHT)
+            .px(px(6.))
+            .child(content)
             .into_any_element()
     }
 

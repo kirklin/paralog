@@ -4,10 +4,13 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use gpui::{AppContext as _, HeadlessAppContext, WindowHandle, px, size};
+use gpui::{AppContext as _, HeadlessAppContext, WindowHandle, point, px, size};
+use paralog::branches::dialogs::{BlockedDialog, NewBranchDialog};
+use paralog::branches::{BranchCommand, Mode, RefTarget};
 use paralog::i18n::{Locale, set_locale};
+use paralog::log::model::RefKind;
 use paralog::log::view::FilterKind;
-use paralog::project::{Notice, Project};
+use paralog::project::{Notice, Project, Report};
 use paralog::workspace::{Tab, Workspace};
 use support::Fixture;
 use ui::ThemeMode;
@@ -126,6 +129,7 @@ fn main() {
         written: 0,
     };
     harness.cx.update(paralog::init);
+    support::hermetic_git();
 
     let fixture = Fixture::project();
     if wanted("log") {
@@ -308,6 +312,114 @@ fn main() {
             harness.close(window);
         }
     }
+    if wanted("branches") {
+        for variant in &VARIANTS[..2] {
+            let fixture = Fixture::project();
+            fixture.git(&["switch", "-q", "feat/login"]);
+            fixture.git(&["switch", "-q", "main"]);
+            let window = harness.open(fixture.path(), variant);
+            harness
+                .cx
+                .update(|cx| {
+                    window.update(cx, |workspace, window, cx| {
+                        workspace.show_branches(point(px(240.), px(36.)), window, cx);
+                        let popup = workspace.branch_popup().expect("the popup opens");
+                        popup.update(cx, |popup, cx| popup.pick("feat/wechat", window, cx));
+                    })
+                })
+                .expect("the window is open");
+            harness.cx.run_until_parked();
+            harness.capture(window, "scratch");
+            harness.capture(window, &format!("branch-popup-{}", variant.suffix));
+
+            harness
+                .cx
+                .update(|cx| {
+                    window.update(cx, |workspace, window, cx| {
+                        workspace.run_branch_command(
+                            BranchCommand::NewBranch {
+                                repos: vec![0],
+                                start: Some("origin/main".into()),
+                            },
+                            window,
+                            cx,
+                        );
+                        let dialog = workspace
+                            .modal_view::<NewBranchDialog>()
+                            .expect("the dialog opens");
+                        let name = dialog.read(cx).name().clone();
+                        name.update(cx, |input, cx| input.set_text("feat/login", cx));
+                    })
+                })
+                .expect("the window is open");
+            harness.cx.run_until_parked();
+            harness.capture(window, "scratch");
+            harness.capture(window, &format!("new-branch-{}", variant.suffix));
+            harness
+                .cx
+                .update(|cx| {
+                    window.update(cx, |workspace, _, cx| {
+                        if let Some(dialog) = workspace.modal_view::<NewBranchDialog>() {
+                            dialog.update(cx, |_, cx| cx.emit(gpui::DismissEvent));
+                        }
+                    })
+                })
+                .expect("the window is open");
+
+            harness
+                .cx
+                .update(|cx| {
+                    window.update(cx, |workspace, window, cx| {
+                        workspace.run_branch_command(
+                            BranchCommand::Compare(RefTarget::new(
+                                RefKind::Local,
+                                "feat/wechat",
+                                vec![0],
+                            )),
+                            window,
+                            cx,
+                        );
+                    })
+                })
+                .expect("the window is open");
+            harness.settle(Duration::from_secs(20), |cx| {
+                window.read(cx).is_ok_and(|workspace| {
+                    workspace
+                        .active_compare()
+                        .is_some_and(|compare| compare.read(cx).details().read(cx).info().is_some())
+                })
+            });
+            harness.capture(window, "scratch");
+            harness.capture(window, &format!("compare-{}", variant.suffix));
+            harness.close(window);
+
+            let diverged = Fixture::diverged();
+            let window = harness.open(diverged.path(), variant);
+            harness
+                .cx
+                .update(|cx| {
+                    window.update(cx, |workspace, window, cx| {
+                        workspace.run_branch_command(
+                            BranchCommand::Checkout {
+                                target: RefTarget::new(RefKind::Local, "other", vec![0]),
+                                mode: Mode::Plain,
+                            },
+                            window,
+                            cx,
+                        );
+                    })
+                })
+                .expect("the window is open");
+            harness.settle(Duration::from_secs(20), |cx| {
+                window
+                    .read(cx)
+                    .is_ok_and(|workspace| workspace.modal_view::<BlockedDialog>().is_some())
+            });
+            harness.capture(window, "scratch");
+            harness.capture(window, &format!("blocked-{}", variant.suffix));
+            harness.close(window);
+        }
+    }
     if wanted("console") {
         for variant in &VARIANTS[..2] {
             // The operations change the repository, so each round gets its own.
@@ -323,7 +435,7 @@ fn main() {
                         "删除分支",
                         |context| {
                             context.git(0, |git| git.args(["branch", "-d", "feat/wechat"]))?;
-                            Ok(None)
+                            Ok(Report::default())
                         },
                         cx,
                     );
@@ -339,7 +451,7 @@ fn main() {
                                     "Merge branch 'feat/wechat'",
                                 ])
                             })?;
-                            Ok(Some(Notice::new("已将 feat/wechat 合并到 main")))
+                            Ok(Notice::new("已将 feat/wechat 合并到 main").into())
                         },
                         cx,
                     );
@@ -357,7 +469,7 @@ fn main() {
                                      their signatures and the config errors exit with a code",
                                 ])
                             })?;
-                            Ok(Some(Notice::new("已新建标记 v0.3.0")))
+                            Ok(Notice::new("已新建标记 v0.3.0").into())
                         },
                         cx,
                     );

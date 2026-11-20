@@ -7,11 +7,15 @@ use std::time::Duration;
 use anyhow::{Context as _, Result};
 use gpui::{App, AppContext as _, Context, Entity, EventEmitter, SharedString, Task};
 use notify::Watcher as _;
+use rustc_hash::FxHashSet;
+use ui::ToastKind;
 use vcs::command::{Console, GitCommand, Output};
 use vcs::history::CommitStore;
 use vcs::refs::{self, Refs};
 
+use crate::branches::BranchCommand;
 use crate::changes::model::LocalChanges;
+use crate::log::model::RefKind;
 
 /// One repository of the project and what was last read from it.
 #[derive(Clone)]
@@ -21,24 +25,84 @@ pub struct RepoState {
     pub store: Arc<CommitStore>,
 }
 
-/// What an operation tells the user when it succeeds.
+/// A link under a notice that runs a command, such as restoring a deleted branch.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NoticeAction {
+    pub label: String,
+    pub command: BranchCommand,
+}
+
+/// What an operation tells the user when it ends.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Notice {
+    pub kind: ToastKind,
     pub title: String,
     pub detail: Option<String>,
+    pub actions: Vec<NoticeAction>,
 }
 
 impl Notice {
     pub fn new(title: impl Into<String>) -> Self {
         Self {
+            kind: ToastKind::Success,
             title: title.into(),
             detail: None,
+            actions: Vec::new(),
+        }
+    }
+
+    /// A notice about something that went wrong in a way the operation expected.
+    pub fn error(title: impl Into<String>) -> Self {
+        Self {
+            kind: ToastKind::Error,
+            ..Self::new(title)
+        }
+    }
+
+    pub fn info(title: impl Into<String>) -> Self {
+        Self {
+            kind: ToastKind::Info,
+            ..Self::new(title)
         }
     }
 
     pub fn detail(mut self, detail: impl Into<String>) -> Self {
         self.detail = Some(detail.into());
         self
+    }
+
+    pub fn action(mut self, label: impl Into<String>, command: BranchCommand) -> Self {
+        self.actions.push(NoticeAction {
+            label: label.into(),
+            command,
+        });
+        self
+    }
+}
+
+/// How an operation ended: what to tell the user and what to do next, such as asking how
+/// to deal with local changes in the way.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Report {
+    pub notice: Option<Notice>,
+    pub next: Option<BranchCommand>,
+}
+
+impl Report {
+    pub fn next(command: BranchCommand) -> Self {
+        Self {
+            notice: None,
+            next: Some(command),
+        }
+    }
+}
+
+impl From<Notice> for Report {
+    fn from(notice: Notice) -> Self {
+        Self {
+            notice: Some(notice),
+            next: None,
+        }
     }
 }
 
@@ -50,12 +114,14 @@ pub enum ProjectEvent {
     LoadFailed(String),
     /// A git command printed something.
     ConsoleChanged,
-    /// Operation `id` ended; `Ok` holds what to tell the user, if anything.
+    /// Operation `id` ended.
     OperationFinished {
         id: u64,
         title: SharedString,
-        result: Result<Option<Notice>, String>,
+        result: Result<Report, String>,
     },
+    /// The favorite branches changed.
+    FavoritesChanged,
 }
 
 /// What an operation can do while it runs off the main thread.
@@ -86,9 +152,23 @@ impl OperationContext {
         let command = command(GitCommand::new(state.repo.root()));
         vcs::command::run(&command, state.repo.name(), &self.console)
     }
+
+    /// `git` with `args` in repository `repo`, ready to run.
+    pub fn command<I, S>(&self, repo: usize, args: I) -> GitCommand
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<std::ffi::OsStr>,
+    {
+        GitCommand::new(self.repos[repo].repo.root()).args(args)
+    }
+
+    /// Runs `command` in repository `repo` and returns whatever it did.
+    pub fn run(&self, repo: usize, command: &GitCommand) -> Result<Output> {
+        vcs::command::run(command, self.repos[repo].repo.name(), &self.console)
+    }
 }
 
-type OperationFn = Box<dyn FnOnce(&OperationContext) -> Result<Option<Notice>> + Send>;
+type OperationFn = Box<dyn FnOnce(&OperationContext) -> Result<Report> + Send>;
 
 struct PendingOperation {
     id: u64,
@@ -179,6 +259,7 @@ pub struct Project {
     running: Option<SharedString>,
     queue: VecDeque<PendingOperation>,
     next_operation: u64,
+    favorites: FxHashSet<(RefKind, String)>,
     _load: Option<Task<()>>,
     _progress: Option<Task<()>>,
     _operation: Option<Task<()>>,
@@ -217,6 +298,24 @@ impl Project {
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_else(|| root.display().to_string());
+        // The main line starts out as a favorite: `main` or `master`, and the default branch
+        // of `origin`.
+        let mut favorites = FxHashSet::default();
+        for state in &repos {
+            for name in ["main", "master"] {
+                if state.refs.branch(name).is_some() {
+                    favorites.insert((RefKind::Local, name.to_owned()));
+                }
+            }
+            if let Some(default) = state.refs.default_branch() {
+                let kind = if state.refs.remote_branch(&default).is_some() {
+                    RefKind::Remote
+                } else {
+                    RefKind::Local
+                };
+                favorites.insert((kind, default));
+            }
+        }
         let project = cx.new(|cx| {
             // Commands print from threads of their own, so the views learn about new lines
             // on the next tick of the main thread, and at once when an operation ends.
@@ -251,6 +350,7 @@ impl Project {
                 running: None,
                 queue: VecDeque::new(),
                 next_operation: 0,
+                favorites,
                 _load: None,
                 _progress: None,
                 _operation: None,
@@ -287,6 +387,23 @@ impl Project {
         &self.console
     }
 
+    pub fn favorites(&self) -> &FxHashSet<(RefKind, String)> {
+        &self.favorites
+    }
+
+    pub fn is_favorite(&self, kind: RefKind, name: &str) -> bool {
+        self.favorites.contains(&(kind, name.to_owned()))
+    }
+
+    pub fn toggle_favorite(&mut self, kind: RefKind, name: &str, cx: &mut Context<Self>) {
+        let key = (kind, name.to_owned());
+        if !self.favorites.remove(&key) {
+            self.favorites.insert(key);
+        }
+        cx.emit(ProjectEvent::FavoritesChanged);
+        cx.notify();
+    }
+
     fn flush_console(&mut self, cx: &mut Context<Self>) {
         if self.console_dirty.swap(false, Ordering::Relaxed) {
             cx.emit(ProjectEvent::ConsoleChanged);
@@ -320,7 +437,7 @@ impl Project {
     pub fn run_operation(
         &mut self,
         title: impl Into<SharedString>,
-        run: impl FnOnce(&OperationContext) -> Result<Option<Notice>> + Send + 'static,
+        run: impl FnOnce(&OperationContext) -> Result<Report> + Send + 'static,
         cx: &mut Context<Self>,
     ) -> u64 {
         let id = self.next_operation;

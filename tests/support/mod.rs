@@ -322,6 +322,21 @@ impl Fixture {
 }
 
 impl Fixture {
+    /// A repository where `other` changed the first line of `list.txt` and the working tree
+    /// of `main` changed its last line, so checking `other` out runs into the local change.
+    pub fn diverged() -> Self {
+        let fixture = Self::empty();
+        fixture.write("list.txt", "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n");
+        fixture.git(&["add", "-A"]);
+        fixture.git(&["commit", "-q", "-m", "start the list"]);
+        fixture.git(&["switch", "-q", "-c", "other"]);
+        fixture.write("list.txt", "one\n2\n3\n4\n5\n6\n7\n8\n9\n10\n");
+        fixture.git(&["commit", "-q", "-am", "spell out the first line"]);
+        fixture.git(&["switch", "-q", "main"]);
+        fixture.write("list.txt", "1\n2\n3\n4\n5\n6\n7\n8\n9\nten\n");
+        fixture
+    }
+
     /// Leaves work in progress in the working tree: edits, a deletion, a staged rename, a
     /// staged new file and two untracked files.
     pub fn edit_working_tree(&self) {
@@ -404,6 +419,33 @@ pub fn open_workspace<'a>(
         })
     });
     (workspace, cx)
+}
+
+/// Clicks the middle of the element marked `selector`.
+pub fn click(selector: impl Into<String>, cx: &mut gpui::VisualTestContext) {
+    let selector = selector.into();
+    cx.run_until_parked();
+    let bounds = cx
+        .debug_bounds(Box::leak(selector.clone().into_boxed_str()))
+        .unwrap_or_else(|| panic!("{selector} is on screen"));
+    cx.simulate_click(bounds.center(), gpui::Modifiers::none());
+    cx.run_until_parked();
+}
+
+/// The titles of the notices on screen, oldest first.
+pub fn toast_titles(
+    workspace: &gpui::Entity<paralog::workspace::Workspace>,
+    cx: &mut gpui::VisualTestContext,
+) -> Vec<String> {
+    workspace.read_with(cx, |workspace, cx| {
+        workspace
+            .toasts()
+            .read(cx)
+            .titles()
+            .into_iter()
+            .map(|title| title.to_string())
+            .collect()
+    })
 }
 
 /// Waits until no operation runs and the history and the changes are read again.

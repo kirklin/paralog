@@ -7,7 +7,7 @@ use vcs::partial::{HunkKey, PartialText};
 use vcs::status::{LocalChange, StatusKind};
 
 use crate::i18n::{fill, t};
-use crate::project::{Notice, OperationContext};
+use crate::project::{Notice, OperationContext, Report};
 
 fn nul_separated(paths: &[String]) -> Vec<u8> {
     let mut bytes = Vec::new();
@@ -24,7 +24,7 @@ pub fn rollback(
     context: &OperationContext,
     files: Vec<(usize, LocalChange)>,
     delete_added: bool,
-) -> Result<Option<Notice>> {
+) -> Result<Report> {
     let count = files.len();
     let mut by_repo: BTreeMap<usize, (Vec<String>, Vec<String>)> = BTreeMap::new();
     for (repo, change) in files {
@@ -79,17 +79,11 @@ pub fn rollback(
             }
         }
     }
-    Ok(Some(Notice::new(fill(
-        t().rolled_back,
-        &[("count", &count)],
-    ))))
+    Ok(Notice::new(fill(t().rolled_back, &[("count", &count)])).into())
 }
 
 /// Starts tracking untracked files.
-pub fn add_to_git(
-    context: &OperationContext,
-    files: Vec<(usize, String)>,
-) -> Result<Option<Notice>> {
+pub fn add_to_git(context: &OperationContext, files: Vec<(usize, String)>) -> Result<Report> {
     let count = files.len();
     let mut by_repo: BTreeMap<usize, Vec<String>> = BTreeMap::new();
     for (repo, path) in files {
@@ -101,26 +95,17 @@ pub fn add_to_git(
                 .stdin(nul_separated(&paths))
         })?;
     }
-    Ok(Some(Notice::new(fill(
-        t().added_to_git,
-        &[("count", &count)],
-    ))))
+    Ok(Notice::new(fill(t().added_to_git, &[("count", &count)])).into())
 }
 
 /// Moves files of the working trees to the Trash.
-pub fn move_to_trash(
-    context: &OperationContext,
-    files: Vec<(usize, String)>,
-) -> Result<Option<Notice>> {
+pub fn move_to_trash(context: &OperationContext, files: Vec<(usize, String)>) -> Result<Report> {
     let paths: Vec<PathBuf> = files
         .iter()
         .map(|(repo, path)| context.repos[*repo].repo.root().join(path))
         .collect();
     trash::delete_all(&paths).context("the files can be moved to the Trash")?;
-    Ok(Some(Notice::new(fill(
-        t().moved_to_trash,
-        &[("count", &paths.len())],
-    ))))
+    Ok(Notice::new(fill(t().moved_to_trash, &[("count", &paths.len())])).into())
 }
 
 /// The `.gitignore` line that matches exactly `path` from the top of the working tree.
@@ -139,10 +124,7 @@ pub fn ignore_pattern(path: &str) -> String {
 }
 
 /// Adds a line for each of `files` to the `.gitignore` at the top of its repository.
-pub fn add_to_gitignore(
-    context: &OperationContext,
-    files: Vec<(usize, String)>,
-) -> Result<Option<Notice>> {
+pub fn add_to_gitignore(context: &OperationContext, files: Vec<(usize, String)>) -> Result<Report> {
     let mut by_repo: BTreeMap<usize, Vec<String>> = BTreeMap::new();
     for (repo, path) in files {
         by_repo.entry(repo).or_default().push(path);
@@ -166,7 +148,7 @@ pub fn add_to_gitignore(
         std::fs::write(&file, content)
             .with_context(|| format!("{} can be written", file.display()))?;
     }
-    Ok(Some(Notice::new(t().added_to_gitignore)))
+    Ok(Notice::new(t().added_to_gitignore).into())
 }
 
 /// Takes block `hunk` out of the working tree version of `path`, putting back what `HEAD`
