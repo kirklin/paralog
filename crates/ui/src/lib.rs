@@ -1,0 +1,51 @@
+mod actions;
+mod button;
+mod checkbox;
+mod icon;
+mod input_field;
+mod label;
+mod menu;
+mod modal;
+mod popup;
+mod scrollbar;
+mod splitter;
+mod text_input;
+mod theme;
+mod tooltip;
+
+use std::borrow::Cow;
+
+use gpui::App;
+
+pub use actions::*;
+pub use button::*;
+pub use checkbox::*;
+pub use icon::*;
+pub use input_field::*;
+pub use label::*;
+pub use menu::*;
+pub use modal::*;
+pub use popup::*;
+pub use scrollbar::*;
+pub use splitter::*;
+pub use text_input::*;
+pub use theme::*;
+pub use tooltip::*;
+
+/// Loads the icon font, installs the light palette and binds the keys the components
+/// listen to. Call once before opening the first window.
+pub fn init(cx: &mut App) {
+    cx.text_system()
+        .add_fonts(vec![Cow::Borrowed(lucide_icons::LUCIDE_FONT_BYTES)])
+        .expect("the icon font is valid");
+    cx.set_global(Theme::light());
+    actions::bind_keys(cx);
+}
+
+/// Switches the palette, redrawing every window.
+pub fn set_appearance(appearance: Appearance, cx: &mut App) {
+    if cx.theme().appearance != appearance {
+        cx.set_global(Theme::for_appearance(appearance));
+        cx.refresh_windows();
+    }
+}
