@@ -358,7 +358,7 @@ fn read_remotes(repo: &gix::Repository) -> Result<Vec<Remote>> {
     Ok(remotes)
 }
 
-fn read_stashes(repo: &gix::Repository) -> Result<Vec<StashEntry>> {
+pub(crate) fn read_stashes(repo: &gix::Repository) -> Result<Vec<StashEntry>> {
     let Some(reference) = repo
         .try_find_reference("refs/stash")
         .context("the stash can be read")?
