@@ -3,7 +3,7 @@ use ui::Radio;
 
 use super::{SettingsDialog, group, hint, indented};
 use crate::i18n::t;
-use crate::settings::{AfterPatch, UpdateMethod};
+use crate::settings::{AfterPatch, EmptyChangelist, UpdateMethod};
 
 impl SettingsDialog {
     /// The questions the app asks before or after some operations.
@@ -75,5 +75,73 @@ impl SettingsDialog {
                         )),
                 ),
             )
+    }
+
+    /// How the app sorts changes into changelists by itself.
+    pub(super) fn render_changelists(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let has_project = self.project.is_some();
+        let chosen = self.empty_changelist;
+        let empty_choice = |id: &'static str,
+                            label: &'static str,
+                            choice: EmptyChangelist,
+                            cx: &mut Context<Self>| {
+            Radio::new(id, chosen == choice)
+                .label(label)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.change(|this| this.empty_changelist = choice, cx)
+                }))
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(14.))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .child(self.toggle(
+                        "settings-auto-changelists",
+                        t().create_changelists_automatically,
+                        self.changelists.create_automatically,
+                        cx,
+                        |this| {
+                            this.changelists.create_automatically =
+                                !this.changelists.create_automatically
+                        },
+                    ))
+                    .child(
+                        div()
+                            .pl(px(20.))
+                            .child(hint(t().create_changelists_hint, cx)),
+                    ),
+            )
+            .when(has_project, |this| {
+                this.child(
+                    group(t().empty_changelist_title, cx)
+                        .child(
+                            indented()
+                                .child(empty_choice(
+                                    "settings-empty-ask",
+                                    t().ask_every_time,
+                                    EmptyChangelist::Ask,
+                                    cx,
+                                ))
+                                .child(empty_choice(
+                                    "settings-empty-keep",
+                                    t().keep_it,
+                                    EmptyChangelist::Keep,
+                                    cx,
+                                ))
+                                .child(empty_choice(
+                                    "settings-empty-remove",
+                                    t().remove_silently,
+                                    EmptyChangelist::Remove,
+                                    cx,
+                                )),
+                        )
+                        .child(hint(t().project_only, cx)),
+                )
+            })
     }
 }

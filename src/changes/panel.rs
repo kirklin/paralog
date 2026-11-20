@@ -314,6 +314,8 @@ impl CommitPanel {
                         this.keep_changelists(cx);
                         this.rebuild(cx);
                     }
+                    // The workspace asks what becomes of them.
+                    LocalChangesEvent::ListsEmptied(_) => {}
                 },
             ),
             cx.subscribe(&project, |this, _, event: &ProjectEvent, cx| {
@@ -1700,6 +1702,28 @@ impl CommitPanel {
                 );
             });
         }
+        // The lists the commit takes files from, which it may leave empty.
+        let lists: Vec<u32> = {
+            let changes = self.changes.read(cx);
+            let keys = match &prepared.kind {
+                Prepared::Chosen { .. } => changes.included(),
+                Prepared::Staged { repos, .. } => changes
+                    .statuses()
+                    .iter()
+                    .enumerate()
+                    .filter(|(repo, _)| repos.contains(repo))
+                    .flat_map(|(repo, status)| {
+                        status
+                            .changes
+                            .iter()
+                            .map(move |change| FileKey::new(repo, change.path.clone()))
+                    })
+                    .collect(),
+            };
+            keys.iter()
+                .map(|key| changes.changelists().list_of(key))
+                .collect()
+        };
         let id = self.project.update(cx, |project, cx| match prepared.kind {
             Prepared::Chosen { plan, options } => project.run_operation(
                 t().commit,
@@ -1717,6 +1741,8 @@ impl CommitPanel {
                 cx,
             ),
         });
+        self.changes
+            .update(cx, |changes, _| changes.watch_for_emptied(id, lists));
         self.pending = Some(PendingCommit {
             id,
             message: prepared.message,

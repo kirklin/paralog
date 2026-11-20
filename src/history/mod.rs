@@ -131,6 +131,13 @@ pub enum HistoryCommand {
         from: ObjectId,
         to: ObjectId,
     },
+    /// A commit was undone: puts its message into the commit panel and, when the settings
+    /// say so, offers a changelist for `files`, its changes.
+    Undone {
+        repo: usize,
+        message: String,
+        files: Vec<String>,
+    },
     /// Rebases the current branch from `base` on, step by step; opens the editor of the
     /// steps when they are absent.
     Rebase {
@@ -180,6 +187,16 @@ pub enum HistoryCommand {
 }
 
 impl HistoryCommand {
+    /// For a cherry-pick or a revert, its repository and the first commit it applies.
+    pub fn applied_commit(&self) -> Option<(usize, ObjectId)> {
+        match self {
+            Self::CherryPick { repo, commits, .. } | Self::Revert { repo, commits } => {
+                commits.first().map(|commit| (*repo, *commit))
+            }
+            _ => None,
+        }
+    }
+
     /// What the command is called while it runs and in the notice when it fails.
     pub fn title(&self) -> String {
         let count =
@@ -190,7 +207,7 @@ impl HistoryCommand {
             Self::Reset { commit, .. } => {
                 fill(t().resetting_to, &[("name", &short_hash(commit, 8))])
             }
-            Self::Undo { .. } => t().undo_commit.to_owned(),
+            Self::Undo { .. } | Self::Undone { .. } => t().undo_commit.to_owned(),
             Self::RestoreHead { .. } => t().undo_drop.to_owned(),
             Self::PatchCreated { .. } => t().create_patch.to_owned(),
             Self::Reword { .. } => t().reword.to_owned(),

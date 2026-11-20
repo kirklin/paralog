@@ -113,7 +113,9 @@ impl DiffView {
                 &changes,
                 |this, _, event: &LocalChangesEvent, cx| match event {
                     LocalChangesEvent::StatusChanged if this.shows_worktree() => this.reload(cx),
-                    LocalChangesEvent::StatusChanged | LocalChangesEvent::ChangelistsChanged => {}
+                    LocalChangesEvent::StatusChanged
+                    | LocalChangesEvent::ChangelistsChanged
+                    | LocalChangesEvent::ListsEmptied(_) => {}
                     LocalChangesEvent::InclusionChanged => cx.notify(),
                 },
             );

@@ -66,6 +66,7 @@ pub struct Settings {
     pub file_colors: FileColors,
     /// What the app asks before or after some operations.
     pub confirm: ConfirmSettings,
+    pub changelists: ChangelistSettings,
 }
 
 /// What happens once a patch file is written.
@@ -96,6 +97,15 @@ impl Default for ConfirmSettings {
             after_patch: AfterPatch::Ask,
         }
     }
+}
+
+/// How the app sorts changes into changelists by itself.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ChangelistSettings {
+    /// Gathers what a cherry-pick or a revert leaves to resolve in a changelist of its own,
+    /// and offers one for the changes of an undone commit.
+    pub create_automatically: bool,
 }
 
 /// Which columns a list of commits shows beside the subject.
@@ -335,6 +345,7 @@ impl Default for Settings {
             file_history: FileHistorySettings::default(),
             file_colors: FileColors::default(),
             confirm: ConfirmSettings::default(),
+            changelists: ChangelistSettings::default(),
         }
     }
 }
@@ -428,6 +439,19 @@ pub struct ProjectState {
     pub protected_branches: Option<Vec<String>>,
     /// The changelists in their order; one list of every change when there are none.
     pub changelists: Vec<SavedChangelist>,
+    /// What becomes of a changelist left without files once it isn't the active one.
+    pub empty_changelist: EmptyChangelist,
+}
+
+/// What becomes of a changelist left without files once it isn't the active one.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum EmptyChangelist {
+    /// Asks whether to delete it.
+    #[default]
+    Ask,
+    Keep,
+    Remove,
 }
 
 /// A changelist as kept between runs.

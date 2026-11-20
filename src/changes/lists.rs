@@ -122,6 +122,27 @@ impl Changelists {
         self.lists.iter().find(|list| list.name == name)
     }
 
+    /// A free name for a new list made from `text`, such as the subject of a commit: its
+    /// first line with each run of spaces made one, then `-1`, `-2` and so on while a list
+    /// has the name.
+    pub fn unique_name(&self, text: &str) -> String {
+        let base = text
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(!base.is_empty(), "a list is named after some text");
+        if self.named(&base).is_none() {
+            return base;
+        }
+        (1..)
+            .map(|number| format!("{base}-{number}"))
+            .find(|name| self.named(name).is_none())
+            .expect("a numbered name is free")
+    }
+
     /// The list file `key` is in; a file no list holds yet joins the active one.
     pub fn list_of(&self, key: &FileKey) -> u32 {
         self.files.get(key).copied().unwrap_or(self.active)
@@ -256,5 +277,20 @@ mod tests {
         assert_eq!(lists.lists().len(), 1);
         assert_eq!(lists.list_of(&FileKey::new(0, "b.txt")), 0);
         assert_eq!(lists.create("Next"), 1, "ids follow the highest one");
+    }
+
+    #[test]
+    fn names_made_from_text_are_free() {
+        let mut lists = Changelists::new("Changes");
+        assert_eq!(
+            lists.unique_name("fix:  keep   the exit code\n\nbody"),
+            "fix: keep the exit code"
+        );
+        lists.create("fix: keep the exit code");
+        lists.create("fix: keep the exit code-1");
+        assert_eq!(
+            lists.unique_name("fix: keep the exit code"),
+            "fix: keep the exit code-2"
+        );
     }
 }

@@ -85,6 +85,22 @@ impl ChangelistDialog {
         cx.notify();
     }
 
+    /// Whether the new list becomes the active one.
+    pub fn makes_active(&self) -> bool {
+        self.make_active
+    }
+
+    /// Fills in `name` for a new list that becomes the active one, for the user to take or
+    /// change.
+    pub fn suggest(&mut self, name: &str, cx: &mut Context<Self>) {
+        self.name.update(cx, |input, cx| {
+            input.set_text(name.to_owned(), cx);
+            input.select_all_text(cx);
+        });
+        self.make_active = true;
+        cx.notify();
+    }
+
     pub fn problem(&self, cx: &App) -> Option<SharedString> {
         let name = self.name.read(cx).text();
         name_problem(self.changes.read(cx).changelists(), name, self.editing)

@@ -762,6 +762,7 @@ pub struct ConfirmDialog {
     title: SharedString,
     detail: SharedString,
     confirm_label: SharedString,
+    cancel_label: SharedString,
     /// Whether the button that goes ahead warns that it destroys something.
     destructive: bool,
     action: Option<ConfirmAction>,
@@ -791,6 +792,7 @@ impl ConfirmDialog {
             title: title.into(),
             detail: detail.into(),
             confirm_label: confirm_label.into(),
+            cancel_label: t().cancel.into(),
             destructive: true,
             action: Some(Box::new(action)),
             remember: None,
@@ -811,6 +813,12 @@ impl ConfirmDialog {
 
     pub fn detail(&self) -> &SharedString {
         &self.detail
+    }
+
+    /// Names the button that doesn't go ahead `label`, in place of "Cancel".
+    pub fn cancel_label(mut self, label: impl Into<SharedString>) -> Self {
+        self.cancel_label = label.into();
+        self
     }
 
     /// Offers a box that stops the question; when it is ticked, `remember` gets whether the
@@ -878,7 +886,7 @@ impl Render for ConfirmDialog {
                 ui::dialog_footer()
                     .child(
                         Button::new("confirm-cancel")
-                            .label(t().cancel)
+                            .label(self.cancel_label.clone())
                             .on_click(cx.listener(|this, _, _, cx| this.cancel(cx))),
                     )
                     .child(

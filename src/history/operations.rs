@@ -158,15 +158,27 @@ pub fn undo(context: &OperationContext, repo: usize, commit: ObjectId) -> Result
         bail!("{commit} is no longer the last commit");
     }
     let details = details(context, repo, commit)?;
-    let parent = details
+    let parent = *details
         .parents
         .first()
-        .context("the first commit can't be undone")?
-        .to_string();
-    context.git(repo, |git| git.args(["reset", "--soft", parent.as_str()]))?;
+        .context("the first commit can't be undone")?;
+    let files =
+        vcs::changes::between_commits(&context.repos[repo].repo.gix(), Some(parent), commit)?
+            .into_iter()
+            .map(|change| change.path)
+            .collect();
+    let target = parent.to_string();
+    context.git(repo, |git| git.args(["reset", "--soft", target.as_str()]))?;
     Ok(Report {
         notice: Some(Notice::new(t().undone)),
-        next: Some(HistoryCommand::FillMessage(details.message).into()),
+        next: Some(
+            HistoryCommand::Undone {
+                repo,
+                message: details.message,
+                files,
+            }
+            .into(),
+        ),
     })
 }
 

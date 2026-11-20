@@ -20,6 +20,7 @@ use crate::branches::popup::{BranchPopup, BranchPopupEvent, Stopped};
 use crate::branches::{BranchCommand, Mode, RefTarget, operations};
 use crate::changes::changelist_dialogs::{ChangelistDialog, MoveToChangelistDialog};
 use crate::changes::check_dialog::{CommitCheckDialog, CommitDecision};
+use crate::changes::model::{FileKey, LocalChangesEvent};
 use crate::changes::panel::{ChangelistRequest, CommitPanel, CommitPanelEvent};
 use crate::changes::rollback::RollbackDialog;
 use crate::commands::Command;
@@ -54,7 +55,8 @@ use crate::remote::{PushSpec, RemoteCommand};
 use crate::revision::{RevisionEvent, RevisionView};
 use crate::settings::dialog::{Category, SettingsApplied, SettingsDialog, restart_question};
 use crate::settings::{
-    self, AfterPatch, IncomingCheck, SavedTab, SavedWindow, SettingsStore, UpdateMethod,
+    self, AfterPatch, EmptyChangelist, IncomingCheck, SavedTab, SavedWindow, SettingsStore,
+    UpdateMethod,
 };
 use crate::stash::StashCommand;
 use crate::stash::dialogs::{StashBranchDialog, StashDialog};
@@ -245,7 +247,17 @@ impl Workspace {
         let worktrees = cx.new(|cx| WorktreesView::new(project.clone(), cx));
         let toasts = cx.new(|_| Toasts::new());
         let layout = settings::project(cx, project.read(cx).root()).layout;
+        let changes = project.read(cx).changes().clone();
         let subscriptions = vec![
+            cx.subscribe_in(
+                &changes,
+                window,
+                |this, _, event: &LocalChangesEvent, window, cx| {
+                    if let LocalChangesEvent::ListsEmptied(lists) = event {
+                        this.lists_emptied(lists.clone(), window, cx);
+                    }
+                },
+            ),
             cx.observe_window_appearance(window, |_, window, cx| settings::apply_theme(window, cx)),
             cx.observe_global_in::<SettingsStore>(window, |_, window, cx| {
                 settings::apply_theme(window, cx)
@@ -721,6 +733,85 @@ impl Workspace {
         }
     }
 
+    /// Deletes changelists `lists`, left without files while another list is active, or
+    /// asks whether to, as the project's settings say.
+    fn lists_emptied(&mut self, lists: Vec<u32>, window: &mut Window, cx: &mut Context<Self>) {
+        let root = self.project.read(cx).root().to_path_buf();
+        let changes = self.project.read(cx).changes().clone();
+        let remove = {
+            let changes = changes.clone();
+            let lists = lists.clone();
+            move |cx: &mut App| {
+                changes.update(cx, |changes, cx| {
+                    for &id in &lists {
+                        if changes.changelists().get(id).is_some()
+                            && changes.changelists().active() != id
+                        {
+                            changes.remove_changelist(id, cx);
+                        }
+                    }
+                })
+            }
+        };
+        match settings::project(cx, &root).empty_changelist {
+            EmptyChangelist::Keep => {}
+            EmptyChangelist::Remove => remove(cx),
+            EmptyChangelist::Ask => {
+                let names = {
+                    let changelists = changes.read(cx).changelists();
+                    lists
+                        .iter()
+                        .filter_map(|id| changelists.get(*id))
+                        .map(|list| list.name.clone())
+                        .collect::<Vec<_>>()
+                        .join(t().list_separator)
+                };
+                let dialog = cx.new(|cx| {
+                    ConfirmDialog::new(
+                        t().remove_empty_changelist_title,
+                        fill(t().remove_empty_changelist_detail, &[("name", &names)]),
+                        t().delete,
+                        move |_, cx| remove(cx),
+                        cx,
+                    )
+                    .cancel_label(t().keep_it)
+                    .dont_ask_again(move |went_ahead, cx| {
+                        let choice = if went_ahead {
+                            EmptyChangelist::Remove
+                        } else {
+                            EmptyChangelist::Keep
+                        };
+                        settings::update_project(cx, &root, |state| {
+                            state.empty_changelist = choice
+                        });
+                    })
+                });
+                self.open_modal(dialog, window, cx);
+            }
+        }
+    }
+
+    /// Offers a new changelist named after `subject` for `files`, active once made.
+    fn offer_changelist(
+        &mut self,
+        subject: &str,
+        files: Vec<FileKey>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if subject.trim().is_empty() {
+            return;
+        }
+        let changes = self.project.read(cx).changes().clone();
+        let name = changes.read(cx).changelists().unique_name(subject);
+        let dialog = cx.new(|cx| {
+            let mut dialog = ChangelistDialog::new(changes, None, files, window, cx);
+            dialog.suggest(&name, cx);
+            dialog
+        });
+        self.open_modal(dialog, window, cx);
+    }
+
     /// Drops `commits` of `repo`, asking first when they are pushed or the settings say so.
     fn drop_commits(
         &mut self,
@@ -778,6 +869,30 @@ impl Workspace {
             }
         });
         self.open_modal(dialog, window, cx);
+    }
+
+    /// Runs `command`, a cherry-pick or a revert starting with `commit` of `repo`, with the
+    /// changes it brings gathered in a changelist named after that commit.
+    fn apply_with_auto_list(
+        &mut self,
+        repo: usize,
+        commit: vcs::ObjectId,
+        command: HistoryCommand,
+        cx: &mut Context<Self>,
+    ) {
+        let message = self.message_of(repo, commit, cx);
+        let subject = message.lines().next().unwrap_or_default().trim().to_owned();
+        let changes = self.project.read(cx).changes().clone();
+        let id = self.project.update(cx, |project, cx| {
+            project.run_operation(
+                command.title(),
+                move |context| crate::history::operations::run(context, command),
+                cx,
+            )
+        });
+        if !subject.is_empty() {
+            changes.update(cx, |changes, cx| changes.begin_auto_list(&subject, id, cx));
+        }
     }
 
     /// Shows the patch written to `path` in its folder, or asks whether to, as the settings
@@ -1068,6 +1183,21 @@ impl Workspace {
             }
             HistoryCommand::Drop { repo, commits } => self.drop_commits(repo, commits, window, cx),
             HistoryCommand::PatchCreated { path } => self.patch_created(path, window, cx),
+            HistoryCommand::Undone {
+                repo,
+                message,
+                files,
+            } => {
+                let subject = message.lines().next().unwrap_or_default().to_owned();
+                self.fill_commit_message(message, window, cx);
+                if settings::get(cx).changelists.create_automatically && !files.is_empty() {
+                    let files = files
+                        .into_iter()
+                        .map(|path| FileKey::new(repo, path))
+                        .collect();
+                    self.offer_changelist(&subject, files, window, cx);
+                }
+            }
             HistoryCommand::CreatePatch {
                 repo,
                 commits,
@@ -1146,7 +1276,13 @@ impl Workspace {
                 cx.notify();
             }
             HistoryCommand::MergeFile { repo, path } => self.open_merge(repo, path, window, cx),
-            command => run_history_operation(&project, command, cx),
+            command => match command
+                .applied_commit()
+                .filter(|_| settings::get(cx).changelists.create_automatically)
+            {
+                Some((repo, commit)) => self.apply_with_auto_list(repo, commit, command, cx),
+                None => run_history_operation(&project, command, cx),
+            },
         }
     }
 

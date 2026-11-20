@@ -9,7 +9,9 @@ use paralog::i18n::Locale;
 use paralog::log::model::RefKind;
 use paralog::remote::dialogs::UpdateProjectDialog;
 use paralog::settings::dialog::{Category, GitCheck, SettingsDialog};
-use paralog::settings::{AfterPatch, QUIET_TIME, SavedTab, Settings, SettingsStore, UpdateMethod};
+use paralog::settings::{
+    AfterPatch, EmptyChangelist, QUIET_TIME, SavedTab, Settings, SettingsStore, UpdateMethod,
+};
 use paralog::workspace::{Tab, Workspace};
 use support::{Fixture, click, open_changes, open_workspace, settle, wait};
 use ui::{
@@ -426,6 +428,25 @@ fn the_questions_follow_the_confirmation_page(cx: &mut TestAppContext) {
     assert_eq!(written.confirm.after_patch, AfterPatch::Reveal);
     let state = written.project(&root(&fixture)).cloned().unwrap();
     assert_eq!(state.update, Some(UpdateMethod::Merge));
+}
+
+#[gpui::test]
+fn the_changelists_follow_their_page(cx: &mut TestAppContext) {
+    let fixture = changed();
+    let (workspace, cx) = open_workspace(&fixture, cx);
+    cx.simulate_keystrokes("cmd-,");
+    let dialog = modal::<SettingsDialog>(&workspace, cx).expect("the settings open");
+
+    click("settings-category-changelists", cx);
+    click("checkbox-settings-auto-changelists", cx);
+    click("radio-settings-empty-remove", cx);
+    assert!(cx.update(|_, cx| dialog.read(cx).is_changed(cx)));
+    click("button-settings-confirm", cx);
+
+    let written = written(&fixture);
+    assert!(written.changelists.create_automatically);
+    let state = written.project(&root(&fixture)).cloned().unwrap();
+    assert_eq!(state.empty_changelist, EmptyChangelist::Remove);
 }
 
 /// Where `git` is found on the search path.

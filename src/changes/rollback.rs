@@ -5,6 +5,7 @@ use gpui::{
 use ui::{ActiveTheme, Button, CheckState, Checkbox};
 use vcs::status::{LocalChange, StatusKind};
 
+use super::model::FileKey;
 use crate::file_icon::file_icon;
 use crate::i18n::{fill, t};
 use crate::project::Project;
@@ -58,7 +59,16 @@ impl RollbackDialog {
         let files = std::mem::take(&mut self.files);
         let delete_added = self.delete_added;
         let unstaged = self.unstaged;
-        self.project.update(cx, |project, cx| {
+        // The lists the rollback takes files from, which it may leave empty.
+        let changes = self.project.read(cx).changes().clone();
+        let lists: Vec<u32> = {
+            let lists = changes.read(cx).changelists();
+            files
+                .iter()
+                .map(|(repo, change)| lists.list_of(&FileKey::new(*repo, change.path.clone())))
+                .collect()
+        };
+        let id = self.project.update(cx, |project, cx| {
             project.run_operation(
                 t().rollback,
                 move |context| {
@@ -73,8 +83,9 @@ impl RollbackDialog {
                     }
                 },
                 cx,
-            );
+            )
         });
+        changes.update(cx, |changes, _| changes.watch_for_emptied(id, lists));
         cx.emit(DismissEvent);
     }
 }

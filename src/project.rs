@@ -524,6 +524,8 @@ impl Project {
                 if this.background_fetch == Some(id) {
                     this.background_fetch = None;
                 }
+                this.changes
+                    .update(cx, |changes, _| changes.operation_finished(id));
                 this.flush_console(cx);
                 cx.emit(ProjectEvent::OperationFinished {
                     id,

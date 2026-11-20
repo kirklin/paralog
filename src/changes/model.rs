@@ -43,6 +43,21 @@ pub enum LocalChangesEvent {
     InclusionChanged,
     /// The changelists, or which list a file is in, changed.
     ChangelistsChanged,
+    /// Lists, by id, were left without files while another list is active, by a commit, a
+    /// rollback or a switch of the active list.
+    ListsEmptied(Vec<u32>),
+}
+
+/// The changelist made for the changes a cherry-pick or a revert brings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct AutoList {
+    id: u32,
+    /// The list active before, active again once the operation is over.
+    previous: u32,
+    /// The operation the list was made for.
+    operation: u64,
+    /// That operation ended, perhaps stopping halfway for conflicts.
+    ended: bool,
 }
 
 /// The changes in the working trees of the project and which of them the next commit takes.
@@ -60,6 +75,13 @@ pub struct LocalChanges {
     lists: Changelists,
     /// The tracked changes as last read, to tell which are new.
     seen: FxHashSet<FileKey>,
+    /// Repositories in the middle of a cherry-pick or a revert, as last read.
+    picking: Vec<bool>,
+    auto_list: Option<AutoList>,
+    /// Lists to check for being left without files once an operation ends, by operation.
+    watched: FxHashMap<u64, Vec<u32>>,
+    /// Lists to check the next time the working trees are read.
+    checking: Vec<u32>,
     cancel: Arc<AtomicBool>,
     refreshing: bool,
     _refresh: Option<Task<()>>,
@@ -86,6 +108,10 @@ impl LocalChanges {
             left_out: FxHashMap::default(),
             lists: Changelists::new(crate::i18n::t().changes_group),
             seen: FxHashSet::default(),
+            picking: Vec::new(),
+            auto_list: None,
+            watched: FxHashMap::default(),
+            checking: Vec::new(),
             cancel: Arc::new(AtomicBool::new(false)),
             refreshing: false,
             _refresh: None,
@@ -148,14 +174,19 @@ impl LocalChanges {
             let cancel = cancel.clone();
             async move {
                 let mut statuses = Vec::with_capacity(repos.len());
+                let mut picking = Vec::with_capacity(repos.len());
                 for state in &repos {
                     statuses.push(Arc::new(vcs::status::read(
                         &state.repo,
                         show_ignored,
                         cancel.clone(),
                     )?));
+                    picking.push(matches!(
+                        vcs::refs::operation(&state.repo.gix()),
+                        Some(Operation::CherryPick | Operation::Revert)
+                    ));
                 }
-                anyhow::Ok(statuses)
+                anyhow::Ok((statuses, picking))
             }
         });
         self._refresh = Some(cx.spawn(async move |this, cx| {
@@ -167,12 +198,16 @@ impl LocalChanges {
                 this.refreshing = false;
                 this.loaded = true;
                 match result {
-                    Ok(statuses) => {
+                    Ok((statuses, picking)) => {
                         this.error = None;
                         this.statuses = statuses;
                         this.merging = merging;
+                        this.picking = picking;
                         this.prune();
                         this.sort_into_lists(cx);
+                        this.settle_auto_list(cx);
+                        let checking = std::mem::take(&mut this.checking);
+                        this.report_emptied(checking, cx);
                     }
                     Err(error) => this.error = Some(format!("{error:#}")),
                 }
@@ -385,8 +420,16 @@ impl LocalChanges {
     }
 
     /// Makes changelist `id` the one new changes join and the next commit takes, in place of
-    /// the files of the other lists.
+    /// the files of the other lists; the list active before is reported when it has no files.
     pub fn set_active_changelist(&mut self, id: u32, cx: &mut Context<Self>) {
+        let previous = self.lists.active();
+        self.activate(id, cx);
+        if previous != id {
+            self.report_emptied([previous], cx);
+        }
+    }
+
+    fn activate(&mut self, id: u32, cx: &mut Context<Self>) {
         self.lists.set_active(id);
         let (inside, outside): (Vec<FileKey>, Vec<FileKey>) = self
             .seen
@@ -396,6 +439,86 @@ impl LocalChanges {
         cx.emit(LocalChangesEvent::ChangelistsChanged);
         self.set_included(&outside, false, cx);
         self.set_included(&inside, true, cx);
+    }
+
+    /// Makes a changelist named after `subject`, the subject of a commit to cherry-pick or
+    /// revert in operation `operation`, the active one, for the changes the operation brings.
+    /// Once the operation is over, the list active before is active again and the new list
+    /// goes when it has no files.
+    pub fn begin_auto_list(&mut self, subject: &str, operation: u64, cx: &mut Context<Self>) {
+        let previous = self.lists.active();
+        let id = self.lists.create(&self.lists.unique_name(subject));
+        self.activate(id, cx);
+        self.auto_list = Some(AutoList {
+            id,
+            previous,
+            operation,
+            ended: false,
+        });
+        cx.notify();
+    }
+
+    /// Operation `id` of the project ended, and its changes are read next.
+    pub fn operation_finished(&mut self, id: u64) {
+        if let Some(auto) = &mut self.auto_list
+            && auto.operation == id
+        {
+            auto.ended = true;
+        }
+        if let Some(lists) = self.watched.remove(&id) {
+            self.checking.extend(lists);
+        }
+    }
+
+    /// Checks lists `lists` for being left without files once operation `operation`, which
+    /// takes files from them, ends.
+    pub fn watch_for_emptied(&mut self, operation: u64, lists: Vec<u32>) {
+        self.watched.entry(operation).or_default().extend(lists);
+    }
+
+    /// Puts the list active before the automatic list back once the operation it was made
+    /// for is over, with nothing stopped halfway, and deletes the automatic list when empty.
+    fn settle_auto_list(&mut self, cx: &mut Context<Self>) {
+        let Some(auto) = self.auto_list else {
+            return;
+        };
+        if !auto.ended || self.picking.iter().any(|picking| *picking) {
+            return;
+        }
+        self.auto_list = None;
+        if self.lists.get(auto.id).is_none() {
+            return;
+        }
+        if self.lists.active() == auto.id && self.lists.get(auto.previous).is_some() {
+            self.activate(auto.previous, cx);
+        }
+        if self.lists.active() != auto.id && self.lists.files_in(auto.id).is_empty() {
+            self.lists.remove(auto.id);
+            cx.emit(LocalChangesEvent::ChangelistsChanged);
+        }
+        cx.notify();
+    }
+
+    /// Reports which of lists `lists` have no files while another list is active, leaving
+    /// out the list named as the first one of a project is.
+    fn report_emptied(&mut self, lists: impl IntoIterator<Item = u32>, cx: &mut Context<Self>) {
+        let default_name = crate::i18n::t().changes_group;
+        let mut emptied: Vec<u32> = lists
+            .into_iter()
+            .filter(|id| {
+                *id != self.lists.active()
+                    && self
+                        .lists
+                        .get(*id)
+                        .is_some_and(|list| list.name != default_name)
+                    && self.lists.files_in(*id).is_empty()
+            })
+            .collect();
+        emptied.sort_unstable();
+        emptied.dedup();
+        if !emptied.is_empty() {
+            cx.emit(LocalChangesEvent::ListsEmptied(emptied));
+        }
     }
 
     /// Moves files `keys` into changelist `id`; they go into the next commit when it is the

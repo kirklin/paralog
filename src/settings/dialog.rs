@@ -19,8 +19,8 @@ use ui::{
 
 use super::gpg::GpgSigning;
 use super::{
-    CommitSettings, ConfirmSettings, FileColors, FileHistorySettings, LogSettings, PushSettings,
-    RemoteSettings, UpdateMethod, appearance,
+    ChangelistSettings, CommitSettings, ConfirmSettings, EmptyChangelist, FileColors,
+    FileHistorySettings, LogSettings, PushSettings, RemoteSettings, UpdateMethod, appearance,
 };
 use crate::branches::dialogs::ConfirmDialog;
 use crate::i18n::{Locale, fill, t};
@@ -32,6 +32,7 @@ pub enum Category {
     Appearance,
     Code,
     System,
+    Changelists,
     Confirmation,
     FileColors,
     Log,
@@ -42,7 +43,8 @@ impl Category {
     /// The settings of the app itself.
     const GENERAL: [Category; 3] = [Category::Appearance, Category::Code, Category::System];
     /// The settings of how the app works with Git, listed under a heading of their own.
-    const VERSION_CONTROL: [Category; 4] = [
+    const VERSION_CONTROL: [Category; 5] = [
+        Category::Changelists,
         Category::Confirmation,
         Category::FileColors,
         Category::Log,
@@ -54,6 +56,7 @@ impl Category {
             Category::Appearance => t().appearance,
             Category::Code => t().code_settings,
             Category::System => t().system_settings,
+            Category::Changelists => t().changelists_settings,
             Category::Confirmation => t().confirmation,
             Category::FileColors => t().file_colors,
             Category::Log => t().log_settings,
@@ -66,6 +69,7 @@ impl Category {
             Category::Appearance => "appearance",
             Category::Code => "code",
             Category::System => "system",
+            Category::Changelists => "changelists",
             Category::Confirmation => "confirmation",
             Category::FileColors => "file-colors",
             Category::Log => "log",
@@ -110,6 +114,8 @@ pub struct SettingsDialog {
     file_history: FileHistorySettings,
     file_colors: FileColors,
     confirm: ConfirmSettings,
+    changelists: ChangelistSettings,
+    empty_changelist: EmptyChangelist,
     /// The status whose color the colors page shows.
     color_status: FileStatus,
     color_picker: Entity<ColorPicker>,
@@ -242,6 +248,8 @@ impl SettingsDialog {
             file_history: settings.file_history,
             file_colors: settings.file_colors.clone(),
             confirm: settings.confirm,
+            changelists: settings.changelists,
+            empty_changelist: state.empty_changelist,
             color_status: FileStatus::Modified,
             color_picker,
             git,
@@ -386,7 +394,8 @@ impl SettingsDialog {
         let project_changed = self.project.is_some()
             && (self.update != state.update
                 || project_git != state.git
-                || self.protected_patterns(cx) != crate::protected::patterns(&state));
+                || self.protected_patterns(cx) != crate::protected::patterns(&state)
+                || self.empty_changelist != state.empty_changelist);
         self.theme != settings.theme
             || self.accent != settings.accent
             || self.code_theme != settings.code_theme
@@ -402,6 +411,7 @@ impl SettingsDialog {
             || self.file_history != settings.file_history
             || self.file_colors != settings.file_colors
             || self.confirm != settings.confirm
+            || self.changelists != settings.changelists
             || project_changed
     }
 
@@ -452,7 +462,7 @@ impl SettingsDialog {
         let reopen = self.reopen_projects;
         let (commit, push, remote) = (self.commit, self.push, self.remote);
         let (log, file_history) = (self.log, self.file_history);
-        let confirm = self.confirm;
+        let (confirm, changelists) = (self.confirm, self.changelists);
         let file_colors = self.file_colors.clone();
         let program = global.clone();
         super::update(cx, move |settings| {
@@ -470,11 +480,13 @@ impl SettingsDialog {
             settings.file_history = file_history;
             settings.file_colors = file_colors;
             settings.confirm = confirm;
+            settings.changelists = changelists;
         });
         vcs::command::set_program(global.clone());
         self.global_git = global;
         if let Some(root) = self.project.clone() {
             let update = self.update;
+            let empty_changelist = self.empty_changelist;
             let own = project_git.clone();
             let defaults = crate::protected::DEFAULT_PROTECTED
                 .iter()
@@ -485,6 +497,7 @@ impl SettingsDialog {
                 state.update = update;
                 state.git = own;
                 state.protected_branches = protected;
+                state.empty_changelist = empty_changelist;
             });
             vcs::command::set_project_program(&root, project_git);
         }
@@ -753,6 +766,7 @@ impl Render for SettingsDialog {
             Category::Appearance => self.render_appearance(window, cx).into_any_element(),
             Category::Code => self.render_code(window, cx).into_any_element(),
             Category::System => self.render_system(cx).into_any_element(),
+            Category::Changelists => self.render_changelists(cx).into_any_element(),
             Category::Confirmation => self.render_confirmation(cx).into_any_element(),
             Category::FileColors => self.render_colors(window, cx).into_any_element(),
             Category::Log => self.render_log(cx).into_any_element(),
