@@ -1,4 +1,5 @@
 use std::ops::Range;
+use std::rc::Rc;
 
 use gpui::{
     AnyElement, App, AppContext as _, Axis, ClickEvent, ClipboardItem, Context, DismissEvent,
@@ -16,6 +17,7 @@ use vcs::status::{LocalChange, StatusKind};
 
 use super::commit::{self, CommitPlan, PlanError};
 use super::model::{FileKey, Inclusion, LocalChanges, LocalChangesEvent};
+use super::{LeftTab, TabHandler, left_tabs};
 use crate::commands::Command;
 use crate::diff::{DiffRequest, Source};
 use crate::file_icon::icon_for;
@@ -105,6 +107,8 @@ pub enum CommitPanelEvent {
     Rollback(Vec<(usize, LocalChange)>),
     /// Something to run next, such as pushing what was just committed.
     Command(Command),
+    /// The user picked a tab of the left column.
+    SelectTab(LeftTab),
 }
 
 /// A commit that is running and what to do once it is made.
@@ -1359,7 +1363,6 @@ impl CommitPanel {
     }
 
     fn render_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let theme = cx.theme();
         let refreshing = self.changes.read(cx).is_refreshing();
         let has_rows = !self.rows.is_empty();
         let rollback_entries: Vec<usize> = if self.selected.is_empty() {
@@ -1370,6 +1373,19 @@ impl CommitPanel {
         let can_rollback = rollback_entries
             .iter()
             .any(|index| self.entries[*index].change.is_some());
+        let stashes = self
+            .project
+            .read(cx)
+            .repos()
+            .iter()
+            .map(|state| state.refs.stashes.len())
+            .sum();
+        let panel = cx.entity().downgrade();
+        let on_select: TabHandler = Rc::new(move |tab, _, cx| {
+            panel
+                .update(cx, |_, cx| cx.emit(CommitPanelEvent::SelectTab(tab)))
+                .ok();
+        });
         div()
             .flex()
             .flex_none()
@@ -1378,13 +1394,7 @@ impl CommitPanel {
             .pl(px(14.))
             .pr(px(6.))
             .gap(px(2.))
-            .child(
-                div()
-                    .flex_1()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(theme.text)
-                    .child(t().commit_panel),
-            )
+            .child(left_tabs(LeftTab::Commit, stashes, on_select, cx))
             .child(
                 Button::new("changes-refresh")
                     .ghost()

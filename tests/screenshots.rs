@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 use gpui::{AppContext as _, HeadlessAppContext, WindowHandle, point, px, size};
 use paralog::branches::dialogs::{BlockedDialog, NewBranchDialog};
 use paralog::branches::{BranchCommand, Mode, RefTarget};
+use paralog::changes::LeftTab;
 use paralog::history::dialogs::{MessageDialog, ResetDialog};
 use paralog::history::rebase_dialog::RebaseDialog;
 use paralog::history::{HistoryCommand, RebaseAction};
@@ -18,6 +19,7 @@ use paralog::project::{Notice, Project, Report};
 use paralog::remote::RemoteCommand;
 use paralog::remote::dialogs::{CredentialsDialog, PullDialog, PullOption, UpdateProjectDialog};
 use paralog::remote::push::PushDialog;
+use paralog::stash::StashCommand;
 use paralog::workspace::{Tab, Workspace};
 use support::Fixture;
 use ui::ThemeMode;
@@ -519,6 +521,53 @@ fn main() {
             harness.cx.run_until_parked();
             harness.capture(window, "scratch");
             harness.capture(window, &format!("console-{}", variant.suffix));
+            harness.close(window);
+        }
+    }
+
+    if wanted("stash") {
+        for variant in &VARIANTS[..2] {
+            let fixture = Fixture::project();
+            fixture.write("src/main.rs", "fn main() {\n    run();\n}\n");
+            fixture.write("docs/plan.md", "# 计划\n\n- 先做退款\n");
+            fixture.git(&["stash", "push", "--include-untracked", "-m", "退款做到一半"]);
+            fixture.write("src/payments.rs", "pub fn refund() {}\n");
+            fixture.git(&["stash", "push", "-m", "try another refund flow"]);
+            fixture.write("README.md", "# Project\n\nNotes to stash.\n");
+            let window = harness.open(fixture.path(), variant);
+            harness
+                .cx
+                .update(|cx| {
+                    window.update(cx, |workspace, window, cx| {
+                        workspace.select_left_tab(LeftTab::Stash, window, cx);
+                        workspace.stash_panel().update(cx, |panel, cx| {
+                            panel.toggle(1, cx);
+                            panel.select(2, cx);
+                        });
+                    })
+                })
+                .expect("the window is open");
+            harness.cx.run_until_parked();
+            harness.capture(window, "scratch");
+            harness.capture(window, &format!("stash-{}", variant.suffix));
+            harness
+                .cx
+                .update(|cx| {
+                    window.update(cx, |workspace, window, cx| {
+                        workspace.run_stash_command(
+                            StashCommand::Save {
+                                repos: vec![0],
+                                spec: None,
+                            },
+                            window,
+                            cx,
+                        )
+                    })
+                })
+                .expect("the window is open");
+            harness.cx.run_until_parked();
+            harness.capture(window, "scratch");
+            harness.capture(window, &format!("stash-dialog-{}", variant.suffix));
             harness.close(window);
         }
     }

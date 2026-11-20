@@ -13,6 +13,7 @@ pub mod merge;
 pub mod path_tree;
 pub mod project;
 pub mod remote;
+pub mod stash;
 pub mod workspace;
 
 use gpui::App;

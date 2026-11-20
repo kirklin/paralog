@@ -20,6 +20,7 @@ use crate::branches::dialogs::{
 };
 use crate::branches::popup::{BranchPopup, BranchPopupEvent, Stopped};
 use crate::branches::{BranchCommand, operations};
+use crate::changes::LeftTab;
 use crate::changes::panel::{CommitPanel, CommitPanelEvent};
 use crate::changes::rollback::RollbackDialog;
 use crate::commands::Command;
@@ -44,6 +45,9 @@ use crate::remote::dialogs::{
     CredentialsDialog, PullDialog, PushRejectedDialog, UpdateChoice, UpdateProjectDialog,
 };
 use crate::remote::push::PushDialog;
+use crate::stash::StashCommand;
+use crate::stash::dialogs::{StashBranchDialog, StashDialog};
+use crate::stash::panel::{StashPanel, StashPanelEvent};
 
 pub const TITLE_BAR_HEIGHT: gpui::Pixels = px(40.);
 const COMMIT_PANEL_WIDTH: Pixels = px(320.);
@@ -124,6 +128,9 @@ pub struct Workspace {
     log: Entity<LogView>,
     console: Entity<ConsoleView>,
     commit_panel: Entity<CommitPanel>,
+    stash_panel: Entity<StashPanel>,
+    /// What the left column shows: the changes to commit or the stashes.
+    left_tab: LeftTab,
     commit_panel_open: bool,
     commit_panel_width: Pixels,
     resize_from: Pixels,
@@ -154,6 +161,7 @@ impl Workspace {
         let log = cx.new(|cx| LogView::new(project.clone(), window, cx));
         let console = cx.new(|cx| ConsoleView::new(project.clone(), cx));
         let commit_panel = cx.new(|cx| CommitPanel::new(project.clone(), window, cx));
+        let stash_panel = cx.new(|cx| StashPanel::new(project.clone(), cx));
         let toasts = cx.new(|_| Toasts::new());
         let subscriptions = vec![
             cx.observe_window_appearance(window, |this, window, cx| {
@@ -197,6 +205,20 @@ impl Workspace {
                     CommitPanelEvent::Command(command) => {
                         this.run_command(command.clone(), window, cx)
                     }
+                    CommitPanelEvent::SelectTab(tab) => this.select_left_tab(*tab, window, cx),
+                },
+            ),
+            cx.subscribe_in(
+                &stash_panel,
+                window,
+                |this, _, event: &StashPanelEvent, window, cx| match event {
+                    StashPanelEvent::OpenDiff { requests, index } => {
+                        this.open_diff(requests.clone(), *index, window, cx)
+                    }
+                    StashPanelEvent::Command(command) => {
+                        this.run_command(command.clone(), window, cx)
+                    }
+                    StashPanelEvent::SelectTab(tab) => this.select_left_tab(*tab, window, cx),
                 },
             ),
         ];
@@ -217,6 +239,8 @@ impl Workspace {
             log,
             console,
             commit_panel,
+            stash_panel,
+            left_tab: LeftTab::Commit,
             commit_panel_open: true,
             commit_panel_width: COMMIT_PANEL_WIDTH,
             resize_from: COMMIT_PANEL_WIDTH,
@@ -255,6 +279,121 @@ impl Workspace {
 
     pub fn commit_panel(&self) -> &Entity<CommitPanel> {
         &self.commit_panel
+    }
+
+    pub fn stash_panel(&self) -> &Entity<StashPanel> {
+        &self.stash_panel
+    }
+
+    pub fn left_tab(&self) -> LeftTab {
+        self.left_tab
+    }
+
+    /// Shows the changes to commit or the stashes in the left column, opening it if closed.
+    pub fn select_left_tab(&mut self, tab: LeftTab, window: &mut Window, cx: &mut Context<Self>) {
+        self.left_tab = tab;
+        self.commit_panel_open = true;
+        match tab {
+            LeftTab::Commit => window.focus(&self.commit_panel.focus_handle(cx), cx),
+            LeftTab::Stash => window.focus(&self.stash_panel.focus_handle(cx), cx),
+        }
+        cx.notify();
+    }
+
+    /// Does what a command about stashes asks: opens the dialog that asks for more, asks
+    /// before deleting, or runs it.
+    pub fn run_stash_command(
+        &mut self,
+        command: StashCommand,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let project = self.project.clone();
+        let run = |command: StashCommand, cx: &mut App| {
+            project.update(cx, |project, cx| {
+                project.run_operation(
+                    command.title(),
+                    move |context| crate::stash::run(context, command),
+                    cx,
+                );
+            });
+        };
+        match command {
+            StashCommand::Save { repos, spec: None } => {
+                let project = self.project.clone();
+                let dialog = cx.new(|cx| StashDialog::new(project, repos, window, cx));
+                self.open_modal(dialog, window, cx);
+            }
+            StashCommand::Branch {
+                repo,
+                commit,
+                name: None,
+            } => {
+                let project = self.project.clone();
+                let dialog = cx.new(|cx| StashBranchDialog::new(project, repo, commit, window, cx));
+                self.open_modal(dialog, window, cx);
+            }
+            StashCommand::Drop {
+                repo,
+                commit,
+                confirmed: false,
+            } => {
+                let project = self.project.clone();
+                let dialog = cx.new(|cx| {
+                    ConfirmDialog::new(
+                        t().drop_stash_title,
+                        t().cannot_undo,
+                        t().drop_stash,
+                        move |_, cx| {
+                            let command = StashCommand::Drop {
+                                repo,
+                                commit,
+                                confirmed: true,
+                            };
+                            project.update(cx, |project, cx| {
+                                project.run_operation(
+                                    command.title(),
+                                    move |context| crate::stash::run(context, command),
+                                    cx,
+                                );
+                            });
+                        },
+                        cx,
+                    )
+                });
+                self.open_modal(dialog, window, cx);
+            }
+            StashCommand::Clear {
+                repo,
+                confirmed: false,
+            } => {
+                let count = self.project.read(cx).repos()[repo].refs.stashes.len();
+                let project = self.project.clone();
+                let dialog = cx.new(|cx| {
+                    ConfirmDialog::new(
+                        t().clear_stashes_title,
+                        fill(t().clear_stashes_detail, &[("count", &count)]),
+                        t().clear_stashes,
+                        move |_, cx| {
+                            let command = StashCommand::Clear {
+                                repo,
+                                confirmed: true,
+                            };
+                            project.update(cx, |project, cx| {
+                                project.run_operation(
+                                    command.title(),
+                                    move |context| crate::stash::run(context, command),
+                                    cx,
+                                );
+                            });
+                        },
+                        cx,
+                    )
+                });
+                self.open_modal(dialog, window, cx);
+            }
+            command => run(command, cx),
+        }
     }
 
     pub fn is_commit_panel_open(&self) -> bool {
@@ -388,6 +527,7 @@ impl Workspace {
             Command::Branch(command) => self.run_branch_command(command, window, cx),
             Command::Remote(command) => self.run_remote_command(command, window, cx),
             Command::History(command) => self.run_history_command(command, window, cx),
+            Command::Stash(command) => self.run_stash_command(command, window, cx),
         }
     }
 
@@ -1486,7 +1626,10 @@ impl Render for Workspace {
                                 .w(self.commit_panel_width)
                                 .h_full()
                                 .pb(px(8.))
-                                .child(self.commit_panel.clone()),
+                                .map(|this| match self.left_tab {
+                                    LeftTab::Commit => this.child(self.commit_panel.clone()),
+                                    LeftTab::Stash => this.child(self.stash_panel.clone()),
+                                }),
                         )
                         .child(div().relative().w(px(0.)).h_full().child(splitter))
                     })
