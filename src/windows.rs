@@ -7,6 +7,7 @@ use gpui::{
     point, px, size,
 };
 
+use crate::about::About;
 use crate::i18n::t;
 use crate::project::Project;
 use crate::settings;
@@ -28,6 +29,7 @@ gpui::actions!(
 pub struct Windows {
     projects: Vec<(PathBuf, WindowHandle<Workspace>)>,
     welcome: Option<WindowHandle<Welcome>>,
+    about: Option<WindowHandle<About>>,
     quitting: bool,
 }
 
@@ -48,6 +50,10 @@ impl Windows {
 
     pub fn welcome(&self) -> Option<WindowHandle<Welcome>> {
         self.welcome
+    }
+
+    pub fn about(&self) -> Option<WindowHandle<About>> {
+        self.about
     }
 }
 
@@ -210,6 +216,37 @@ pub fn show_welcome(cx: &mut App) -> WindowHandle<Welcome> {
     handle
 }
 
+/// Shows the window with the versions of the app and of Git, bringing it to the front when
+/// it is open.
+pub fn show_about(cx: &mut App) {
+    if let Some(handle) = cx.global::<Windows>().about {
+        cx.defer(move |cx| {
+            handle
+                .update(cx, |_, window, _| window.activate_window())
+                .ok();
+        });
+        return;
+    }
+    let bounds = Bounds::centered(None, size(px(340.), px(300.)), cx);
+    let handle = cx
+        .open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                titlebar: Some(TitlebarOptions {
+                    title: Some(SharedString::from(t().about_title)),
+                    appears_transparent: true,
+                    traffic_light_position: Some(point(px(14.), px(13.))),
+                }),
+                is_resizable: false,
+                is_minimizable: false,
+                ..Default::default()
+            },
+            |window, cx| cx.new(|cx| About::new(window, cx)),
+        )
+        .expect("the about window opens");
+    cx.update_global(|windows: &mut Windows, _| windows.about = Some(handle));
+}
+
 /// Shows the welcome window when the app has no window, as when its icon is clicked after
 /// every window closed.
 pub fn reopen(cx: &mut App) {
@@ -248,6 +285,9 @@ fn closed(cx: &mut App, id: WindowId) {
                 .is_some_and(|handle| handle.window_id() == id);
             if welcome_closed {
                 windows.welcome = None;
+            }
+            if windows.about.is_some_and(|handle| handle.window_id() == id) {
+                windows.about = None;
             }
             (
                 windows.projects.len() < before,

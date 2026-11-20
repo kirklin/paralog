@@ -22,6 +22,7 @@ use vcs::refs::Head;
 use crate::branches::dialogs::ConfirmDialog;
 use crate::clone::{CloneDialog, CloneRequested};
 use crate::i18n::{self, Locale, fill, t};
+use crate::menus::{CloseWindow, Find};
 use crate::project::NoRepository;
 use crate::remote::dialogs::CredentialsDialog;
 use crate::settings::dialog::{SettingsApplied, SettingsDialog, restart_question};
@@ -37,6 +38,8 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("up", ui::SelectPrevious, context),
         KeyBinding::new("down", ui::SelectNext, context),
         KeyBinding::new("cmd-,", OpenSettings, context),
+        KeyBinding::new("cmd-f", Find, context),
+        KeyBinding::new("cmd-w", CloseWindow, context),
     ]);
 }
 
@@ -59,7 +62,7 @@ pub struct Listed {
 }
 
 impl Listed {
-    fn new(path: &Path, home: Option<&Path>) -> Self {
+    pub fn new(path: &Path, home: Option<&Path>) -> Self {
         let location = match home.and_then(|home| path.strip_prefix(home).ok()) {
             Some(inside) if inside.as_os_str().is_empty() => "~".to_owned(),
             Some(inside) => format!("~/{}", inside.display()),
@@ -1218,6 +1221,11 @@ impl Render for Welcome {
             .on_action(
                 cx.listener(|this, _: &OpenSettings, window, cx| this.open_settings(window, cx)),
             )
+            .on_action(cx.listener(|this, _: &Find, window, cx| {
+                this.show_page(Page::Projects, window, cx);
+                this.search
+                    .update(cx, |search, cx| search.select_all_text(cx));
+            }))
             .relative()
             .size_full()
             .flex()
@@ -1292,7 +1300,7 @@ fn name_hash(name: &str) -> u16 {
 
 /// The mark of the app in a square `size` wide: a main line between two commits, and a branch
 /// that bends out from under it to a third.
-fn logo(size: Pixels) -> impl IntoElement {
+pub fn logo(size: Pixels) -> impl IntoElement {
     static MARK: LazyLock<Arc<Image>> = LazyLock::new(|| {
         Arc::new(Image::from_bytes(
             ImageFormat::Svg,

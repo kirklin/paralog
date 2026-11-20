@@ -15,7 +15,7 @@ use crate::branches::dialogs::{
     RenameDialog,
 };
 use crate::branches::popup::{BranchPopup, BranchPopupEvent, Stopped};
-use crate::branches::{BranchCommand, operations};
+use crate::branches::{BranchCommand, Mode, operations};
 use crate::changes::LeftTab;
 use crate::changes::panel::{CommitPanel, CommitPanelEvent};
 use crate::changes::rollback::RollbackDialog;
@@ -34,6 +34,7 @@ use crate::i18n::{fill, t};
 use crate::log::LogView;
 use crate::log::model::RefKind;
 use crate::log::view::{CommitKey, LogViewEvent};
+use crate::menus::Find;
 use crate::merge::conflicts::{ConflictsDialog, ConflictsEvent, conflicted_files};
 use crate::merge::view::{MergeView, MergeViewEvent};
 use crate::project::{Notice, Project, ProjectEvent, Report};
@@ -66,7 +67,19 @@ actions!(
         ShowBranches,
         NewBranch,
         UpdateProject,
-        Push
+        Push,
+        Pull,
+        Fetch,
+        NewTag,
+        CheckoutRevision,
+        StashChanges,
+        ManageRemotes,
+        ShowStashes,
+        ShowLog,
+        ShowConsole,
+        ShowWorktrees,
+        /// Closes the tab shown, when it is one that opened for a file or commits.
+        CloseTab
     ]
 );
 
@@ -80,6 +93,9 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("alt-cmd-n", NewBranch, context),
         KeyBinding::new("cmd-t", UpdateProject, context),
         KeyBinding::new("cmd-shift-k", Push, context),
+        KeyBinding::new("cmd-9", ShowLog, context),
+        KeyBinding::new("cmd-w", CloseTab, context),
+        KeyBinding::new("cmd-f", Find, context),
         KeyBinding::new("cmd-,", OpenSettings, context),
     ]);
 }
@@ -1153,6 +1169,23 @@ impl Workspace {
         self.active_tab
     }
 
+    /// The position of the active tab among the extra tabs, when it is one of them.
+    fn active_page_index(&self) -> Option<usize> {
+        match self.active_tab {
+            Tab::Page(index) if index < self.pages.len() => Some(index),
+            Tab::Page(_) | Tab::Log | Tab::Console | Tab::Worktrees => None,
+        }
+    }
+
+    /// Shows the log with the cursor in its text filter, its text selected to be typed over.
+    pub fn find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.active_tab = Tab::Log;
+        let filter = self.log.read(cx).text_filter().clone();
+        window.focus(&filter.focus_handle(cx), cx);
+        filter.update(cx, |filter, cx| filter.select_all_text(cx));
+        cx.notify();
+    }
+
     /// What the active tab shows, when it is one of the extra tabs.
     fn active_page(&self) -> Option<&PageView> {
         match self.active_tab {
@@ -1998,6 +2031,69 @@ impl Render for Workspace {
                     cx,
                 )
             }))
+            .on_action(cx.listener(|this, _: &Pull, window, cx| {
+                let repos = this.all_repos(cx);
+                this.run_remote_command(RemoteCommand::Pull { repos }, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &Fetch, window, cx| {
+                let repos = this.all_repos(cx);
+                this.run_remote_command(RemoteCommand::Fetch { repos }, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &NewTag, window, cx| {
+                let repos = this.all_repos(cx);
+                this.run_branch_command(
+                    BranchCommand::NewTag {
+                        repos,
+                        target: None,
+                    },
+                    window,
+                    cx,
+                )
+            }))
+            .on_action(cx.listener(|this, _: &CheckoutRevision, window, cx| {
+                let repos = this.all_repos(cx);
+                this.run_branch_command(
+                    BranchCommand::CheckoutRevision {
+                        repos,
+                        revision: None,
+                        mode: Mode::Plain,
+                    },
+                    window,
+                    cx,
+                )
+            }))
+            .on_action(cx.listener(|this, _: &StashChanges, window, cx| {
+                let repos = this.all_repos(cx);
+                this.run_stash_command(StashCommand::Save { repos, spec: None }, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &ManageRemotes, window, cx| {
+                this.run_remote_command(
+                    RemoteCommand::ManageRemotes {
+                        repo: None,
+                        adding: false,
+                    },
+                    window,
+                    cx,
+                )
+            }))
+            .on_action(cx.listener(|this, _: &ShowStashes, window, cx| {
+                this.select_left_tab(LeftTab::Stash, window, cx)
+            }))
+            .on_action(
+                cx.listener(|this, _: &ShowLog, window, cx| this.activate(Tab::Log, window, cx)),
+            )
+            .on_action(cx.listener(|this, _: &ShowConsole, window, cx| {
+                this.activate(Tab::Console, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &ShowWorktrees, window, cx| {
+                this.activate(Tab::Worktrees, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &Find, window, cx| this.find(window, cx)))
+            .when_some(self.active_page_index(), |this, index| {
+                this.on_action(cx.listener(move |this, _: &CloseTab, window, cx| {
+                    this.close_page(index, window, cx)
+                }))
+            })
             .relative()
             .size_full()
             .flex()

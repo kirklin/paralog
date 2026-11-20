@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{AnyWindowHandle, AppContext as _, HeadlessAppContext, WindowHandle, point, px, size};
+use paralog::about::{About, GitVersion};
 use paralog::branches::dialogs::{BlockedDialog, NewBranchDialog};
 use paralog::branches::{BranchCommand, Mode, RefTarget};
 use paralog::changes::LeftTab;
@@ -909,6 +910,30 @@ fn main() {
             harness.cx.run_until_parked();
             harness.capture(window, "scratch");
             harness.capture(window, &format!("clone-{}", variant.suffix));
+            harness.close(window);
+        }
+    }
+
+    if wanted("about") {
+        for variant in &VARIANTS {
+            set_locale(variant.locale);
+            let mode = variant.mode;
+            harness
+                .cx
+                .update(|cx| paralog::settings::update(cx, |settings| settings.theme = mode));
+            let window = harness
+                .cx
+                .open_window(size(px(340.), px(300.)), |window, cx| {
+                    cx.new(|cx| About::new(window, cx))
+                })
+                .expect("a headless window opens");
+            harness.settle(Duration::from_secs(10), |cx| {
+                window
+                    .read(cx)
+                    .is_ok_and(|about| about.git() != &GitVersion::Reading)
+            });
+            harness.capture(window, "scratch");
+            harness.capture(window, &format!("about-{}", variant.suffix));
             harness.close(window);
         }
     }
