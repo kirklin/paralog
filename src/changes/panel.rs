@@ -1,0 +1,1713 @@
+use std::ops::Range;
+
+use gpui::{
+    AnyElement, App, AppContext as _, Axis, ClickEvent, ClipboardItem, Context, DismissEvent,
+    Entity, EventEmitter, FocusHandle, Focusable, FontWeight, IntoElement, KeyBinding, KeyContext,
+    MouseButton, MouseDownEvent, Pixels, Point, Render, ScrollStrategy, SharedString, Subscription,
+    UniformListScrollHandle, WeakEntity, Window, actions, div, prelude::*, px, uniform_list,
+};
+use rustc_hash::FxHashSet;
+use ui::{
+    ActiveTheme, Button, CheckState, Checkbox, Icon, IconName, InputField, Menu, Popup, TextInput,
+    Theme,
+};
+use vcs::commit::CommitOptions;
+use vcs::status::{LocalChange, StatusKind};
+
+use super::commit::{self, CommitPlan, PlanError};
+use super::model::{FileKey, Inclusion, LocalChanges, LocalChangesEvent};
+use crate::diff::{DiffRequest, Source};
+use crate::file_icon::icon_for;
+use crate::i18n::{fill, t};
+use crate::path_tree::{self, PathRow};
+use crate::project::{Project, ProjectEvent};
+
+actions!(commit_panel, [CommitChanges, ShowDiff, RollbackChanges]);
+
+pub fn bind_keys(cx: &mut App) {
+    cx.bind_keys([
+        KeyBinding::new("cmd-enter", CommitChanges, Some("CommitPanel")),
+        KeyBinding::new("cmd-d", ShowDiff, Some("CommitPanel")),
+        KeyBinding::new("alt-cmd-z", RollbackChanges, Some("CommitPanel")),
+    ]);
+}
+
+const ROW_HEIGHT: Pixels = px(24.);
+const INDENT: Pixels = px(14.);
+const RECENT_MESSAGES: usize = 20;
+
+/// The parts of the list of changes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Group {
+    Changes,
+    Unversioned,
+    Ignored,
+}
+
+/// A file in the list: a tracked change, an untracked file or an ignored path.
+#[derive(Clone, Debug)]
+pub struct Entry {
+    pub group: Group,
+    pub key: FileKey,
+    pub change: Option<LocalChange>,
+}
+
+impl Entry {
+    /// The path without the slash that marks ignored folders.
+    fn path(&self) -> &str {
+        self.key.path.trim_end_matches('/')
+    }
+}
+
+/// What a row stands for, kept across rebuilds of the tree.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum RowId {
+    Group(Group),
+    Repo(Group, usize),
+    Folder {
+        group: Group,
+        repo: Option<usize>,
+        path: String,
+    },
+    File(Group, FileKey),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RowKind {
+    Group,
+    Repo,
+    Folder,
+    File,
+}
+
+#[derive(Clone, Debug)]
+struct Row {
+    id: RowId,
+    kind: RowKind,
+    depth: usize,
+    label: SharedString,
+    /// Where the file is, for files listed without their folders.
+    hint: Option<SharedString>,
+    /// The entries the row holds; a file row holds itself.
+    entries: Vec<usize>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CommitPanelEvent {
+    OpenDiff {
+        requests: Vec<DiffRequest>,
+        index: usize,
+    },
+    /// The user asked to roll these changes back.
+    Rollback(Vec<(usize, LocalChange)>),
+}
+
+/// The changes of the working trees as a tree with boxes to choose what to commit, the commit
+/// message and the commit button.
+pub struct CommitPanel {
+    project: Entity<Project>,
+    changes: Entity<LocalChanges>,
+    entries: Vec<Entry>,
+    rows: Vec<Row>,
+    collapsed: FxHashSet<RowId>,
+    selected: FxHashSet<RowId>,
+    anchor: Option<RowId>,
+    cursor: Option<RowId>,
+    by_directory: bool,
+    by_repository: bool,
+    scroll: UniformListScrollHandle,
+    tree_focus: FocusHandle,
+    message: Entity<TextInput>,
+    message_height: Pixels,
+    resize_from: Pixels,
+    amend: bool,
+    /// The message there was before amending filled in the last commit's.
+    message_before_amend: Option<(SharedString, SharedString)>,
+    author: Entity<TextInput>,
+    sign_off: bool,
+    run_hooks: bool,
+    history: Vec<String>,
+    error: Option<SharedString>,
+    /// The commit running now and its message.
+    pending: Option<(u64, String)>,
+    popup: Option<Popup>,
+    focus_handle: FocusHandle,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl EventEmitter<CommitPanelEvent> for CommitPanel {}
+
+impl Focusable for CommitPanel {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl CommitPanel {
+    pub fn new(project: Entity<Project>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let changes = project.read(cx).changes().clone();
+        let message = cx.new(|cx| {
+            TextInput::new(window, cx)
+                .multiline()
+                .with_placeholder(t().commit_message_placeholder)
+        });
+        let author =
+            cx.new(|cx| TextInput::new(window, cx).with_placeholder(t().author_placeholder));
+        let subscriptions = vec![
+            cx.subscribe(
+                &changes,
+                |this, _, event: &LocalChangesEvent, cx| match event {
+                    LocalChangesEvent::StatusChanged => this.rebuild(cx),
+                    LocalChangesEvent::InclusionChanged => {
+                        this.error = None;
+                        cx.notify()
+                    }
+                },
+            ),
+            cx.subscribe(&project, |this, _, event: &ProjectEvent, cx| {
+                if let ProjectEvent::OperationFinished { id, result, .. } = event {
+                    this.operation_finished(*id, result.is_ok(), cx);
+                }
+            }),
+            cx.observe(&message, |this, _, cx| {
+                if this.error.is_some() {
+                    this.error = None;
+                    cx.notify();
+                }
+            }),
+        ];
+        let mut collapsed = FxHashSet::default();
+        collapsed.insert(RowId::Group(Group::Unversioned));
+        collapsed.insert(RowId::Group(Group::Ignored));
+        let mut panel = Self {
+            project,
+            changes,
+            entries: Vec::new(),
+            rows: Vec::new(),
+            collapsed,
+            selected: FxHashSet::default(),
+            anchor: None,
+            cursor: None,
+            by_directory: true,
+            by_repository: true,
+            scroll: UniformListScrollHandle::new(),
+            tree_focus: cx.focus_handle(),
+            message,
+            message_height: px(96.),
+            resize_from: px(0.),
+            amend: false,
+            message_before_amend: None,
+            author,
+            sign_off: false,
+            run_hooks: true,
+            history: Vec::new(),
+            error: None,
+            pending: None,
+            popup: None,
+            focus_handle: cx.focus_handle(),
+            _subscriptions: subscriptions,
+        };
+        panel.rebuild(cx);
+        panel
+    }
+
+    pub fn entries(&self) -> &[Entry] {
+        &self.entries
+    }
+
+    pub fn message(&self) -> &Entity<TextInput> {
+        &self.message
+    }
+
+    pub fn row_count(&self) -> usize {
+        self.rows.len()
+    }
+
+    /// The label of each row and how deep it sits, top to bottom.
+    pub fn row_labels(&self) -> Vec<(usize, String)> {
+        self.rows
+            .iter()
+            .map(|row| (row.depth, row.label.to_string()))
+            .collect()
+    }
+
+    pub fn is_amending(&self) -> bool {
+        self.amend
+    }
+
+    pub fn error(&self) -> Option<&SharedString> {
+        self.error.as_ref()
+    }
+
+    pub fn history(&self) -> &[String] {
+        &self.history
+    }
+
+    fn rebuild(&mut self, cx: &mut Context<Self>) {
+        let changes = self.changes.read(cx);
+        let mut entries = Vec::new();
+        for (repo, status) in changes.statuses().iter().enumerate() {
+            for change in &status.changes {
+                entries.push(Entry {
+                    group: Group::Changes,
+                    key: FileKey::new(repo, change.path.clone()),
+                    change: Some(change.clone()),
+                });
+            }
+        }
+        for (repo, status) in changes.statuses().iter().enumerate() {
+            for path in &status.untracked {
+                entries.push(Entry {
+                    group: Group::Unversioned,
+                    key: FileKey::new(repo, path.clone()),
+                    change: None,
+                });
+            }
+        }
+        if changes.shows_ignored() {
+            for (repo, status) in changes.statuses().iter().enumerate() {
+                for path in &status.ignored {
+                    entries.push(Entry {
+                        group: Group::Ignored,
+                        key: FileKey::new(repo, path.clone()),
+                        change: None,
+                    });
+                }
+            }
+        }
+        self.entries = entries;
+        self.rebuild_rows(cx);
+    }
+
+    fn rebuild_rows(&mut self, cx: &mut Context<Self>) {
+        let project = self.project.read(cx);
+        let root = project.root().to_path_buf();
+        let repos: Vec<(String, String)> = project
+            .repos()
+            .iter()
+            .map(|state| {
+                let prefix = state
+                    .repo
+                    .root()
+                    .strip_prefix(&root)
+                    .map(|relative| relative.to_string_lossy().replace('\\', "/"))
+                    .unwrap_or_default();
+                (state.repo.name().to_owned(), prefix)
+            })
+            .collect();
+        let by_repository = self.by_repository && repos.len() > 1;
+        let mut rows = Vec::new();
+        for group in [Group::Changes, Group::Unversioned, Group::Ignored] {
+            let members: Vec<usize> = (0..self.entries.len())
+                .filter(|index| self.entries[*index].group == group)
+                .collect();
+            if members.is_empty() {
+                continue;
+            }
+            let id = RowId::Group(group);
+            let label = match group {
+                Group::Changes => t().changes_group,
+                Group::Unversioned => t().unversioned_group,
+                Group::Ignored => t().ignored_group,
+            };
+            rows.push(Row {
+                id: id.clone(),
+                kind: RowKind::Group,
+                depth: 0,
+                label: label.into(),
+                hint: None,
+                entries: members.clone(),
+            });
+            if self.collapsed.contains(&id) {
+                continue;
+            }
+            let partitions: Vec<(Option<usize>, Vec<usize>)> = if by_repository {
+                (0..repos.len())
+                    .map(|repo| {
+                        let files: Vec<usize> = members
+                            .iter()
+                            .copied()
+                            .filter(|index| self.entries[*index].key.repo == repo)
+                            .collect();
+                        (Some(repo), files)
+                    })
+                    .filter(|(_, files)| !files.is_empty())
+                    .collect()
+            } else {
+                vec![(None, members)]
+            };
+            for (repo, files) in partitions {
+                let mut depth = 1;
+                if let Some(repo) = repo {
+                    let id = RowId::Repo(group, repo);
+                    rows.push(Row {
+                        id: id.clone(),
+                        kind: RowKind::Repo,
+                        depth: 1,
+                        label: repos[repo].0.clone().into(),
+                        hint: None,
+                        entries: files.clone(),
+                    });
+                    if self.collapsed.contains(&id) {
+                        continue;
+                    }
+                    depth = 2;
+                }
+                let display = |entry: &Entry| -> String {
+                    let prefix = &repos[entry.key.repo].1;
+                    if repo.is_some() || prefix.is_empty() {
+                        entry.path().to_owned()
+                    } else {
+                        format!("{prefix}/{}", entry.path())
+                    }
+                };
+                if self.by_directory {
+                    let paths: Vec<String> = files
+                        .iter()
+                        .map(|index| display(&self.entries[*index]))
+                        .collect();
+                    let collapsed: FxHashSet<String> = self
+                        .collapsed
+                        .iter()
+                        .filter_map(|id| match id {
+                            RowId::Folder {
+                                group: folder_group,
+                                repo: folder_repo,
+                                path,
+                            } if *folder_group == group && *folder_repo == repo => {
+                                Some(path.clone())
+                            }
+                            _ => None,
+                        })
+                        .collect();
+                    for row in path_tree::build(paths.iter().map(String::as_str), &collapsed) {
+                        match row {
+                            PathRow::Folder {
+                                path,
+                                label,
+                                depth: inner,
+                                files: inside,
+                                ..
+                            } => rows.push(Row {
+                                id: RowId::Folder { group, repo, path },
+                                kind: RowKind::Folder,
+                                depth: depth + inner,
+                                label: label.into(),
+                                hint: None,
+                                entries: inside.iter().map(|index| files[*index]).collect(),
+                            }),
+                            PathRow::File {
+                                index,
+                                label,
+                                depth: inner,
+                            } => {
+                                let entry = files[index];
+                                rows.push(Row {
+                                    id: RowId::File(group, self.entries[entry].key.clone()),
+                                    kind: RowKind::File,
+                                    depth: depth + inner,
+                                    label: label.into(),
+                                    hint: None,
+                                    entries: vec![entry],
+                                });
+                            }
+                        }
+                    }
+                } else {
+                    let mut sorted = files.clone();
+                    sorted.sort_by(|a, b| {
+                        let name = |index: &usize| {
+                            let path = self.entries[*index].path();
+                            path.rsplit('/').next().unwrap_or(path).to_lowercase()
+                        };
+                        name(a).cmp(&name(b))
+                    });
+                    for entry in sorted {
+                        let path = display(&self.entries[entry]);
+                        let (folder, name) = match path.rsplit_once('/') {
+                            Some((folder, name)) => (Some(folder.to_owned()), name.to_owned()),
+                            None => (None, path.clone()),
+                        };
+                        rows.push(Row {
+                            id: RowId::File(group, self.entries[entry].key.clone()),
+                            kind: RowKind::File,
+                            depth,
+                            label: name.into(),
+                            hint: folder.map(SharedString::from),
+                            entries: vec![entry],
+                        });
+                    }
+                }
+            }
+        }
+        self.rows = rows;
+        let ids: FxHashSet<&RowId> = self.rows.iter().map(|row| &row.id).collect();
+        self.selected.retain(|id| ids.contains(id));
+        if self.cursor.as_ref().is_some_and(|id| !ids.contains(id)) {
+            self.cursor = None;
+        }
+        if self.anchor.as_ref().is_some_and(|id| !ids.contains(id)) {
+            self.anchor = None;
+        }
+        cx.notify();
+    }
+
+    fn row_index(&self, id: &RowId) -> Option<usize> {
+        self.rows.iter().position(|row| row.id == *id)
+    }
+
+    /// Whether the row's box is checked, partly checked or empty; ignored paths have none.
+    fn check_state(&self, row: &Row, changes: &LocalChanges) -> Option<CheckState> {
+        let mut total = 0;
+        let mut included = 0;
+        let mut partial = false;
+        for index in &row.entries {
+            let entry = &self.entries[*index];
+            match entry.group {
+                Group::Changes => {
+                    total += 1;
+                    match changes.inclusion(&entry.key) {
+                        Inclusion::Whole => included += 1,
+                        Inclusion::Partial => partial = true,
+                        Inclusion::Excluded => {}
+                    }
+                }
+                Group::Unversioned => {
+                    total += 1;
+                    if changes.is_added(&entry.key) {
+                        included += 1;
+                    }
+                }
+                Group::Ignored => {}
+            }
+        }
+        if total == 0 {
+            return None;
+        }
+        Some(if partial {
+            CheckState::Mixed
+        } else {
+            CheckState::from_counts(included, total)
+        })
+    }
+
+    /// Checks the files of `rows` unless they all are, in which case it clears them.
+    fn toggle_rows(&mut self, rows: &[usize], cx: &mut Context<Self>) {
+        let changes = self.changes.read(cx);
+        let mut keys: Vec<FileKey> = Vec::new();
+        let mut all_checked = true;
+        for row in rows {
+            let Some(row) = self.rows.get(*row) else {
+                continue;
+            };
+            if self.check_state(row, changes) != Some(CheckState::Checked) {
+                all_checked = false;
+            }
+            for index in &row.entries {
+                let entry = &self.entries[*index];
+                if entry.group != Group::Ignored && !keys.contains(&entry.key) {
+                    keys.push(entry.key.clone());
+                }
+            }
+        }
+        if keys.is_empty() {
+            return;
+        }
+        self.changes.update(cx, |changes, cx| {
+            changes.set_included(&keys, !all_checked, cx)
+        });
+    }
+
+    fn selected_rows(&self) -> Vec<usize> {
+        let mut rows: Vec<usize> = self
+            .selected
+            .iter()
+            .filter_map(|id| self.row_index(id))
+            .collect();
+        rows.sort_unstable();
+        rows
+    }
+
+    /// The entries of the selected rows, each once, in list order.
+    fn selected_entries(&self) -> Vec<usize> {
+        let mut entries: Vec<usize> = self
+            .selected_rows()
+            .into_iter()
+            .flat_map(|row| self.rows[row].entries.clone())
+            .collect();
+        entries.sort_unstable();
+        entries.dedup();
+        entries
+    }
+
+    fn select(&mut self, row: usize, extend: bool, toggle: bool, cx: &mut Context<Self>) {
+        let Some(id) = self.rows.get(row).map(|row| row.id.clone()) else {
+            return;
+        };
+        if toggle {
+            if !self.selected.remove(&id) {
+                self.selected.insert(id.clone());
+            }
+            self.anchor = Some(id.clone());
+        } else if extend
+            && let Some(anchor) = self.anchor.as_ref().and_then(|id| self.row_index(id))
+        {
+            let (start, end) = if anchor <= row {
+                (anchor, row)
+            } else {
+                (row, anchor)
+            };
+            self.selected = self.rows[start..=end]
+                .iter()
+                .map(|row| row.id.clone())
+                .collect();
+        } else {
+            self.selected = [id.clone()].into_iter().collect();
+            self.anchor = Some(id.clone());
+        }
+        self.cursor = Some(id);
+        self.scroll.scroll_to_item(row, ScrollStrategy::Nearest);
+        cx.notify();
+    }
+
+    fn move_cursor(&mut self, delta: isize, extend: bool, cx: &mut Context<Self>) {
+        if self.rows.is_empty() {
+            return;
+        }
+        let current = self.cursor.as_ref().and_then(|id| self.row_index(id));
+        let next = match current {
+            Some(row) => (row as isize + delta).clamp(0, self.rows.len() as isize - 1) as usize,
+            None => 0,
+        };
+        self.select(next, extend, false, cx);
+    }
+
+    fn set_collapsed(&mut self, id: RowId, collapsed: bool, cx: &mut Context<Self>) {
+        if collapsed {
+            self.collapsed.insert(id);
+        } else {
+            self.collapsed.remove(&id);
+        }
+        self.rebuild_rows(cx);
+    }
+
+    fn toggle_expanded(&mut self, row: usize, cx: &mut Context<Self>) {
+        let Some(row) = self.rows.get(row) else {
+            return;
+        };
+        if row.kind == RowKind::File {
+            return;
+        }
+        let id = row.id.clone();
+        let collapsed = !self.collapsed.contains(&id);
+        self.set_collapsed(id, collapsed, cx);
+    }
+
+    fn collapse_or_parent(&mut self, cx: &mut Context<Self>) {
+        let Some(row) = self.cursor.as_ref().and_then(|id| self.row_index(id)) else {
+            return;
+        };
+        let current = &self.rows[row];
+        if current.kind != RowKind::File && !self.collapsed.contains(&current.id) {
+            let id = current.id.clone();
+            self.set_collapsed(id, true, cx);
+            return;
+        }
+        let depth = current.depth;
+        if let Some(parent) = (0..row)
+            .rev()
+            .find(|candidate| self.rows[*candidate].depth < depth)
+        {
+            self.select(parent, false, false, cx);
+        }
+    }
+
+    fn expand_or_child(&mut self, cx: &mut Context<Self>) {
+        let Some(row) = self.cursor.as_ref().and_then(|id| self.row_index(id)) else {
+            return;
+        };
+        let current = &self.rows[row];
+        if current.kind == RowKind::File {
+            return;
+        }
+        if self.collapsed.contains(&current.id) {
+            let id = current.id.clone();
+            self.set_collapsed(id, false, cx);
+        } else if row + 1 < self.rows.len() {
+            self.select(row + 1, false, false, cx);
+        }
+    }
+
+    pub fn set_all_expanded(&mut self, expanded: bool, cx: &mut Context<Self>) {
+        if expanded {
+            self.collapsed.clear();
+        } else {
+            for row in &self.rows {
+                if row.kind != RowKind::File {
+                    self.collapsed.insert(row.id.clone());
+                }
+            }
+        }
+        self.rebuild_rows(cx);
+    }
+
+    fn set_grouping(&mut self, by_directory: bool, by_repository: bool, cx: &mut Context<Self>) {
+        self.by_directory = by_directory;
+        self.by_repository = by_repository;
+        self.rebuild_rows(cx);
+    }
+
+    fn request_for(&self, entry: &Entry) -> DiffRequest {
+        let (old, new) = match &entry.change {
+            Some(change) => (
+                Source::Head,
+                if change.kind == StatusKind::Deleted {
+                    Source::Empty
+                } else {
+                    Source::Worktree
+                },
+            ),
+            None => (Source::Empty, Source::Worktree),
+        };
+        DiffRequest {
+            repo: entry.key.repo,
+            path: entry.key.path.clone(),
+            old_path: entry
+                .change
+                .as_ref()
+                .and_then(|change| change.old_path.clone())
+                .unwrap_or_else(|| entry.key.path.clone()),
+            old,
+            new,
+            old_label: "HEAD".into(),
+            new_label: t().working_tree.into(),
+        }
+    }
+
+    /// Asks to compare entry `entry` with `HEAD`, the other changes a step away.
+    pub fn open_diff(&mut self, entry: usize, cx: &mut Context<Self>) {
+        let comparable: Vec<usize> = (0..self.entries.len())
+            .filter(|index| self.entries[*index].group != Group::Ignored)
+            .collect();
+        let Some(index) = comparable.iter().position(|candidate| *candidate == entry) else {
+            return;
+        };
+        let requests = comparable
+            .iter()
+            .map(|index| self.request_for(&self.entries[*index]))
+            .collect();
+        cx.emit(CommitPanelEvent::OpenDiff { requests, index });
+    }
+
+    fn show_diff(&mut self, cx: &mut Context<Self>) {
+        let entry = self
+            .cursor
+            .as_ref()
+            .and_then(|id| self.row_index(id))
+            .and_then(|row| self.rows[row].entries.first().copied())
+            .or_else(|| self.selected_entries().first().copied());
+        if let Some(entry) = entry {
+            self.open_diff(entry, cx);
+        }
+    }
+
+    fn confirm(&mut self, cx: &mut Context<Self>) {
+        let Some(row) = self.cursor.as_ref().and_then(|id| self.row_index(id)) else {
+            return;
+        };
+        if self.rows[row].kind == RowKind::File {
+            let entry = self.rows[row].entries[0];
+            self.open_diff(entry, cx);
+        } else {
+            self.toggle_expanded(row, cx);
+        }
+    }
+
+    /// Asks to roll back the tracked changes among `entries`.
+    fn rollback(&mut self, entries: &[usize], cx: &mut Context<Self>) {
+        let files: Vec<(usize, LocalChange)> = entries
+            .iter()
+            .filter_map(|index| {
+                let entry = &self.entries[*index];
+                entry.change.clone().map(|change| (entry.key.repo, change))
+            })
+            .collect();
+        if !files.is_empty() {
+            cx.emit(CommitPanelEvent::Rollback(files));
+        }
+    }
+
+    fn untracked(&self, entries: &[usize]) -> Vec<(usize, String)> {
+        entries
+            .iter()
+            .map(|index| &self.entries[*index])
+            .filter(|entry| entry.group == Group::Unversioned)
+            .map(|entry| (entry.key.repo, entry.key.path.clone()))
+            .collect()
+    }
+
+    fn refresh(&mut self, cx: &mut Context<Self>) {
+        self.project
+            .update(cx, |project, cx| project.refresh_changes(cx));
+    }
+
+    fn set_amend(&mut self, amend: bool, cx: &mut Context<Self>) {
+        self.amend = amend;
+        cx.notify();
+        if !amend {
+            if let Some((before, filled)) = self.message_before_amend.take()
+                && *self.message.read(cx).text() == filled
+            {
+                self.message
+                    .update(cx, |input, cx| input.set_text(before, cx));
+            }
+            return;
+        }
+        let current = self.message.read(cx).text().clone();
+        if !current.trim().is_empty() {
+            return;
+        }
+        let project = self.project.read(cx);
+        let Some(state) = project.repos().first().cloned() else {
+            return;
+        };
+        let Some(head) = state.refs.head.target() else {
+            return;
+        };
+        let read =
+            cx.background_spawn(async move { vcs::history::details(&state.repo.gix(), head) });
+        cx.spawn(async move |this, cx| {
+            let Ok(details) = read.await else {
+                return;
+            };
+            this.update(cx, |this, cx| {
+                if !this.amend || !this.message.read(cx).text().trim().is_empty() {
+                    return;
+                }
+                let filled: SharedString = details.message.trim_end().to_owned().into();
+                this.message_before_amend = Some((current, filled.clone()));
+                this.message
+                    .update(cx, |input, cx| input.set_text(filled, cx));
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    pub fn commit(&mut self, cx: &mut Context<Self>) {
+        if self.pending.is_some() {
+            return;
+        }
+        let message = self.message.read(cx).text().to_string();
+        if message.trim().is_empty() {
+            self.error = Some(t().empty_message_error.into());
+            cx.notify();
+            return;
+        }
+        let plan = match commit::plan(self.changes.read(cx)) {
+            Ok(plan) => plan,
+            Err(PlanError::Nothing) if self.amend => CommitPlan::default(),
+            Err(PlanError::Nothing) => {
+                self.error = Some(t().nothing_selected_error.into());
+                cx.notify();
+                return;
+            }
+            Err(PlanError::Conflicted(path)) => {
+                self.error = Some(fill(t().conflict_error, &[("path", &path)]).into());
+                cx.notify();
+                return;
+            }
+        };
+        let author = self.author.read(cx).text().trim().to_owned();
+        let options = CommitOptions {
+            message: message.clone(),
+            amend: self.amend,
+            sign_off: self.sign_off,
+            skip_hooks: !self.run_hooks,
+            author: (!author.is_empty()).then_some(author),
+        };
+        self.error = None;
+        let id = self.project.update(cx, |project, cx| {
+            project.run_operation(
+                t().commit,
+                move |context| commit::run(context, plan, options),
+                cx,
+            )
+        });
+        self.pending = Some((id, message));
+        cx.notify();
+    }
+
+    fn operation_finished(&mut self, id: u64, succeeded: bool, cx: &mut Context<Self>) {
+        let Some((pending, message)) = self.pending.take_if(|(pending, _)| *pending == id) else {
+            return;
+        };
+        debug_assert_eq!(pending, id);
+        if succeeded {
+            self.history.retain(|previous| *previous != message);
+            self.history.insert(0, message);
+            self.history.truncate(RECENT_MESSAGES);
+            self.message.update(cx, |input, cx| input.set_text("", cx));
+            self.amend = false;
+            self.message_before_amend = None;
+        }
+        cx.notify();
+    }
+
+    fn open_menu(
+        &mut self,
+        menu: Entity<Menu>,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.popup = Some(Popup::at(
+            menu,
+            position,
+            |this: &mut CommitPanel| &mut this.popup,
+            window,
+            cx,
+        ));
+        cx.notify();
+    }
+
+    fn open_context_menu(
+        &mut self,
+        row: usize,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        window.focus(&self.tree_focus, cx);
+        if self
+            .rows
+            .get(row)
+            .is_some_and(|row| !self.selected.contains(&row.id))
+        {
+            self.select(row, false, false, cx);
+        }
+        let entries = self.selected_entries();
+        if entries.is_empty() {
+            return;
+        }
+        let tracked = entries
+            .iter()
+            .any(|index| self.entries[*index].change.is_some());
+        let untracked = self.untracked(&entries);
+        let comparable = entries
+            .iter()
+            .any(|index| self.entries[*index].group != Group::Ignored);
+        let single = (entries.len() == 1).then(|| {
+            let entry = &self.entries[entries[0]];
+            let project = self.project.read(cx);
+            (
+                project.repos()[entry.key.repo]
+                    .repo
+                    .root()
+                    .join(entry.path()),
+                entry.key.path.clone(),
+            )
+        });
+        let panel = cx.entity().downgrade();
+        let project = self.project.clone();
+        let menu = Menu::build(window, cx, |mut menu| {
+            if comparable {
+                let panel = panel.clone();
+                menu = menu.entry_with(
+                    t().show_diff,
+                    Some(IconName::FileDiff),
+                    Some("⌘D"),
+                    false,
+                    move |_, cx| {
+                        panel.update(cx, |this, cx| this.show_diff(cx)).ok();
+                    },
+                );
+            }
+            if tracked {
+                let panel = panel.clone();
+                let entries = entries.clone();
+                menu = menu.entry_with(
+                    t().rollback,
+                    Some(IconName::Undo2),
+                    Some("⌥⌘Z"),
+                    false,
+                    move |_, cx| {
+                        panel
+                            .update(cx, |this, cx| this.rollback(&entries, cx))
+                            .ok();
+                    },
+                );
+            }
+            if !untracked.is_empty() {
+                let add = untracked.clone();
+                let delete = untracked.clone();
+                let ignore = untracked.clone();
+                let (first, second, third) = (project.clone(), project.clone(), project.clone());
+                menu = menu
+                    .separator()
+                    .entry_with(
+                        t().add_to_git,
+                        Some(IconName::Plus),
+                        None,
+                        false,
+                        move |_, cx| {
+                            let files = add.clone();
+                            first.update(cx, |project, cx| {
+                                project.run_operation(
+                                    t().add_to_git,
+                                    move |context| super::actions::add_to_git(context, files),
+                                    cx,
+                                );
+                            });
+                        },
+                    )
+                    .entry_with(
+                        t().add_to_gitignore,
+                        Some(IconName::EyeOff),
+                        None,
+                        false,
+                        move |_, cx| {
+                            let files = ignore.clone();
+                            second.update(cx, |project, cx| {
+                                project.run_operation(
+                                    t().add_to_gitignore,
+                                    move |context| super::actions::add_to_gitignore(context, files),
+                                    cx,
+                                );
+                            });
+                        },
+                    )
+                    .entry_with(
+                        t().delete_files,
+                        Some(IconName::Trash2),
+                        None,
+                        false,
+                        move |_, cx| {
+                            let files = delete.clone();
+                            third.update(cx, |project, cx| {
+                                project.run_operation(
+                                    t().delete_files,
+                                    move |context| super::actions::move_to_trash(context, files),
+                                    cx,
+                                );
+                            });
+                        },
+                    );
+            }
+            if let Some((full, relative)) = single {
+                let open = full.clone();
+                let reveal = full.clone();
+                menu = menu
+                    .separator()
+                    .entry_with(t().open_file, None, None, !full.exists(), move |_, cx| {
+                        cx.open_with_system(&open);
+                    })
+                    .entry_with(
+                        t().reveal_in_finder,
+                        None,
+                        None,
+                        !full.exists(),
+                        move |_, cx| {
+                            cx.reveal_path(&reveal);
+                        },
+                    )
+                    .entry_with(
+                        t().copy_path,
+                        Some(IconName::Copy),
+                        None,
+                        false,
+                        move |_, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(relative.clone()));
+                        },
+                    );
+            }
+            menu
+        });
+        self.open_menu(menu, position, window, cx);
+    }
+
+    fn open_view_menu(
+        &mut self,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let panel = cx.entity().downgrade();
+        let by_directory = self.by_directory;
+        let by_repository = self.by_repository;
+        let several = self.project.read(cx).repos().len() > 1;
+        let ignored = self.changes.read(cx).shows_ignored();
+        let project = self.project.clone();
+        let changes = self.changes.clone();
+        let menu = Menu::build(window, cx, |menu| {
+            let directory = panel.clone();
+            let repository = panel.clone();
+            let menu = menu.toggle(t().group_by_directory, by_directory, move |_, cx| {
+                directory
+                    .update(cx, |this, cx| {
+                        this.set_grouping(!by_directory, by_repository, cx)
+                    })
+                    .ok();
+            });
+            let menu = if several {
+                menu.toggle(t().group_by_repository, by_repository, move |_, cx| {
+                    repository
+                        .update(cx, |this, cx| {
+                            this.set_grouping(by_directory, !by_repository, cx)
+                        })
+                        .ok();
+                })
+            } else {
+                menu
+            };
+            menu.separator()
+                .toggle(t().show_ignored, ignored, move |_, cx| {
+                    let repos = project.read(cx).repos().to_vec();
+                    changes.update(cx, |changes, cx| {
+                        changes.set_show_ignored(!ignored, repos, cx)
+                    });
+                })
+        });
+        self.open_menu(menu, position, window, cx);
+    }
+
+    fn open_history(
+        &mut self,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let message = self.message.clone();
+        let history = self.history.clone();
+        let menu = Menu::build(window, cx, |mut menu| {
+            menu = menu.header(t().recent_messages);
+            if history.is_empty() {
+                menu = menu.entry_with(t().no_recent_messages, None, None, true, |_, _| {});
+            }
+            for text in history {
+                let label: String = text.lines().next().unwrap_or("").chars().take(60).collect();
+                let message = message.clone();
+                menu = menu.entry(label, move |window, cx| {
+                    message.update(cx, |input, cx| input.set_text(text.clone(), cx));
+                    window.focus(&message.focus_handle(cx), cx);
+                });
+            }
+            menu
+        });
+        self.open_menu(menu, position, window, cx);
+    }
+
+    fn open_options(
+        &mut self,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let panel = cx.entity();
+        let author = self.author.clone();
+        let options = cx.new(|cx| CommitOptionsPopover {
+            panel: panel.downgrade(),
+            author,
+            focus_handle: cx.focus_handle(),
+            _observe: cx.observe(&panel, |_, _, cx| cx.notify()),
+        });
+        self.popup = Some(Popup::at(
+            options,
+            position,
+            |this: &mut CommitPanel| &mut this.popup,
+            window,
+            cx,
+        ));
+        cx.notify();
+    }
+
+    fn render_rows(
+        &mut self,
+        range: Range<usize>,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let theme = cx.theme().clone();
+        range
+            .filter(|row| *row < self.rows.len())
+            .map(|row| self.render_row(row, &theme, cx))
+            .collect()
+    }
+
+    fn render_row(&self, index: usize, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let changes = self.changes.read(cx);
+        let row = &self.rows[index];
+        let selected = self.selected.contains(&row.id);
+        let focused = self.cursor.as_ref() == Some(&row.id);
+        let state = self.check_state(row, changes);
+        let merging = row.entries.iter().any(|entry| {
+            let entry = &self.entries[*entry];
+            entry.group == Group::Changes && changes.is_merging(entry.key.repo)
+        });
+        let expandable = row.kind != RowKind::File;
+        let expanded = expandable && !self.collapsed.contains(&row.id);
+        let mut label_color = theme.text;
+        let mut struck = false;
+        let mut icon = IconName::Folder;
+        let mut icon_color = theme.text_muted;
+        let detail: Option<SharedString>;
+        match row.kind {
+            RowKind::Group => {
+                icon = match row.id {
+                    RowId::Group(Group::Changes) => IconName::FilePen,
+                    RowId::Group(Group::Unversioned) => IconName::FileQuestionMark,
+                    _ => IconName::EyeOff,
+                };
+                detail = Some(fill(t().files_changed, &[("count", &row.entries.len())]).into());
+            }
+            RowKind::Repo => {
+                icon = IconName::GitBranch;
+                detail = Some(row.entries.len().to_string().into());
+            }
+            RowKind::Folder => {
+                detail = Some(row.entries.len().to_string().into());
+            }
+            RowKind::File => {
+                let entry = &self.entries[row.entries[0]];
+                icon = if entry.key.path.ends_with('/') {
+                    IconName::Folder
+                } else {
+                    icon_for(entry.path())
+                };
+                label_color = match (&entry.change, entry.group) {
+                    (Some(change), _) => match change.kind {
+                        StatusKind::Added => theme.git_added,
+                        StatusKind::Modified => theme.git_modified,
+                        StatusKind::Deleted => theme.git_deleted,
+                        StatusKind::Renamed => theme.git_renamed,
+                        StatusKind::Conflicted => theme.git_conflict,
+                    },
+                    (None, Group::Ignored) => theme.git_ignored,
+                    (None, _) => theme.git_untracked,
+                };
+                icon_color = label_color;
+                struck = entry
+                    .change
+                    .as_ref()
+                    .is_some_and(|change| change.kind == StatusKind::Deleted);
+                detail = entry
+                    .change
+                    .as_ref()
+                    .and_then(|change| change.old_path.as_ref())
+                    .map(|old| fill(t().moved_from, &[("path", old)]).into())
+                    .or_else(|| row.hint.clone());
+            }
+        }
+        let rows_for_toggle = if selected {
+            self.selected_rows()
+        } else {
+            vec![index]
+        };
+        div()
+            .id(("change-row", index))
+            .debug_selector(move || format!("change-row-{index}"))
+            .h(ROW_HEIGHT)
+            .mx(px(6.))
+            .pr(px(6.))
+            .pl(px(4.) + INDENT * row.depth as f32)
+            .rounded(px(5.))
+            .flex()
+            .items_center()
+            .gap(px(5.))
+            .when(selected, |this| this.bg(theme.selected))
+            .when(!selected, |this| this.hover(|style| style.bg(theme.hover)))
+            .when(focused && !selected, |this| {
+                this.border_1().border_color(theme.border)
+            })
+            .child(
+                div()
+                    .id(("change-chevron", index))
+                    .debug_selector(move || format!("change-chevron-{index}"))
+                    .flex_none()
+                    .size(px(14.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .when(expandable, |this| {
+                        this.child(
+                            Icon::new(if expanded {
+                                IconName::ChevronDown
+                            } else {
+                                IconName::ChevronRight
+                            })
+                            .size(px(12.))
+                            .text_color(theme.text_muted),
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.toggle_expanded(index, cx)
+                        }))
+                    }),
+            )
+            .when_some(state, |this, state| {
+                this.child(
+                    div()
+                        .debug_selector(move || format!("change-check-{index}"))
+                        .child(
+                            Checkbox::new(("change-check", index), state)
+                                .disabled(merging)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.toggle_rows(&rows_for_toggle, cx)
+                                })),
+                        ),
+                )
+            })
+            .child(Icon::new(icon).size(px(14.)).text_color(icon_color))
+            .child(
+                div()
+                    .flex_none()
+                    .max_w(px(260.))
+                    .truncate()
+                    .text_color(label_color)
+                    .when(row.kind == RowKind::Group, |this| {
+                        this.font_weight(FontWeight::MEDIUM)
+                    })
+                    .when(struck, |this| this.line_through())
+                    .child(row.label.clone()),
+            )
+            .when_some(detail, |this, detail| {
+                this.child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(12.))
+                        .text_color(theme.text_muted)
+                        .child(detail),
+                )
+            })
+            .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                window.focus(&this.tree_focus, cx);
+                let modifiers = event.modifiers();
+                this.select(index, modifiers.shift, modifiers.platform, cx);
+                if event.click_count() >= 2 {
+                    this.confirm(cx);
+                }
+            }))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                    this.open_context_menu(index, event.position, window, cx)
+                }),
+            )
+            .into_any_element()
+    }
+
+    fn render_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let theme = cx.theme();
+        let refreshing = self.changes.read(cx).is_refreshing();
+        let has_rows = !self.rows.is_empty();
+        let rollback_entries: Vec<usize> = if self.selected.is_empty() {
+            (0..self.entries.len()).collect()
+        } else {
+            self.selected_entries()
+        };
+        let can_rollback = rollback_entries
+            .iter()
+            .any(|index| self.entries[*index].change.is_some());
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .h(px(36.))
+            .pl(px(14.))
+            .pr(px(6.))
+            .gap(px(2.))
+            .child(
+                div()
+                    .flex_1()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme.text)
+                    .child(t().commit_panel),
+            )
+            .child(
+                Button::new("changes-refresh")
+                    .ghost()
+                    .small()
+                    .icon(IconName::RefreshCw)
+                    .tooltip(t().refresh)
+                    .disabled(refreshing)
+                    .on_click(cx.listener(|this, _, _, cx| this.refresh(cx))),
+            )
+            .child(
+                Button::new("changes-rollback")
+                    .ghost()
+                    .small()
+                    .icon(IconName::Undo2)
+                    .tooltip(t().rollback)
+                    .shortcut("⌥⌘Z")
+                    .disabled(!can_rollback)
+                    .on_click(
+                        cx.listener(move |this, _, _, cx| this.rollback(&rollback_entries, cx)),
+                    ),
+            )
+            .child(
+                Button::new("changes-diff")
+                    .ghost()
+                    .small()
+                    .icon(IconName::FileDiff)
+                    .tooltip(t().show_diff)
+                    .shortcut("⌘D")
+                    .disabled(!has_rows)
+                    .on_click(cx.listener(|this, _, _, cx| this.show_diff(cx))),
+            )
+            .child(
+                Button::new("changes-expand")
+                    .ghost()
+                    .small()
+                    .icon(IconName::ChevronsUpDown)
+                    .tooltip(t().expand_all)
+                    .disabled(!has_rows)
+                    .on_click(cx.listener(|this, _, _, cx| this.set_all_expanded(true, cx))),
+            )
+            .child(
+                Button::new("changes-collapse")
+                    .ghost()
+                    .small()
+                    .icon(IconName::ChevronsDownUp)
+                    .tooltip(t().collapse_all)
+                    .disabled(!has_rows)
+                    .on_click(cx.listener(|this, _, _, cx| this.set_all_expanded(false, cx))),
+            )
+            .child(
+                Button::new("changes-view")
+                    .ghost()
+                    .small()
+                    .icon(IconName::ListFilter)
+                    .tooltip(t().view_options)
+                    .on_click(cx.listener(|this, event: &ClickEvent, window, cx| {
+                        this.open_view_menu(event.position(), window, cx)
+                    })),
+            )
+    }
+
+    fn render_tree(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme().clone();
+        let changes = self.changes.read(cx);
+        let merging = (0..changes.statuses().len()).any(|repo| changes.is_merging(repo));
+        let placeholder = |title: SharedString, detail: Option<&'static str>| {
+            div()
+                .flex_1()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap(px(4.))
+                .px(px(20.))
+                .child(div().text_color(theme.text_secondary).child(title))
+                .when_some(detail, |this, detail| {
+                    this.child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(theme.text_muted)
+                            .child(detail),
+                    )
+                })
+                .into_any_element()
+        };
+        if let Some(error) = changes.error() {
+            return placeholder(error.to_owned().into(), None);
+        }
+        if self.rows.is_empty() {
+            return if changes.is_loaded() {
+                placeholder(t().no_changes.into(), Some(t().no_changes_detail))
+            } else {
+                placeholder(t().reading_changes.into(), None)
+            };
+        }
+        let scroll_handle = self.scroll.0.borrow().base_handle.clone();
+        let scrollbar = ui::vertical_scrollbar("changes-scrollbar", &scroll_handle, window, cx);
+        let mut context = KeyContext::default();
+        context.add("List");
+        div()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .when(merging, |this| {
+                this.child(
+                    div()
+                        .mx(px(10.))
+                        .mb(px(4.))
+                        .px(px(10.))
+                        .py(px(6.))
+                        .rounded(px(6.))
+                        .bg(theme.warning_soft)
+                        .text_size(px(12.))
+                        .text_color(theme.warning_text)
+                        .child(t().merging_notice),
+                )
+            })
+            .child(
+                div()
+                    .key_context(context)
+                    .track_focus(&self.tree_focus)
+                    .on_action(
+                        cx.listener(|this, _: &ui::SelectNext, _, cx| {
+                            this.move_cursor(1, false, cx)
+                        }),
+                    )
+                    .on_action(cx.listener(|this, _: &ui::SelectPrevious, _, cx| {
+                        this.move_cursor(-1, false, cx)
+                    }))
+                    .on_action(
+                        cx.listener(|this, _: &ui::ExtendNext, _, cx| {
+                            this.move_cursor(1, true, cx)
+                        }),
+                    )
+                    .on_action(cx.listener(|this, _: &ui::ExtendPrevious, _, cx| {
+                        this.move_cursor(-1, true, cx)
+                    }))
+                    .on_action(cx.listener(|this, _: &ui::SelectFirst, _, cx| {
+                        this.move_cursor(isize::MIN / 2, false, cx)
+                    }))
+                    .on_action(cx.listener(|this, _: &ui::SelectLast, _, cx| {
+                        this.move_cursor(isize::MAX / 2, false, cx)
+                    }))
+                    .on_action(
+                        cx.listener(|this, _: &ui::Collapse, _, cx| this.collapse_or_parent(cx)),
+                    )
+                    .on_action(cx.listener(|this, _: &ui::Expand, _, cx| this.expand_or_child(cx)))
+                    .on_action(cx.listener(|this, _: &ui::Toggle, _, cx| {
+                        let rows = this.selected_rows();
+                        this.toggle_rows(&rows, cx)
+                    }))
+                    .on_action(cx.listener(|this, _: &ui::Confirm, _, cx| this.confirm(cx)))
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .child(
+                        uniform_list(
+                            "change-rows",
+                            self.rows.len(),
+                            cx.processor(Self::render_rows),
+                        )
+                        .track_scroll(&self.scroll)
+                        .size_full()
+                        .pb(px(4.)),
+                    )
+                    .child(scrollbar),
+            )
+            .into_any_element()
+    }
+
+    fn render_message(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let theme = cx.theme().clone();
+        let entity = cx.entity();
+        let splitter = ui::splitter(
+            "commit-message-splitter",
+            Axis::Vertical,
+            window,
+            cx,
+            {
+                let entity = entity.clone();
+                move |_, cx| {
+                    entity.update(cx, |this, _| this.resize_from = this.message_height);
+                }
+            },
+            move |delta, _, cx| {
+                entity.update(cx, |this, cx| {
+                    this.message_height = (this.resize_from - delta).clamp(px(56.), px(420.));
+                    cx.notify();
+                });
+            },
+        );
+        let pending = self.pending.is_some();
+        div()
+            .relative()
+            .flex()
+            .flex_none()
+            .flex_col()
+            .gap(px(8.))
+            .px(px(10.))
+            .pt(px(10.))
+            .pb(px(10.))
+            .border_t_1()
+            .border_color(theme.border)
+            .child(splitter)
+            .child(
+                div()
+                    .relative()
+                    .child(InputField::new(&self.message).height(self.message_height))
+                    .child(
+                        div().absolute().top(px(4.)).right(px(4.)).child(
+                            Button::new("commit-history")
+                                .ghost()
+                                .small()
+                                .icon(IconName::History)
+                                .tooltip(t().recent_messages)
+                                .on_click(cx.listener(|this, event: &ClickEvent, window, cx| {
+                                    this.open_history(event.position(), window, cx)
+                                })),
+                        ),
+                    ),
+            )
+            .when_some(self.error.clone(), |this, error| {
+                this.child(
+                    div()
+                        .debug_selector(|| "commit-error".to_owned())
+                        .text_size(px(12.))
+                        .text_color(theme.danger_text)
+                        .child(error),
+                )
+            })
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(
+                        div().debug_selector(|| "amend-checkbox".to_owned()).child(
+                            Checkbox::new("amend", CheckState::from_bool(self.amend))
+                                .label(t().amend)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    let amend = !this.amend;
+                                    this.set_amend(amend, cx)
+                                })),
+                        ),
+                    )
+                    .child(div().flex_1())
+                    .child(
+                        Button::new("commit-options")
+                            .ghost()
+                            .small()
+                            .icon(IconName::Settings2)
+                            .tooltip(t().commit_options)
+                            .on_click(cx.listener(|this, event: &ClickEvent, window, cx| {
+                                this.open_options(event.position(), window, cx)
+                            })),
+                    ),
+            )
+            .child(
+                div().flex().gap(px(8.)).child(
+                    Button::new("commit")
+                        .primary()
+                        .label(t().commit)
+                        .disabled(pending)
+                        .on_click(cx.listener(|this, _, _, cx| this.commit(cx))),
+                ),
+            )
+    }
+}
+
+impl Render for CommitPanel {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        let mut context = KeyContext::default();
+        context.add("CommitPanel");
+        let toolbar = self.render_toolbar(cx);
+        let tree = self.render_tree(window, cx);
+        let message = self.render_message(window, cx);
+        div()
+            .key_context(context)
+            .track_focus(&self.focus_handle)
+            .on_action(cx.listener(|this, _: &CommitChanges, _, cx| this.commit(cx)))
+            .on_action(cx.listener(|this, _: &ShowDiff, _, cx| this.show_diff(cx)))
+            .on_action(cx.listener(|this, _: &RollbackChanges, _, cx| {
+                let entries = this.selected_entries();
+                this.rollback(&entries, cx)
+            }))
+            .size_full()
+            .flex()
+            .flex_col()
+            .text_size(px(13.))
+            .text_color(theme.text)
+            .child(toolbar)
+            .child(tree)
+            .child(message)
+            .children(self.popup.as_ref().map(|popup| popup.render()))
+    }
+}
+
+/// The popover with the commit's author and its sign-off and hook settings.
+struct CommitOptionsPopover {
+    panel: WeakEntity<CommitPanel>,
+    author: Entity<TextInput>,
+    focus_handle: FocusHandle,
+    _observe: Subscription,
+}
+
+impl EventEmitter<DismissEvent> for CommitOptionsPopover {}
+
+impl Focusable for CommitOptionsPopover {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl Render for CommitOptionsPopover {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        let Some(panel) = self.panel.upgrade() else {
+            return div().into_any_element();
+        };
+        let (sign_off, run_hooks) = {
+            let panel = panel.read(cx);
+            (panel.sign_off, panel.run_hooks)
+        };
+        let mut context = KeyContext::default();
+        context.add("Popover");
+        ui::popover_panel(cx)
+            .key_context(context)
+            .track_focus(&self.focus_handle)
+            .on_action(cx.listener(|_, _: &ui::Cancel, _, cx| cx.emit(DismissEvent)))
+            .on_mouse_down_out(cx.listener(|_, _, _, cx| cx.emit(DismissEvent)))
+            .w(px(300.))
+            .p(px(14.))
+            .gap(px(12.))
+            .child(
+                div()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(t().commit_options),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(theme.text_secondary)
+                            .child(t().author),
+                    )
+                    .child(InputField::new(&self.author)),
+            )
+            .child(
+                Checkbox::new("sign-off", CheckState::from_bool(sign_off))
+                    .label(t().sign_off)
+                    .on_click({
+                        let panel = panel.clone();
+                        move |_, _, cx| {
+                            panel.update(cx, |panel, cx| {
+                                panel.sign_off = !panel.sign_off;
+                                cx.notify();
+                            })
+                        }
+                    }),
+            )
+            .child(
+                Checkbox::new("run-hooks", CheckState::from_bool(run_hooks))
+                    .label(t().run_hooks)
+                    .on_click({
+                        let panel = panel.clone();
+                        move |_, _, cx| {
+                            panel.update(cx, |panel, cx| {
+                                panel.run_hooks = !panel.run_hooks;
+                                cx.notify();
+                            })
+                        }
+                    }),
+            )
+            .into_any_element()
+    }
+}

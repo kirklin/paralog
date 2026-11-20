@@ -3,17 +3,19 @@ use std::sync::Arc;
 
 use gpui::{
     App, AppContext as _, Context, Entity, EventEmitter, FocusHandle, Focusable, IntoElement,
-    KeyBinding, KeyContext, Render, ScrollHandle, SharedString, Task, Window, actions, canvas, div,
-    point, prelude::*, px,
+    KeyBinding, KeyContext, Render, ScrollHandle, SharedString, Subscription, Task, Window,
+    actions, canvas, div, point, prelude::*, px,
 };
 use rustc_hash::FxHashSet;
 use ui::{ActiveTheme, Button, Icon, IconName, Menu, Popup};
+use vcs::ObjectId;
 use vcs::diff::{DiffOptions, Whitespace};
 
 use super::model::{
-    self, DiffContent, DiffLayout, DiffRequest, Segment, TextDiff, UnifiedRow, unified_rows,
+    self, DiffContent, DiffLayout, DiffRequest, Segment, Source, TextDiff, UnifiedRow, unified_rows,
 };
-use super::paint::{self, DiffMode, LINE_HEIGHT, PaintInput};
+use super::paint::{self, CONTROLS_WIDTH, DiffMode, HunkControls, LINE_HEIGHT, PaintInput};
+use crate::changes::model::{FileKey, Inclusion, LocalChanges, LocalChangesEvent};
 use crate::i18n::{fill, t};
 use crate::project::Project;
 
@@ -46,11 +48,15 @@ enum State {
 pub enum DiffViewEvent {
     /// The view moved to another file of its list.
     FileChanged(usize),
+    /// Something the user asked of the view failed.
+    Failed { title: SharedString, error: String },
 }
 
-/// Two versions of a file, side by side or in one column.
+/// Two versions of a file, side by side or in one column. Comparing a working tree file with
+/// `HEAD` adds a box to choose each hunk for the next commit and an arrow to roll it back.
 pub struct DiffView {
     project: Entity<Project>,
+    changes: Entity<LocalChanges>,
     requests: Vec<DiffRequest>,
     index: usize,
     options: DiffOptions,
@@ -65,6 +71,7 @@ pub struct DiffView {
     focus_handle: FocusHandle,
     loading: Option<Task<()>>,
     popup: Option<Popup>,
+    _subscription: Subscription,
 }
 
 impl EventEmitter<DiffViewEvent> for DiffView {}
@@ -77,8 +84,19 @@ impl Focusable for DiffView {
 
 impl DiffView {
     pub fn new(project: Entity<Project>, cx: &mut Context<Self>) -> Self {
+        let changes = project.read(cx).changes().clone();
+        let subscription =
+            cx.subscribe(
+                &changes,
+                |this, _, event: &LocalChangesEvent, cx| match event {
+                    LocalChangesEvent::StatusChanged if this.shows_worktree() => this.reload(cx),
+                    LocalChangesEvent::StatusChanged => {}
+                    LocalChangesEvent::InclusionChanged => cx.notify(),
+                },
+            );
         Self {
             project,
+            changes,
             requests: Vec::new(),
             index: 0,
             options: DiffOptions::default(),
@@ -93,7 +111,13 @@ impl DiffView {
             focus_handle: cx.focus_handle(),
             loading: None,
             popup: None,
+            _subscription: subscription,
         }
+    }
+
+    fn shows_worktree(&self) -> bool {
+        self.request()
+            .is_some_and(|request| request.new == Source::Worktree)
     }
 
     /// Shows file `index` of `requests`; the others are a step away.
@@ -156,6 +180,16 @@ impl DiffView {
     }
 
     fn load(&mut self, cx: &mut Context<Self>) {
+        self.fetch(false, cx);
+    }
+
+    /// Reads the file again where it stands, keeping the scroll position and the current
+    /// difference, as when the working tree changed.
+    pub fn reload(&mut self, cx: &mut Context<Self>) {
+        self.fetch(true, cx);
+    }
+
+    fn fetch(&mut self, keep_position: bool, cx: &mut Context<Self>) {
         let Some(request) = self.requests.get(self.index).cloned() else {
             self.state = State::Empty;
             cx.notify();
@@ -172,9 +206,11 @@ impl DiffView {
             cx.notify();
             return;
         };
-        self.state = State::Loading;
-        self.expanded.clear();
-        self.current = None;
+        if !keep_position {
+            self.state = State::Loading;
+            self.expanded.clear();
+            self.current = None;
+        }
         let options = self.options;
         let load = cx.background_spawn(async move { model::load(&repo, &request, options) });
         self.loading = Some(cx.spawn(async move |this, cx| {
@@ -190,10 +226,7 @@ impl DiffView {
                             .map(|range| range.len())
                             .max()
                             .unwrap_or(0);
-                        State::Text {
-                            diff: Arc::new(diff),
-                            longest,
-                        }
+                        State::Text { diff, longest }
                     }
                     Ok(DiffContent::Binary { old_size, new_size }) => {
                         State::Binary { old_size, new_size }
@@ -201,11 +234,19 @@ impl DiffView {
                     Err(error) => State::Failed(format!("{error:#}")),
                 };
                 this.rebuild_layout();
-                this.scroll.set_offset(point(px(0.), px(0.)));
-                let first = this.text_diff().is_some_and(|diff| !diff.hunks.is_empty());
-                if first {
-                    this.current = Some(0);
-                    this.go_to(0, cx);
+                if keep_position {
+                    let count = this.hunk_count();
+                    this.current = this.current.map(|hunk| hunk.min(count.saturating_sub(1)));
+                    if count == 0 {
+                        this.current = None;
+                    }
+                } else {
+                    this.scroll.set_offset(point(px(0.), px(0.)));
+                    let first = this.text_diff().is_some_and(|diff| !diff.hunks.is_empty());
+                    if first {
+                        this.current = Some(0);
+                        this.go_to(0, cx);
+                    }
                 }
                 cx.notify();
             })
@@ -264,6 +305,125 @@ impl DiffView {
 
     fn hunk_count(&self) -> u32 {
         self.text_diff().map_or(0, |diff| diff.hunks.len() as u32)
+    }
+
+    /// The tracked change this view compares with `HEAD`, when it can be split into hunks.
+    fn splittable_change(&self, cx: &App) -> Option<(FileKey, Option<ObjectId>)> {
+        let request = self.request()?;
+        let diff = self.text_diff()?;
+        let exact =
+            self.options.whitespace == Whitespace::Exact && !self.options.ignore_blank_lines;
+        if request.new != Source::Worktree || !diff.splittable || !exact {
+            return None;
+        }
+        let key = FileKey::new(request.repo, request.path.clone());
+        let changes = self.changes.read(cx);
+        if changes.is_merging(key.repo) {
+            return None;
+        }
+        let head = changes.change(&key)?.head.map(|version| version.id);
+        Some((key, head))
+    }
+
+    /// Whether each hunk goes into the next commit, while the view shows a change that can
+    /// be committed in parts.
+    pub fn included_hunks(&self, cx: &App) -> Option<Vec<bool>> {
+        let (key, _) = self.splittable_change(cx)?;
+        let diff = self.text_diff()?;
+        let changes = self.changes.read(cx);
+        let inclusion = changes.inclusion(&key);
+        let left_out = changes.left_out_hunks(&key);
+        Some(
+            diff.keys
+                .iter()
+                .map(|hunk| match inclusion {
+                    Inclusion::Whole => true,
+                    Inclusion::Excluded => false,
+                    Inclusion::Partial => !left_out.contains(hunk),
+                })
+                .collect(),
+        )
+    }
+
+    /// Puts hunk `hunk` into the next commit or takes it out.
+    pub fn toggle_hunk(&mut self, hunk: u32, cx: &mut Context<Self>) {
+        let Some((key, _)) = self.splittable_change(cx) else {
+            return;
+        };
+        let Some(included) = self.included_hunks(cx) else {
+            return;
+        };
+        let Some(keys) = self.text_diff().map(|diff| diff.keys.clone()) else {
+            return;
+        };
+        let Some(hunk_key) = keys.get(hunk as usize).copied() else {
+            return;
+        };
+        let include = !included[hunk as usize];
+        self.changes.update(cx, |changes, cx| {
+            changes.set_hunk_included(&key, hunk_key, include, &keys, cx)
+        });
+    }
+
+    /// Rolls hunk `hunk` back in the working tree file, leaving the other hunks.
+    pub fn revert_hunk(&mut self, hunk: u32, cx: &mut Context<Self>) {
+        let Some((key, head)) = self.splittable_change(cx) else {
+            return;
+        };
+        let Some(hunk_key) = self
+            .text_diff()
+            .and_then(|diff| diff.keys.get(hunk as usize).copied())
+        else {
+            return;
+        };
+        let Some(repo) = self
+            .project
+            .read(cx)
+            .repos()
+            .get(key.repo)
+            .map(|state| state.repo.clone())
+        else {
+            return;
+        };
+        let path = key.path.clone();
+        let revert = cx.background_spawn(async move {
+            crate::changes::actions::revert_hunk(&repo, &path, head, hunk_key)
+        });
+        cx.spawn(async move |this, cx| {
+            let result = revert.await;
+            this.update(cx, |this, cx| match result {
+                Ok(()) => {
+                    this.project
+                        .update(cx, |project, cx| project.refresh_changes(cx));
+                    this.reload(cx);
+                }
+                Err(error) => cx.emit(DiffViewEvent::Failed {
+                    title: t().revert_change.into(),
+                    error: format!("{error:#}"),
+                }),
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn controls(&self, cx: &mut Context<Self>) -> Option<HunkControls> {
+        let included = self.included_hunks(cx)?;
+        let toggle = cx.entity().downgrade();
+        let revert = toggle.clone();
+        Some(HunkControls {
+            included,
+            on_toggle: Rc::new(move |hunk, _, cx| {
+                toggle
+                    .update(cx, |this, cx| this.toggle_hunk(hunk, cx))
+                    .ok();
+            }),
+            on_revert: Rc::new(move |hunk, _, cx| {
+                revert
+                    .update(cx, |this, cx| this.revert_hunk(hunk, cx))
+                    .ok();
+            }),
+        })
     }
 
     pub fn next_difference(&mut self, _: &NextDifference, _: &mut Window, cx: &mut Context<Self>) {
@@ -573,8 +733,12 @@ impl DiffView {
             DiffMode::SideBySide => self.layout.shared_rows,
             DiffMode::Unified => self.unified.len() as u32,
         };
+        let controls = self.controls(cx);
         let viewport_width = self.scroll.bounds().size.width;
-        let content = paint::content_size(rows, longest, viewport_width);
+        let mut content = paint::content_size(rows, longest, viewport_width);
+        if controls.is_some() && self.mode == DiffMode::Unified {
+            content.width += CONTROLS_WIDTH;
+        }
         let layout = self.layout.clone();
         let unified = self.unified.clone();
         let mode = self.mode;
@@ -611,12 +775,13 @@ impl DiffView {
                             theme,
                             current,
                             on_fold,
+                            controls,
                         };
-                        let folds = paint::fold_hitboxes(bounds, &input, window);
-                        (input, folds)
+                        let hitboxes = paint::hitboxes(bounds, &input, window);
+                        (input, hitboxes)
                     },
-                    move |bounds, (input, folds), window, cx| {
-                        paint::paint(bounds, input, folds, window, cx)
+                    move |bounds, (input, hitboxes), window, cx| {
+                        paint::paint(bounds, input, hitboxes, window, cx)
                     },
                 )
                 .absolute()

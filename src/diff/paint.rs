@@ -16,6 +16,9 @@ use crate::i18n::{fill as fill_text, t};
 pub const LINE_HEIGHT: Pixels = px(20.);
 pub const FONT_SIZE: Pixels = px(12.5);
 pub const DIVIDER_WIDTH: Pixels = px(36.);
+/// The strip left of a single-column comparison that holds the controls of each hunk.
+pub const CONTROLS_WIDTH: Pixels = px(42.);
+const CONTROL_SIZE: Pixels = px(14.);
 const TAB_WIDTH: usize = 4;
 const MAX_LINE_BYTES: usize = 2000;
 const TEXT_PADDING: Pixels = px(10.);
@@ -26,8 +29,29 @@ pub enum DiffMode {
     Unified,
 }
 
-/// Called with the segment of a folded row the user clicked.
+/// Called with the segment of a folded row, or the hunk of a control, the user clicked.
 pub type FoldHandler = Rc<dyn Fn(u32, &mut Window, &mut App)>;
+
+/// The boxes that choose which hunks the next commit takes, and the arrows that roll a hunk
+/// back, for a comparison of a working tree file with `HEAD`.
+#[derive(Clone)]
+pub struct HunkControls {
+    /// Whether each hunk goes into the next commit.
+    pub included: Vec<bool>,
+    pub on_toggle: FoldHandler,
+    pub on_revert: FoldHandler,
+}
+
+/// What a clickable area of the comparison does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Target {
+    /// Unfolds the folded segment.
+    Fold(u32),
+    /// Puts the hunk into the next commit or takes it out.
+    Include(u32),
+    /// Rolls the hunk back in the working tree.
+    Revert(u32),
+}
 
 /// Everything the body of a comparison needs for one frame.
 pub struct PaintInput {
@@ -39,6 +63,31 @@ pub struct PaintInput {
     pub theme: Theme,
     pub current: Option<u32>,
     pub on_fold: FoldHandler,
+    pub controls: Option<HunkControls>,
+}
+
+impl PaintInput {
+    /// Where the lines of a single-column comparison go, right of the controls.
+    fn unified_area(&self, bounds: Bounds<Pixels>) -> Bounds<Pixels> {
+        if self.controls.is_some() && self.mode == DiffMode::Unified {
+            Bounds::new(
+                point(bounds.origin.x + CONTROLS_WIDTH, bounds.origin.y),
+                size(bounds.size.width - CONTROLS_WIDTH, bounds.size.height),
+            )
+        } else {
+            bounds
+        }
+    }
+
+    /// How far the left side and the right side are scrolled when both scroll together.
+    fn side_tops(&self, height: Pixels) -> (Pixels, Pixels) {
+        let center = (self.scroll.y + height / 2.) / LINE_HEIGHT;
+        let (left_center, right_center) = self.layout.side_rows(center);
+        (
+            left_center * LINE_HEIGHT - height / 2.,
+            right_center * LINE_HEIGHT - height / 2.,
+        )
+    }
 }
 
 pub fn syntax_color(highlight: Highlight, theme: &Theme) -> Hsla {
@@ -336,30 +385,30 @@ fn paint_fold(
     });
 }
 
-/// Where the folded rows are, made clickable. Call while preparing to paint.
-pub fn fold_hitboxes(
+fn control(origin: Point<Pixels>) -> Bounds<Pixels> {
+    Bounds::new(origin, size(CONTROL_SIZE, CONTROL_SIZE))
+}
+
+/// The clickable areas of the comparison: folded rows, and the controls of each hunk when
+/// the comparison has them. Call while preparing to paint.
+pub fn hitboxes(
     bounds: Bounds<Pixels>,
     input: &PaintInput,
     window: &mut Window,
-) -> Vec<(Hitbox, u32)> {
-    let mut folds: Vec<(Bounds<Pixels>, u32)> = Vec::new();
+) -> Vec<(Hitbox, Target)> {
+    let mut areas: Vec<(Bounds<Pixels>, Target)> = Vec::new();
     let height = bounds.size.height;
+    let inset = (LINE_HEIGHT - CONTROL_SIZE) / 2.;
     match input.mode {
         DiffMode::SideBySide => {
             let layout = &input.layout;
             let pane_width = (bounds.size.width - DIVIDER_WIDTH) / 2.;
-            let center = (input.scroll.y + height / 2.) / LINE_HEIGHT;
-            let (left_center, right_center) = layout.side_rows(center);
-            for (old_side, left_x, center_row, total) in [
-                (true, bounds.origin.x, left_center, layout.old_rows),
-                (
-                    false,
-                    bounds.origin.x + pane_width + DIVIDER_WIDTH,
-                    right_center,
-                    layout.new_rows,
-                ),
+            let divider_x = bounds.origin.x + pane_width;
+            let (left_top, right_top) = input.side_tops(height);
+            for (old_side, left_x, top_px, total) in [
+                (true, bounds.origin.x, left_top, layout.old_rows),
+                (false, divider_x + DIVIDER_WIDTH, right_top, layout.new_rows),
             ] {
-                let top_px = center_row * LINE_HEIGHT - height / 2.;
                 let first = (top_px / LINE_HEIGHT).floor().max(0.) as u32;
                 let last = (((top_px + height) / LINE_HEIGHT).ceil().max(0.) as u32).min(total);
                 for row in first..last {
@@ -367,49 +416,149 @@ pub fn fold_hitboxes(
                         layout.row_content(old_side, row)
                     {
                         let top = bounds.origin.y + LINE_HEIGHT * row as f32 - top_px;
-                        folds.push((
+                        areas.push((
                             Bounds::new(point(left_x, top), size(pane_width, LINE_HEIGHT)),
-                            segment,
+                            Target::Fold(segment),
                         ));
                     }
                 }
             }
+            if input.controls.is_some() {
+                for (index, segment) in layout.segments.iter().enumerate() {
+                    let Segment::Change { hunk, .. } = *segment else {
+                        continue;
+                    };
+                    let (left_row, right_row, _) = layout.segment_rows(index);
+                    let left_y = bounds.origin.y + LINE_HEIGHT * left_row as f32 - left_top;
+                    let right_y = bounds.origin.y + LINE_HEIGHT * right_row as f32 - right_top;
+                    areas.push((
+                        control(point(divider_x + px(3.), left_y + inset)),
+                        Target::Revert(hunk),
+                    ));
+                    areas.push((
+                        control(point(
+                            divider_x + DIVIDER_WIDTH - CONTROL_SIZE - px(3.),
+                            right_y + inset,
+                        )),
+                        Target::Include(hunk),
+                    ));
+                }
+            }
         }
         DiffMode::Unified => {
+            let area = input.unified_area(bounds);
             let first = (input.scroll.y / LINE_HEIGHT).floor().max(0.) as usize;
             let last = (((input.scroll.y + height) / LINE_HEIGHT).ceil() as usize)
                 .min(input.unified.len());
+            let hunk_of = |row: &UnifiedRow| match *row {
+                UnifiedRow::Removed { hunk, .. } | UnifiedRow::Added { hunk, .. } => Some(hunk),
+                _ => None,
+            };
             for (index, row) in input.unified.iter().enumerate().take(last).skip(first) {
+                let top = bounds.origin.y + LINE_HEIGHT * index as f32 - input.scroll.y;
                 if let UnifiedRow::Fold { segment, .. } = row {
-                    let top = bounds.origin.y + LINE_HEIGHT * index as f32 - input.scroll.y;
-                    folds.push((
+                    areas.push((
                         Bounds::new(
-                            point(bounds.origin.x, top),
-                            size(bounds.size.width, LINE_HEIGHT),
+                            point(area.origin.x, top),
+                            size(area.size.width, LINE_HEIGHT),
                         ),
-                        *segment,
+                        Target::Fold(*segment),
+                    ));
+                }
+                let starts_hunk = hunk_of(row)
+                    .filter(|hunk| index == 0 || hunk_of(&input.unified[index - 1]) != Some(*hunk));
+                if let (Some(hunk), Some(_)) = (starts_hunk, &input.controls) {
+                    areas.push((
+                        control(point(bounds.origin.x + px(6.), top + inset)),
+                        Target::Include(hunk),
+                    ));
+                    areas.push((
+                        control(point(bounds.origin.x + px(24.), top + inset)),
+                        Target::Revert(hunk),
                     ));
                 }
             }
         }
     }
-    folds
+    areas
         .into_iter()
         .filter(|(area, _)| area.intersects(&bounds))
-        .map(|(area, segment)| {
+        .map(|(area, target)| {
             (
                 window.insert_hitbox(area.intersect(&bounds), HitboxBehavior::Normal),
-                segment,
+                target,
             )
         })
         .collect()
 }
 
-/// Draws the comparison into `bounds`; clicking one of `folds` unfolds it.
+/// Draws an icon of the icon font centered in `area`.
+fn paint_icon(
+    icon: ui::IconName,
+    area: Bounds<Pixels>,
+    font_size: Pixels,
+    color: Hsla,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let text: SharedString = char::from(icon).to_string().into();
+    let runs = [TextRun {
+        len: text.len(),
+        font: gpui::font(ui::ICON_FONT),
+        color,
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    }];
+    let line = window
+        .text_system()
+        .shape_line(text, font_size, &runs, None);
+    let origin = point(
+        area.origin.x + (area.size.width - line.width) / 2.,
+        area.origin.y + (area.size.height - font_size) / 2.,
+    );
+    line.paint(origin, font_size, TextAlign::Left, None, window, cx)
+        .expect("painting an icon succeeds");
+}
+
+/// Draws the box that says whether a hunk goes into the next commit.
+fn paint_checkbox(
+    area: Bounds<Pixels>,
+    checked: bool,
+    hovered: bool,
+    theme: &Theme,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    if checked {
+        window.paint_quad(fill(area, theme.accent).corner_radii(px(4.)));
+        paint_icon(
+            ui::IconName::Check,
+            area,
+            px(11.),
+            gpui::white(),
+            window,
+            cx,
+        );
+    } else {
+        window.paint_quad(
+            fill(area, theme.field)
+                .corner_radii(px(4.))
+                .border_widths(px(1.))
+                .border_color(if hovered {
+                    theme.accent
+                } else {
+                    theme.border_strong
+                }),
+        );
+    }
+}
+
+/// Draws the comparison into `bounds`; `hitboxes` unfold folded rows and run the controls.
 pub fn paint(
     bounds: Bounds<Pixels>,
     input: PaintInput,
-    folds: Vec<(Hitbox, u32)>,
+    hitboxes: Vec<(Hitbox, Target)>,
     window: &mut Window,
     cx: &mut App,
 ) {
@@ -419,27 +568,91 @@ pub fn paint(
     let gutter = number_width(&input.diff, window, &font);
     window.with_content_mask(Some(ContentMask { bounds }), |window| match input.mode {
         DiffMode::SideBySide => paint_side_by_side(bounds, &input, gutter, &font, window, cx),
-        DiffMode::Unified => paint_unified(bounds, &input, gutter, &font, window, cx),
+        DiffMode::Unified => {
+            if input.controls.is_some() {
+                let strip = Bounds::new(bounds.origin, size(CONTROLS_WIDTH, bounds.size.height));
+                window.paint_quad(fill(strip, theme.panel));
+                window.paint_quad(fill(
+                    Bounds::new(
+                        point(strip.right() - px(1.), strip.origin.y),
+                        size(px(1.), strip.size.height),
+                    ),
+                    theme.border,
+                ));
+            }
+            paint_unified(
+                input.unified_area(bounds),
+                &input,
+                gutter,
+                &font,
+                window,
+                cx,
+            )
+        }
     });
-    if folds.is_empty() {
+    if let Some(controls) = &input.controls {
+        window.with_content_mask(Some(ContentMask { bounds }), |window| {
+            for (hitbox, target) in &hitboxes {
+                let hovered = hitbox.is_hovered(window);
+                match *target {
+                    Target::Include(hunk) => paint_checkbox(
+                        hitbox.bounds,
+                        controls
+                            .included
+                            .get(hunk as usize)
+                            .copied()
+                            .unwrap_or(false),
+                        hovered,
+                        theme,
+                        window,
+                        cx,
+                    ),
+                    Target::Revert(_) => paint_icon(
+                        match input.mode {
+                            DiffMode::SideBySide => ui::IconName::ChevronsRight,
+                            DiffMode::Unified => ui::IconName::Undo2,
+                        },
+                        hitbox.bounds,
+                        px(13.),
+                        if hovered {
+                            theme.text
+                        } else {
+                            theme.text_muted
+                        },
+                        window,
+                        cx,
+                    ),
+                    Target::Fold(_) => {}
+                }
+            }
+        });
+    }
+    if hitboxes.is_empty() {
         return;
     }
-    let hitboxes = folds;
     for (hitbox, _) in &hitboxes {
         window.set_cursor_style(gpui::CursorStyle::PointingHand, hitbox);
     }
     let on_fold = input.on_fold.clone();
+    let controls = input.controls.clone();
     window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
         if phase != DispatchPhase::Bubble || event.button != MouseButton::Left {
             return;
         }
-        if let Some((_, segment)) = hitboxes
+        let Some((_, target)) = hitboxes
             .iter()
+            .rev()
             .find(|(hitbox, _)| hitbox.is_hovered(window))
-        {
-            on_fold(*segment, window, cx);
-            cx.stop_propagation();
+        else {
+            return;
+        };
+        match (*target, &controls) {
+            (Target::Fold(segment), _) => on_fold(segment, window, cx),
+            (Target::Include(hunk), Some(controls)) => (controls.on_toggle)(hunk, window, cx),
+            (Target::Revert(hunk), Some(controls)) => (controls.on_revert)(hunk, window, cx),
+            _ => return,
         }
+        cx.stop_propagation();
     });
 }
 
@@ -463,10 +676,7 @@ fn paint_side_by_side(
         size(pane_width, bounds.size.height),
     );
     let height = bounds.size.height;
-    let center = (input.scroll.y + height / 2.) / LINE_HEIGHT;
-    let (left_center, right_center) = layout.side_rows(center);
-    let left_top = left_center * LINE_HEIGHT - height / 2.;
-    let right_top = right_center * LINE_HEIGHT - height / 2.;
+    let (left_top, right_top) = input.side_tops(height);
 
     for (old_side, area, top_px, side, total) in [
         (true, left, left_top, &diff.old, layout.old_rows),

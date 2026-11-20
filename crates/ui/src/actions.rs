@@ -128,6 +128,7 @@ pub(crate) fn bind_keys(cx: &mut App) {
         KeyBinding::new("enter", Confirm, menu),
         KeyBinding::new("escape", Cancel, menu),
         KeyBinding::new("escape", Cancel, Some("Dialog")),
+        KeyBinding::new("enter", Confirm, Some("Dialog")),
         KeyBinding::new("escape", Cancel, Some("Popover")),
         KeyBinding::new("up", SelectPrevious, picker),
         KeyBinding::new("down", SelectNext, picker),

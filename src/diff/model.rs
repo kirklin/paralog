@@ -6,6 +6,7 @@ use rustc_hash::FxHashSet;
 use syntax::{Language, Span};
 use vcs::ObjectId;
 use vcs::diff::{DiffOptions, Hunk};
+use vcs::partial::HunkKey;
 
 /// Where one side of a comparison comes from.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -13,6 +14,8 @@ pub enum Source {
     /// The file does not exist on this side.
     Empty,
     Blob(ObjectId),
+    /// The file in `HEAD` when the comparison is read, or nothing when `HEAD` lacks it.
+    Head,
     /// The file in the working tree.
     Worktree,
 }
@@ -79,10 +82,14 @@ pub struct TextDiff {
     pub old: Side,
     pub new: Side,
     pub hunks: Vec<Hunk>,
+    /// The key of each hunk, which names it when choosing what to commit.
+    pub keys: Vec<HunkKey>,
+    /// Whether the file can be committed or rolled back one hunk at a time.
+    pub splittable: bool,
 }
 
 pub enum DiffContent {
-    Text(TextDiff),
+    Text(std::sync::Arc<TextDiff>),
     Binary { old_size: usize, new_size: usize },
 }
 
@@ -93,6 +100,10 @@ pub fn load(repo: &vcs::Repo, request: &DiffRequest, options: DiffOptions) -> Re
         Ok(match source {
             Source::Empty => Vec::new(),
             Source::Blob(id) => vcs::content::blob(&gix, *id)?,
+            Source::Head => match vcs::content::head_blob(&gix, path)? {
+                Some(id) => vcs::content::blob(&gix, id)?,
+                None => Vec::new(),
+            },
             Source::Worktree => vcs::content::worktree_file(repo.root(), path)?.unwrap_or_default(),
         })
     };
@@ -104,14 +115,18 @@ pub fn load(repo: &vcs::Repo, request: &DiffRequest, options: DiffOptions) -> Re
             new_size: new.len(),
         });
     }
+    let splittable = vcs::partial::splittable(&old, &new);
     let old_text = vcs::diff::decode(&old);
     let new_text = vcs::diff::decode(&new);
     let hunks = vcs::diff::diff(&old_text, &new_text, options);
-    Ok(DiffContent::Text(TextDiff {
+    let keys = vcs::partial::hunk_keys(&old_text, &new_text, &hunks);
+    Ok(DiffContent::Text(std::sync::Arc::new(TextDiff {
         old: Side::new(old_text, Language::for_path(&request.old_path)),
         new: Side::new(new_text, Language::for_path(&request.path)),
         hunks,
-    }))
+        keys,
+        splittable,
+    })))
 }
 
 /// Unchanged lines kept visible around each change when the rest is folded.
@@ -407,10 +422,13 @@ mod tests {
     use super::*;
 
     fn text_diff(old: &str, new: &str) -> TextDiff {
+        let hunks = vcs::diff::diff(old, new, DiffOptions::default());
         TextDiff {
             old: Side::new(old.to_owned(), None),
             new: Side::new(new.to_owned(), None),
-            hunks: vcs::diff::diff(old, new, DiffOptions::default()),
+            keys: vcs::partial::hunk_keys(old, new, &hunks),
+            hunks,
+            splittable: true,
         }
     }
 

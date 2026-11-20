@@ -11,6 +11,21 @@ pub fn blob(repo: &gix::Repository, id: ObjectId) -> Result<Vec<u8>> {
     Ok(std::mem::take(&mut blob.data))
 }
 
+/// The blob of `path` in the tree of `HEAD`, or `None` when `HEAD` has no such file or no
+/// commit yet.
+pub fn head_blob(repo: &gix::Repository, path: &str) -> Result<Option<ObjectId>> {
+    if repo.head().context("HEAD can be read")?.is_unborn() {
+        return Ok(None);
+    }
+    let tree = repo.head_tree().context("the tree of HEAD can be read")?;
+    let entry = tree
+        .lookup_entry_by_path(path)
+        .with_context(|| format!("{path} can be looked up in HEAD"))?;
+    Ok(entry
+        .filter(|entry| entry.mode().is_blob() || entry.mode().is_link())
+        .map(|entry| entry.object_id()))
+}
+
 /// The bytes of `path` in the working tree at `root`, or `None` when the file is gone.
 pub fn worktree_file(root: &Path, path: &str) -> Result<Option<Vec<u8>>> {
     let full = root.join(path);

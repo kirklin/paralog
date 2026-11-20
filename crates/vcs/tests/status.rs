@@ -148,6 +148,25 @@ fn lists_ignored_files_and_folders_only_when_asked() {
 }
 
 #[test]
+fn changes_to_ignored_paths_are_not_relevant_unless_tracked() {
+    let repo = TestRepo::new();
+    repo.write(".gitignore", "build/\n*.log\n");
+    repo.write("kept.log", "tracked despite the rule\n");
+    repo.git(&["add", "-f", "kept.log"]);
+    repo.commit("first");
+    repo.write("build/out/app", "binary\n");
+    let opened = Repo::open(repo.path()).unwrap();
+    let relevant = |paths: &[&str]| {
+        let paths: Vec<String> = paths.iter().map(|path| path.to_string()).collect();
+        status::any_relevant(&opened, &paths).unwrap()
+    };
+    assert!(!relevant(&["build/out/app", "build", "debug.log"]));
+    assert!(relevant(&["kept.log"]));
+    assert!(relevant(&["build/out/app", "src/lib.rs"]));
+    assert!(relevant(&[".gitignore"]));
+}
+
+#[test]
 fn a_repository_without_commits_lists_what_is_staged_as_added() {
     let repo = TestRepo::new();
     repo.write("a.txt", "a\n");

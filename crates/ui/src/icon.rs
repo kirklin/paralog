@@ -5,7 +5,8 @@ use gpui::{
 
 pub use lucide_icons::Icon as IconName;
 
-pub(crate) const ICON_FONT: &str = "lucide";
+/// The family of the icon font, for drawing icons as text.
+pub const ICON_FONT: &str = "lucide";
 
 /// A glyph from the icon font, drawn in the current text color unless colored.
 #[derive(IntoElement)]

@@ -57,6 +57,19 @@ fn strip_bom(bytes: &[u8]) -> (bool, &[u8]) {
     }
 }
 
+/// Whether the change from `old` to `new` can be split into blocks, as [`PartialText::new`]
+/// decides, without comparing the two.
+pub fn splittable(old: &[u8], new: &[u8]) -> bool {
+    if diff::is_binary(old) || diff::is_binary(new) {
+        return false;
+    }
+    let (old_bom, old) = strip_bom(old);
+    let (new_bom, new) = strip_bom(new);
+    (old_bom == new_bom || old.is_empty())
+        && std::str::from_utf8(old).is_ok()
+        && std::str::from_utf8(new).is_ok()
+}
+
 /// A change to a text file split into blocks that can be kept or left out one by one.
 pub struct PartialText {
     old: String,
@@ -70,14 +83,11 @@ impl PartialText {
     /// Splits the change from `old` to `new`, or gives `None` when the file can only be taken
     /// whole: binary content, text that isn't UTF-8, or a byte order mark added or removed.
     pub fn new(old: &[u8], new: &[u8]) -> Option<Self> {
-        if diff::is_binary(old) || diff::is_binary(new) {
+        if !splittable(old, new) {
             return None;
         }
-        let (old_bom, old) = strip_bom(old);
+        let (_, old) = strip_bom(old);
         let (new_bom, new) = strip_bom(new);
-        if old_bom != new_bom && !old.is_empty() {
-            return None;
-        }
         let old = std::str::from_utf8(old).ok()?.to_owned();
         let new = std::str::from_utf8(new).ok()?.to_owned();
         let hunks = diff::diff(&old, &new, EXACT);

@@ -1,3 +1,4 @@
+pub mod changes;
 pub mod console;
 pub mod diff;
 pub mod file_icon;
@@ -14,5 +15,7 @@ use gpui::App;
 pub fn init(cx: &mut App) {
     ui::init(cx);
     diff::view::bind_keys(cx);
+    changes::panel::bind_keys(cx);
+    workspace::bind_keys(cx);
     i18n::set_locale(i18n::system_locale());
 }

@@ -1,15 +1,17 @@
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use anyhow::Result;
-use futures::StreamExt as _;
+use anyhow::{Context as _, Result};
 use gpui::{App, AppContext as _, Context, Entity, EventEmitter, SharedString, Task};
+use notify::Watcher as _;
 use vcs::command::{Console, GitCommand, Output};
 use vcs::history::CommitStore;
 use vcs::refs::{self, Refs};
+
+use crate::changes::model::LocalChanges;
 
 /// One repository of the project and what was last read from it.
 #[derive(Clone)]
@@ -17,6 +19,27 @@ pub struct RepoState {
     pub repo: Arc<vcs::Repo>,
     pub refs: Arc<Refs>,
     pub store: Arc<CommitStore>,
+}
+
+/// What an operation tells the user when it succeeds.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Notice {
+    pub title: String,
+    pub detail: Option<String>,
+}
+
+impl Notice {
+    pub fn new(title: impl Into<String>) -> Self {
+        Self {
+            title: title.into(),
+            detail: None,
+        }
+    }
+
+    pub fn detail(mut self, detail: impl Into<String>) -> Self {
+        self.detail = Some(detail.into());
+        self
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -27,10 +50,11 @@ pub enum ProjectEvent {
     LoadFailed(String),
     /// A git command printed something.
     ConsoleChanged,
-    /// An operation ended; `Ok` holds what to tell the user, if anything.
+    /// Operation `id` ended; `Ok` holds what to tell the user, if anything.
     OperationFinished {
+        id: u64,
         title: SharedString,
-        result: Result<Option<String>, String>,
+        result: Result<Option<Notice>, String>,
     },
 }
 
@@ -64,11 +88,80 @@ impl OperationContext {
     }
 }
 
-type OperationFn = Box<dyn FnOnce(&OperationContext) -> Result<Option<String>> + Send>;
+type OperationFn = Box<dyn FnOnce(&OperationContext) -> Result<Option<Notice>> + Send>;
 
 struct PendingOperation {
+    id: u64,
     title: SharedString,
     run: OperationFn,
+}
+
+/// What a changed path on disk means for one of the repositories.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Touched {
+    Nothing,
+    /// Refs, `HEAD` or the state of a merge or rebase.
+    Refs(usize),
+    /// The index or the ignore rules.
+    Index(usize),
+    /// A path in the working tree.
+    Worktree(usize, String),
+}
+
+/// The folders of each repository: its working tree, its own Git folder and the one its
+/// worktrees share.
+#[derive(Clone)]
+struct Locations {
+    root: PathBuf,
+    git_dir: PathBuf,
+    common_dir: PathBuf,
+}
+
+fn classify(path: &Path, locations: &[Locations]) -> Touched {
+    let inside_git = |relative: &Path, repo: usize| {
+        let text = relative.to_string_lossy().replace('\\', "/");
+        let first = text.split('/').next().unwrap_or("");
+        if matches!(first, "objects" | "logs" | "hooks" | "lfs")
+            || first.starts_with("paralog-commit-")
+            || text.ends_with(".lock")
+            || text.is_empty()
+        {
+            Touched::Nothing
+        } else if text == "index" || text == "info/exclude" {
+            Touched::Index(repo)
+        } else {
+            Touched::Refs(repo)
+        }
+    };
+    for (repo, location) in locations.iter().enumerate() {
+        if let Ok(relative) = path.strip_prefix(&location.git_dir) {
+            return inside_git(relative, repo);
+        }
+    }
+    for (repo, location) in locations.iter().enumerate() {
+        if let Ok(relative) = path.strip_prefix(&location.common_dir) {
+            return inside_git(relative, repo);
+        }
+    }
+    let owner = locations
+        .iter()
+        .enumerate()
+        .filter(|(_, location)| path.starts_with(&location.root))
+        .max_by_key(|(_, location)| location.root.components().count());
+    match owner {
+        Some((repo, location)) => {
+            let relative = path
+                .strip_prefix(&location.root)
+                .expect("the path is inside the root");
+            let text = relative.to_string_lossy().replace('\\', "/");
+            if text.is_empty() || text == ".git" {
+                Touched::Nothing
+            } else {
+                Touched::Worktree(repo, text)
+            }
+        }
+        None => Touched::Nothing,
+    }
 }
 
 /// A folder opened in a window, with every Git repository inside it.
@@ -76,22 +169,30 @@ pub struct Project {
     root: PathBuf,
     name: String,
     repos: Vec<RepoState>,
+    changes: Entity<LocalChanges>,
     loading: Option<Arc<AtomicUsize>>,
     load_error: Option<String>,
     cancel: Arc<AtomicBool>,
     console: Console,
+    /// Set when the console gets lines the views have not been told about.
+    console_dirty: Arc<AtomicBool>,
     running: Option<SharedString>,
     queue: VecDeque<PendingOperation>,
+    next_operation: u64,
     _load: Option<Task<()>>,
     _progress: Option<Task<()>>,
     _operation: Option<Task<()>>,
     _console: Task<()>,
+    _watcher: Option<notify::RecommendedWatcher>,
+    _watch: Option<Task<()>>,
+    _ignore_check: Option<Task<()>>,
 }
 
 impl EventEmitter<ProjectEvent> for Project {}
 
 impl Project {
-    /// Opens `root` and starts reading the history of its repositories.
+    /// Opens `root`, starts reading the history and the working trees of its repositories,
+    /// and watches them for changes.
     pub fn open(root: &Path, cx: &mut App) -> Result<Entity<Self>> {
         let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
         let paths = vcs::find_repositories(&root, 4);
@@ -116,19 +217,23 @@ impl Project {
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_else(|| root.display().to_string());
-        Ok(cx.new(|cx| {
+        let project = cx.new(|cx| {
+            // Commands print from threads of their own, so the views learn about new lines
+            // on the next tick of the main thread, and at once when an operation ends.
             let console = Console::default();
-            let (sender, mut receiver) = futures::channel::mpsc::unbounded::<()>();
-            console.subscribe(move || {
-                sender.unbounded_send(()).ok();
+            let console_dirty = Arc::new(AtomicBool::new(false));
+            console.subscribe({
+                let dirty = console_dirty.clone();
+                move || dirty.store(true, Ordering::Relaxed)
             });
             let console_task = cx.spawn(async move |this, cx| {
-                while receiver.next().await.is_some() {
-                    while receiver.try_recv().is_ok() {}
-                    if this
-                        .update(cx, |_, cx| cx.emit(ProjectEvent::ConsoleChanged))
-                        .is_err()
-                    {
+                loop {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(100))
+                        .await;
+                    let flushed =
+                        this.update(cx, |project: &mut Project, cx| project.flush_console(cx));
+                    if flushed.is_err() {
                         break;
                     }
                 }
@@ -137,20 +242,29 @@ impl Project {
                 root,
                 name,
                 repos,
+                changes: cx.new(|_| LocalChanges::new()),
                 loading: None,
                 load_error: None,
                 cancel: Arc::new(AtomicBool::new(false)),
                 console,
+                console_dirty,
                 running: None,
                 queue: VecDeque::new(),
+                next_operation: 0,
                 _load: None,
                 _progress: None,
                 _operation: None,
                 _console: console_task,
+                _watcher: None,
+                _watch: None,
+                _ignore_check: None,
             };
             project.reload(cx);
+            project.refresh_changes(cx);
             project
-        }))
+        });
+        project.update(cx, |project, cx| project.watch(cx))?;
+        Ok(project)
     }
 
     pub fn root(&self) -> &Path {
@@ -165,8 +279,18 @@ impl Project {
         &self.repos
     }
 
+    pub fn changes(&self) -> &Entity<LocalChanges> {
+        &self.changes
+    }
+
     pub fn console(&self) -> &Console {
         &self.console
+    }
+
+    fn flush_console(&mut self, cx: &mut Context<Self>) {
+        if self.console_dirty.swap(false, Ordering::Relaxed) {
+            cx.emit(ProjectEvent::ConsoleChanged);
+        }
     }
 
     /// The operation running now.
@@ -191,18 +315,23 @@ impl Project {
     }
 
     /// Runs `run` off the main thread after the operations already waiting, then reads the
-    /// repositories again. `title` names it while it runs and in the notice it leaves.
+    /// repositories again. `title` names it while it runs and in the notice it leaves. The
+    /// returned id comes back with [`ProjectEvent::OperationFinished`].
     pub fn run_operation(
         &mut self,
         title: impl Into<SharedString>,
-        run: impl FnOnce(&OperationContext) -> Result<Option<String>> + Send + 'static,
+        run: impl FnOnce(&OperationContext) -> Result<Option<Notice>> + Send + 'static,
         cx: &mut Context<Self>,
-    ) {
+    ) -> u64 {
+        let id = self.next_operation;
+        self.next_operation += 1;
         self.queue.push_back(PendingOperation {
+            id,
             title: title.into(),
             run: Box::new(run),
         });
         self.start_next_operation(cx);
+        id
     }
 
     fn start_next_operation(&mut self, cx: &mut Context<Self>) {
@@ -218,6 +347,7 @@ impl Project {
         };
         self.running = Some(operation.title.clone());
         cx.notify();
+        let id = operation.id;
         let title = operation.title;
         let run = operation.run;
         let task = cx.background_spawn(async move { run(&context) });
@@ -225,15 +355,25 @@ impl Project {
             let result = task.await;
             this.update(cx, |this, cx| {
                 this.running = None;
+                this.flush_console(cx);
                 cx.emit(ProjectEvent::OperationFinished {
+                    id,
                     title,
                     result: result.map_err(|error| format!("{error:#}")),
                 });
                 this.reload(cx);
+                this.refresh_changes(cx);
                 this.start_next_operation(cx);
             })
             .ok();
         }));
+    }
+
+    /// Reads the working trees again.
+    pub fn refresh_changes(&mut self, cx: &mut Context<Self>) {
+        let repos = self.repos.clone();
+        self.changes
+            .update(cx, |changes, cx| changes.refresh(repos, cx));
     }
 
     /// Reads refs again and the commits that are new since the last read.
@@ -256,8 +396,15 @@ impl Project {
                 this._progress = None;
                 match result {
                     Ok(Some(repos)) => {
+                        let operations_changed = repos
+                            .iter()
+                            .zip(&this.repos)
+                            .any(|(new, old)| new.refs.operation != old.refs.operation);
                         this.repos = repos;
                         cx.emit(ProjectEvent::HistoryChanged);
+                        if operations_changed {
+                            this.refresh_changes(cx);
+                        }
                     }
                     Ok(None) => {}
                     Err(error) => {
@@ -279,6 +426,131 @@ impl Project {
                     break;
                 }
             }
+        }));
+    }
+
+    fn locations(&self) -> Vec<Locations> {
+        self.repos
+            .iter()
+            .map(|state| Locations {
+                root: state.repo.root().to_path_buf(),
+                git_dir: state
+                    .repo
+                    .git_dir()
+                    .canonicalize()
+                    .unwrap_or_else(|_| state.repo.git_dir().to_path_buf()),
+                common_dir: state
+                    .repo
+                    .common_dir()
+                    .canonicalize()
+                    .unwrap_or_else(|_| state.repo.common_dir().to_path_buf()),
+            })
+            .collect()
+    }
+
+    /// Watches the working trees and Git folders. The watcher's thread only collects the
+    /// changed paths; the main thread takes them a few times a second and reads again what
+    /// they affect.
+    fn watch(&mut self, cx: &mut Context<Self>) -> Result<()> {
+        let pending: Arc<Mutex<Vec<PathBuf>>> = Arc::default();
+        let mut watcher = notify::recommended_watcher({
+            let pending = pending.clone();
+            move |event: notify::Result<notify::Event>| {
+                if let Ok(event) = event
+                    && !event.kind.is_access()
+                {
+                    pending
+                        .lock()
+                        .expect("the list of changed paths is intact")
+                        .extend(event.paths);
+                }
+            }
+        })
+        .context("the file system can be watched")?;
+        let locations = self.locations();
+        let mut watched: Vec<PathBuf> = Vec::new();
+        for location in &locations {
+            for folder in [&location.root, &location.common_dir, &location.git_dir] {
+                if watched.iter().any(|done| folder.starts_with(done)) {
+                    continue;
+                }
+                watcher
+                    .watch(folder, notify::RecursiveMode::Recursive)
+                    .with_context(|| format!("{} can be watched", folder.display()))?;
+                watched.push(folder.clone());
+            }
+        }
+        self._watcher = Some(watcher);
+        self._watch = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(300))
+                    .await;
+                let paths = std::mem::take(
+                    &mut *pending.lock().expect("the list of changed paths is intact"),
+                );
+                let checked = this.update(cx, |this, cx| {
+                    if !paths.is_empty() {
+                        this.files_changed(paths, &locations, cx);
+                    }
+                });
+                if checked.is_err() {
+                    break;
+                }
+            }
+        }));
+        Ok(())
+    }
+
+    fn files_changed(
+        &mut self,
+        paths: Vec<PathBuf>,
+        locations: &[Locations],
+        cx: &mut Context<Self>,
+    ) {
+        let mut refs = false;
+        let mut index = false;
+        let mut worktree: Vec<(usize, String)> = Vec::new();
+        for path in &paths {
+            match classify(path, locations) {
+                Touched::Nothing => {}
+                Touched::Refs(_) => refs = true,
+                Touched::Index(_) => index = true,
+                Touched::Worktree(repo, path) => worktree.push((repo, path)),
+            }
+        }
+        if refs {
+            self.reload(cx);
+        }
+        if refs || index {
+            self.refresh_changes(cx);
+            return;
+        }
+        if worktree.is_empty() {
+            return;
+        }
+        let repos = self.repos.clone();
+        let check = cx.background_spawn(async move {
+            for (repo, state) in repos.iter().enumerate() {
+                let paths: Vec<String> = worktree
+                    .iter()
+                    .filter(|(owner, _)| *owner == repo)
+                    .map(|(_, path)| path.clone())
+                    .collect();
+                if !paths.is_empty() && vcs::status::any_relevant(&state.repo, &paths)? {
+                    return anyhow::Ok(true);
+                }
+            }
+            Ok(false)
+        });
+        self._ignore_check = Some(cx.spawn(async move |this, cx| {
+            let relevant = check.await;
+            this.update(cx, |this, cx| {
+                if relevant.unwrap_or(true) {
+                    this.refresh_changes(cx);
+                }
+            })
+            .ok();
         }));
     }
 }
@@ -307,4 +579,48 @@ fn load_all(
         });
     }
     Ok(Some(repos))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sorts_changed_paths_into_what_they_affect() {
+        let locations = [
+            Locations {
+                root: PathBuf::from("/work/app"),
+                git_dir: PathBuf::from("/work/app/.git"),
+                common_dir: PathBuf::from("/work/app/.git"),
+            },
+            Locations {
+                root: PathBuf::from("/work/app/vendor/lib"),
+                git_dir: PathBuf::from("/work/app/vendor/lib/.git"),
+                common_dir: PathBuf::from("/work/app/vendor/lib/.git"),
+            },
+        ];
+        let touched = |path: &str| classify(Path::new(path), &locations);
+        assert_eq!(
+            touched("/work/app/src/main.rs"),
+            Touched::Worktree(0, "src/main.rs".into())
+        );
+        assert_eq!(
+            touched("/work/app/vendor/lib/a.c"),
+            Touched::Worktree(1, "a.c".into())
+        );
+        assert_eq!(touched("/work/app/.git/index"), Touched::Index(0));
+        assert_eq!(touched("/work/app/.git/refs/heads/main"), Touched::Refs(0));
+        assert_eq!(touched("/work/app/.git/HEAD"), Touched::Refs(0));
+        assert_eq!(
+            touched("/work/app/vendor/lib/.git/packed-refs"),
+            Touched::Refs(1)
+        );
+        assert_eq!(touched("/work/app/.git/objects/ab/cdef"), Touched::Nothing);
+        assert_eq!(touched("/work/app/.git/index.lock"), Touched::Nothing);
+        assert_eq!(
+            touched("/work/app/.git/paralog-commit-x1/index"),
+            Touched::Nothing
+        );
+        assert_eq!(touched("/elsewhere/file"), Touched::Nothing);
+    }
 }

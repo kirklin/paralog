@@ -101,16 +101,37 @@ impl LogView {
         let branch_value = summary(&filters.branches);
         let user_value = self.user_summary(cx);
 
+        let show_branches = self.show_branches;
         div()
             .flex()
+            .flex_wrap()
             .flex_none()
             .items_center()
-            .h(px(38.))
+            .min_h(px(38.))
             .px(px(8.))
+            .py(px(5.))
             .gap(px(4.))
             .border_b_1()
             .border_color(theme.border)
-            .child(div().w(px(260.)).flex_none().child(text_field))
+            .child(
+                Button::new("toggle-branches")
+                    .ghost()
+                    .small()
+                    .icon(IconName::ListTree)
+                    .selected(show_branches)
+                    .tooltip(t().toggle_branches)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.show_branches = !this.show_branches;
+                        cx.notify();
+                    })),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(140.))
+                    .max_w(px(280.))
+                    .child(text_field),
+            )
             .child(self.filter_button(FilterKind::Branch, branch_value, cx))
             .child(self.filter_button(FilterKind::User, user_value, cx))
             .child(self.filter_button(FilterKind::Date, since_label, cx))

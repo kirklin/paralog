@@ -11,13 +11,13 @@ publish = false
 anyhow = "1.0.104"
 bstr = "1.14.0"
 chrono = "0.4.45"
-futures = "0.3.34"
 gix = { version = "0.90.0", features = ["blame"] }
 gpui = { package = "gpui-pre", version = "=0.3.13" }
 gpui_platform = { package = "gpui-pre-platform", version = "=0.3.13", features = ["font-kit", "runtime_shaders", "wayland", "x11"] }
 image = { version = "0.25.10", default-features = false, features = ["png"] }
 imara-diff = "0.2.0"
 lucide-icons = "1.76.0"
+notify = "8.2.2"
 parking_lot = "0.13.0"
 rayon = "1.12.0"
 regex = "1.13.2"
@@ -26,6 +26,7 @@ smallvec = "1.16.6"
 sys-locale = "0.3.2"
 syntax = { path = "crates/syntax" }
 tempfile = "3.27.0"
+trash = "5.4.0"
 ui = { path = "crates/ui" }
 unicode-segmentation = "1.13.3"
 vcs = { path = "crates/vcs" }
@@ -41,14 +42,15 @@ publish.workspace = true
 [dependencies]
 anyhow.workspace = true
 chrono.workspace = true
-futures.workspace = true
 gpui.workspace = true
 gpui_platform.workspace = true
+notify.workspace = true
 regex.workspace = true
 rustc-hash.workspace = true
 smallvec.workspace = true
 sys-locale.workspace = true
 syntax.workspace = true
+trash.workspace = true
 ui.workspace = true
 vcs.workspace = true
 

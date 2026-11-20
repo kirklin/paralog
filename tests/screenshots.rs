@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use gpui::{AppContext as _, HeadlessAppContext, WindowHandle, px, size};
 use paralog::i18n::{Locale, set_locale};
 use paralog::log::view::FilterKind;
-use paralog::project::Project;
+use paralog::project::{Notice, Project};
 use paralog::workspace::{Tab, Workspace};
 use support::Fixture;
 use ui::ThemeMode;
@@ -231,6 +231,83 @@ fn main() {
             harness.close(window);
         }
     }
+    if wanted("changes") {
+        let edited = Fixture::project();
+        edited.edit_working_tree();
+        for variant in &VARIANTS {
+            let window = harness.open(edited.path(), variant);
+            harness.settle(Duration::from_secs(20), |cx| {
+                window.read(cx).is_ok_and(|workspace| {
+                    workspace.project().read(cx).changes().read(cx).is_loaded()
+                })
+            });
+            harness
+                .cx
+                .update(|cx| {
+                    window.update(cx, |workspace, _, cx| {
+                        workspace.commit_panel().update(cx, |panel, cx| {
+                            panel.message().update(cx, |input, cx| {
+                                input.set_text("fix(wechat): verify the callback signature", cx)
+                            })
+                        })
+                    })
+                })
+                .expect("the window is open");
+            harness.cx.run_until_parked();
+            harness.capture(window, "scratch");
+            harness.capture(window, &format!("changes-{}", variant.suffix));
+
+            harness
+                .cx
+                .update(|cx| {
+                    window.update(cx, |workspace, _, cx| {
+                        workspace.commit_panel().update(cx, |panel, cx| {
+                            let entry = panel
+                                .entries()
+                                .iter()
+                                .position(|entry| entry.key.path == support::GO_SERVICE_PATH)
+                                .expect("the edited Go service is listed");
+                            panel.open_diff(entry, cx);
+                        })
+                    })
+                })
+                .expect("the window is open");
+            harness.settle(Duration::from_secs(20), |cx| {
+                window.read(cx).is_ok_and(|workspace| {
+                    workspace
+                        .active_diff()
+                        .is_some_and(|diff| diff.read(cx).text_diff().is_some())
+                })
+            });
+            harness
+                .cx
+                .update(|cx| {
+                    window.update(cx, |workspace, _, cx| {
+                        let diff = workspace.active_diff().unwrap().clone();
+                        diff.update(cx, |diff, cx| diff.toggle_hunk(1, cx));
+                    })
+                })
+                .expect("the window is open");
+            harness.cx.run_until_parked();
+            harness.capture(window, "scratch");
+            harness.capture(window, &format!("changes-diff-{}", variant.suffix));
+            harness
+                .cx
+                .update(|cx| {
+                    window.update(cx, |workspace, _, cx| {
+                        let diff = workspace.active_diff().unwrap().clone();
+                        diff.update(cx, |diff, cx| {
+                            diff.set_mode(paralog::diff::paint::DiffMode::Unified, cx)
+                        });
+                    })
+                })
+                .expect("the window is open");
+            harness.cx.run_until_parked();
+            harness.capture(window, "scratch");
+            harness.capture(window, &format!("changes-unified-{}", variant.suffix));
+            harness.close(window);
+        }
+    }
     if wanted("console") {
         for variant in &VARIANTS[..2] {
             // The operations change the repository, so each round gets its own.
@@ -262,7 +339,7 @@ fn main() {
                                     "Merge branch 'feat/wechat'",
                                 ])
                             })?;
-                            Ok(Some("已将 feat/wechat 合并到 main".to_owned()))
+                            Ok(Some(Notice::new("已将 feat/wechat 合并到 main")))
                         },
                         cx,
                     );
@@ -280,7 +357,7 @@ fn main() {
                                      their signatures and the config errors exit with a code",
                                 ])
                             })?;
-                            Ok(Some("已新建标记 v0.3.0".to_owned()))
+                            Ok(Some(Notice::new("已新建标记 v0.3.0")))
                         },
                         cx,
                     );

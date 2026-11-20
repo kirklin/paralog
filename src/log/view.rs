@@ -29,8 +29,10 @@ use crate::i18n::{fill, t};
 use crate::project::{Project, ProjectEvent};
 
 pub const ROW_HEIGHT: Pixels = px(24.);
-const BRANCHES_WIDTH: Pixels = px(240.);
-const DETAILS_WIDTH: Pixels = px(360.);
+const BRANCHES_WIDTH: Pixels = px(220.);
+const DETAILS_WIDTH: Pixels = px(340.);
+/// The narrowest the subject column gets before the author and date columns give way.
+const MIN_SUBJECT_WIDTH: Pixels = px(180.);
 const MIN_PANEL_WIDTH: Pixels = px(160.);
 const AUTHOR_WIDTH: Pixels = px(132.);
 const DATE_WIDTH: Pixels = px(156.);
@@ -43,11 +45,19 @@ pub struct CommitKey {
     pub id: ObjectId,
 }
 
+/// Which columns fit beside the subject.
+#[derive(Clone, Copy, Debug)]
+struct Columns {
+    author: bool,
+    date: bool,
+}
+
 /// The history of the project as a list of commits with their graph.
 pub struct LogView {
     project: Entity<Project>,
     branches: Entity<BranchesPanel>,
     branches_width: Pixels,
+    show_branches: bool,
     resize_from: Pixels,
     details: Entity<DetailsPanel>,
     details_width: Pixels,
@@ -140,6 +150,7 @@ impl LogView {
             project,
             branches,
             branches_width: BRANCHES_WIDTH,
+            show_branches: true,
             resize_from: BRANCHES_WIDTH,
             details,
             details_width: DETAILS_WIDTH,
@@ -428,8 +439,16 @@ impl LogView {
         let theme = cx.theme().clone();
         let lanes = snapshot.layout.width(range.clone());
         let graph = graph_width(lanes);
+        // The width the list had last frame decides which columns fit beside the subject;
+        // before the first frame every column shows.
+        let width = self.scroll.0.borrow().base_handle.bounds().size.width;
+        let room = width - graph;
+        let columns = Columns {
+            author: width <= px(0.) || room >= MIN_SUBJECT_WIDTH + AUTHOR_WIDTH,
+            date: width <= px(0.) || room >= MIN_SUBJECT_WIDTH + AUTHOR_WIDTH + DATE_WIDTH,
+        };
         range
-            .map(|row| self.render_row(row, &snapshot, graph, &theme, cx))
+            .map(|row| self.render_row(row, &snapshot, graph, columns, &theme, cx))
             .collect()
     }
 
@@ -438,6 +457,7 @@ impl LogView {
         row: usize,
         snapshot: &Arc<LogSnapshot>,
         graph: Pixels,
+        columns: Columns,
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -505,32 +525,45 @@ impl LogView {
                     .child(
                         div()
                             .flex_1()
-                            .min_w_0()
+                            .min_w(px(60.))
                             .truncate()
                             .text_color(theme.text)
                             .when(is_head, |this| this.font_weight(FontWeight::MEDIUM))
                             .child(subject),
                     )
-                    .children(render_labels(labels, theme)),
+                    .child(
+                        div()
+                            .flex()
+                            .flex_shrink(1.)
+                            .min_w_0()
+                            .overflow_hidden()
+                            .items_center()
+                            .gap(px(6.))
+                            .children(render_labels(labels, theme)),
+                    ),
             )
-            .child(
-                div()
-                    .flex_none()
-                    .w(AUTHOR_WIDTH)
-                    .pr(px(12.))
-                    .truncate()
-                    .text_color(theme.text_secondary)
-                    .child(author),
-            )
-            .child(
-                div()
-                    .flex_none()
-                    .w(DATE_WIDTH)
-                    .pr(px(12.))
-                    .truncate()
-                    .text_color(theme.text_muted)
-                    .child(date),
-            )
+            .when(columns.author, |this| {
+                this.child(
+                    div()
+                        .flex_none()
+                        .w(AUTHOR_WIDTH)
+                        .pr(px(12.))
+                        .truncate()
+                        .text_color(theme.text_secondary)
+                        .child(author),
+                )
+            })
+            .when(columns.date, |this| {
+                this.child(
+                    div()
+                        .flex_none()
+                        .w(DATE_WIDTH)
+                        .pr(px(12.))
+                        .truncate()
+                        .text_color(theme.text_muted)
+                        .child(date),
+                )
+            })
             .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                 this.on_row_click(row, event, window, cx)
             }))
@@ -754,7 +787,7 @@ impl Render for LogView {
             .flex()
             .text_size(px(13.))
             .text_color(theme.text)
-            .child(branches)
+            .when(self.show_branches, |this| this.child(branches))
             .child(table)
             .child(details)
             .children(self.popup.as_ref().map(|popup| popup.render()))

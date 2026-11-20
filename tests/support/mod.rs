@@ -321,6 +321,44 @@ impl Fixture {
     }
 }
 
+impl Fixture {
+    /// Leaves work in progress in the working tree: edits, a deletion, a staged rename, a
+    /// staged new file and two untracked files.
+    pub fn edit_working_tree(&self) {
+        let main = std::fs::read_to_string(self.path().join("src/main.rs")).unwrap();
+        self.write(
+            "src/main.rs",
+            &format!(
+                "// Entry point of the command line.\n{main}fn exit_code() -> i32 {{\n    2\n}}\n"
+            ),
+        );
+        self.write(GO_SERVICE_PATH, &partly_edited_go_service());
+        std::fs::remove_file(self.path().join("README.md")).unwrap();
+        std::fs::create_dir_all(self.path().join("src/billing")).unwrap();
+        self.git(&["mv", "src/payments.rs", "src/billing/payments.rs"]);
+        self.write(
+            "src/wechat/notify.rs",
+            "pub fn verify() -> bool {\n    true\n}\n",
+        );
+        self.git(&["add", "src/wechat/notify.rs"]);
+        self.write("docs/notes.md", "# Notes\n\n- check the signature first\n");
+        self.write("scratch.txt", "temporary\n");
+    }
+}
+
+/// The Go service with two separate edits: one near the top and one near the bottom.
+pub fn partly_edited_go_service() -> String {
+    GO_SERVICE_AFTER
+        .replace(
+            "// GoService runs the service against fake dependencies.",
+            "// GoService runs the service against fake dependencies and records its calls.",
+        )
+        .replace(
+            "\t\tt.Fatalf(\"port %s: %v\", port, err)",
+            "\t\tt.Fatalf(\"parse port %q: %v\", port, err)",
+        )
+}
+
 /// Runs tasks until `done` holds. Reading history also uses threads of its own, so this
 /// waits a little between rounds.
 pub fn wait(cx: &mut gpui::VisualTestContext, done: impl Fn(&mut gpui::VisualTestContext) -> bool) {
@@ -334,7 +372,16 @@ pub fn wait(cx: &mut gpui::VisualTestContext, done: impl Fn(&mut gpui::VisualTes
     panic!("the view never got there");
 }
 
-/// Opens `fixture` in a window with Chinese text and waits for its history.
+/// Keeps the configuration of the machine running the tests out of the commands the app
+/// runs, as the fixture's own commands do.
+pub fn hermetic_git() {
+    vcs::command::set_environment(vec![
+        ("GIT_CONFIG_GLOBAL".into(), "/dev/null".into()),
+        ("GIT_CONFIG_NOSYSTEM".into(), "1".into()),
+    ]);
+}
+
+/// Opens `fixture` in a window with Chinese text and waits for its history and changes.
 pub fn open_workspace<'a>(
     fixture: &Fixture,
     cx: &'a mut gpui::TestAppContext,
@@ -342,6 +389,7 @@ pub fn open_workspace<'a>(
     gpui::Entity<paralog::workspace::Workspace>,
     &'a mut gpui::VisualTestContext,
 ) {
+    hermetic_git();
     cx.update(paralog::init);
     paralog::i18n::set_locale(paralog::i18n::Locale::ZhCn);
     let project = cx
@@ -352,7 +400,24 @@ pub fn open_workspace<'a>(
     wait(cx, |cx| {
         workspace.read_with(cx, |workspace, cx| {
             workspace.log().read(cx).snapshot().is_some()
+                && workspace.project().read(cx).changes().read(cx).is_loaded()
         })
     });
     (workspace, cx)
+}
+
+/// Waits until no operation runs and the history and the changes are read again.
+pub fn settle(
+    workspace: &gpui::Entity<paralog::workspace::Workspace>,
+    cx: &mut gpui::VisualTestContext,
+) {
+    wait(cx, |cx| {
+        workspace.read_with(cx, |workspace, cx| {
+            let project = workspace.project().read(cx);
+            project.running().is_none()
+                && project.waiting() == 0
+                && project.loading().is_none()
+                && !project.changes().read(cx).is_refreshing()
+        })
+    });
 }

@@ -1,6 +1,7 @@
 mod support;
 
 use gpui::{Modifiers, TestAppContext};
+use paralog::project::Notice;
 use paralog::workspace::Tab;
 use support::{Fixture, open_workspace, wait};
 use ui::ToastKind;
@@ -22,7 +23,7 @@ fn operations_run_in_order_and_report_in_notices_and_the_console(cx: &mut TestAp
                 context.git(0, |git| {
                     git.args(["tag", "-a", "v9.9.9", "-m", LONG_MESSAGE])
                 })?;
-                Ok(Some("已新建标记 v9.9.9".to_owned()))
+                Ok(Some(Notice::new("已新建标记 v9.9.9")))
             },
             cx,
         );
@@ -138,7 +139,7 @@ fn notices_leave_by_themselves_except_failures(cx: &mut TestAppContext) {
             "新建标记",
             |context| {
                 context.git(0, |git| git.args(["tag", "v1"]))?;
-                Ok(Some("已新建标记 v1".to_owned()))
+                Ok(Some(Notice::new("已新建标记 v1")))
             },
             cx,
         );

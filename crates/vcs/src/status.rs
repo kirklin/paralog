@@ -258,3 +258,48 @@ pub fn read(repo: &Repo, with_ignored: bool, cancel: Arc<AtomicBool>) -> Result<
     status.ignored.sort_unstable();
     Ok(status)
 }
+
+/// Whether a change on disk to any of `paths`, relative to the working tree, can change the
+/// status: a tracked file always can, anything else unless the ignore rules cover it or one
+/// of its folders.
+pub fn any_relevant(repo: &Repo, paths: &[String]) -> Result<bool> {
+    use gix::index::entry::Mode;
+
+    let gix = repo.gix();
+    let index = gix.index_or_empty().context("the index can be read")?;
+    let mut excludes = gix
+        .excludes(
+            &index,
+            None,
+            gix::worktree::stack::state::ignore::Source::default(),
+        )
+        .context("the ignore rules can be read")?;
+    'paths: for path in paths {
+        if index.entry_by_path(path.as_bytes().as_bstr()).is_some() {
+            return Ok(true);
+        }
+        for (end, _) in path.match_indices('/') {
+            let folder = &path[..end];
+            if excludes
+                .at_path(folder, Some(Mode::DIR))
+                .with_context(|| format!("the ignore rules for {folder} can be read"))?
+                .is_excluded()
+            {
+                continue 'paths;
+            }
+        }
+        let mode = if repo.root().join(path).is_dir() {
+            Mode::DIR
+        } else {
+            Mode::FILE
+        };
+        if !excludes
+            .at_path(path, Some(mode))
+            .with_context(|| format!("the ignore rules for {path} can be read"))?
+            .is_excluded()
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
