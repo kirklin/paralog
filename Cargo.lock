@@ -5080,6 +5080,7 @@ dependencies = [
  "gpui-pre",
  "gpui-pre-platform",
  "image",
+ "regex",
  "rustc-hash 2.1.3",
  "smallvec",
  "sys-locale",

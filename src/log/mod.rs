@@ -1,5 +1,6 @@
 pub mod branches;
 pub mod details;
+pub mod filters;
 pub mod graph;
 pub mod model;
 pub mod view;

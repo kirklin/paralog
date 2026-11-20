@@ -74,6 +74,22 @@ impl Repo {
         &self.name
     }
 
+    /// The email commits are made with, from the Git configuration.
+    pub fn user_email(&self) -> Option<String> {
+        self.gix()
+            .config_snapshot()
+            .string("user.email")
+            .map(|email| email.to_string())
+    }
+
+    /// The name commits are made with, from the Git configuration.
+    pub fn user_name(&self) -> Option<String> {
+        self.gix()
+            .config_snapshot()
+            .string("user.name")
+            .map(|name| name.to_string())
+    }
+
     /// Names the repository after its place inside `workspace`, which reads better than the
     /// folder name when several repositories are open together.
     pub fn set_name_relative_to(&mut self, workspace: &Path) {

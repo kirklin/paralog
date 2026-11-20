@@ -60,8 +60,10 @@ actions!(
 
 pub(crate) fn bind_keys(cx: &mut App) {
     let text = Some("TextInput");
+    let multiline = Some("TextInput && multiline");
     let list = Some("List");
     let menu = Some("Menu");
+    let picker = Some("Picker");
     cx.bind_keys([
         KeyBinding::new("backspace", Backspace, text),
         KeyBinding::new("shift-backspace", Backspace, text),
@@ -72,8 +74,8 @@ pub(crate) fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-backspace", DeleteToLineStart, text),
         KeyBinding::new("left", MoveLeft, text),
         KeyBinding::new("right", MoveRight, text),
-        KeyBinding::new("up", MoveUp, text),
-        KeyBinding::new("down", MoveDown, text),
+        KeyBinding::new("up", MoveUp, multiline),
+        KeyBinding::new("down", MoveDown, multiline),
         KeyBinding::new("alt-left", MoveWordLeft, text),
         KeyBinding::new("alt-right", MoveWordRight, text),
         KeyBinding::new("cmd-left", MoveToLineStart, text),
@@ -86,8 +88,8 @@ pub(crate) fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-down", MoveToEnd, text),
         KeyBinding::new("shift-left", SelectLeft, text),
         KeyBinding::new("shift-right", SelectRight, text),
-        KeyBinding::new("shift-up", SelectUp, text),
-        KeyBinding::new("shift-down", SelectDown, text),
+        KeyBinding::new("shift-up", SelectUp, multiline),
+        KeyBinding::new("shift-down", SelectDown, multiline),
         KeyBinding::new("alt-shift-left", SelectWordLeft, text),
         KeyBinding::new("alt-shift-right", SelectWordRight, text),
         KeyBinding::new("cmd-shift-left", SelectToLineStart, text),
@@ -127,5 +129,8 @@ pub(crate) fn bind_keys(cx: &mut App) {
         KeyBinding::new("escape", Cancel, menu),
         KeyBinding::new("escape", Cancel, Some("Dialog")),
         KeyBinding::new("escape", Cancel, Some("Popover")),
+        KeyBinding::new("up", SelectPrevious, picker),
+        KeyBinding::new("down", SelectNext, picker),
+        KeyBinding::new("escape", Cancel, picker),
     ]);
 }

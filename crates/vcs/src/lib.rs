@@ -3,6 +3,8 @@ pub mod graph;
 pub mod history;
 pub mod refs;
 pub mod repo;
+pub mod search;
+pub mod tree;
 
 pub use gix::ObjectId;
 pub use repo::{Repo, find_repositories};

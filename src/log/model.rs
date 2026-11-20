@@ -45,8 +45,8 @@ pub struct LogData {
     pub mainline: Vec<bool>,
     /// The node HEAD points at, per repository.
     pub heads: Vec<Option<u32>>,
-    /// Per repository, the node of each store index in the graph.
-    node_index: Vec<FxHashMap<u32, u32>>,
+    /// Per repository and store index, the node in the graph, `u32::MAX` for none.
+    node_index: Vec<Vec<u32>>,
     /// Commits ahead of and behind the upstream, per repository and local branch name.
     pub tracking: FxHashMap<(usize, String), (u32, u32)>,
     pub children: Children,
@@ -67,9 +67,9 @@ impl LogData {
             let offset = nodes.len() as u32;
             let tips = state.refs.tips();
             let (local, local_nodes) = state.store.dag(&tips);
-            let mut node_of_index = FxHashMap::default();
+            let mut node_of_index = vec![u32::MAX; state.store.len()];
             for (node, &index) in local_nodes.iter().enumerate() {
-                node_of_index.insert(index, offset + node as u32);
+                node_of_index[index as usize] = offset + node as u32;
                 nodes.push((repo_index as u16, index));
             }
             for node in 0..local.len() as u32 {
@@ -83,7 +83,8 @@ impl LogData {
                 state
                     .store
                     .index_of(id)
-                    .and_then(|index| node_of_index.get(&index).copied())
+                    .map(|index| node_of_index[index as usize])
+                    .filter(|node| *node != u32::MAX)
             };
 
             let refs = &state.refs;
@@ -208,7 +209,10 @@ impl LogData {
     /// The node of commit `id` in repository `repo`.
     pub fn node_of(&self, repo: usize, id: &vcs::ObjectId) -> Option<u32> {
         let index = self.repos.get(repo)?.store.index_of(id)?;
-        self.node_index[repo].get(&index).copied()
+        self.node_index[repo]
+            .get(index as usize)
+            .copied()
+            .filter(|node| *node != u32::MAX)
     }
 }
 

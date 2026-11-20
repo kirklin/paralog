@@ -1,18 +1,26 @@
+mod toolbar;
+
+pub use toolbar::FilterKind;
+
+use std::cell::RefCell;
 use std::ops::Range;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use chrono::{DateTime, Local};
 use gpui::{
-    AnyElement, App, ClickEvent, Context, Entity, FocusHandle, Focusable, FontWeight, IntoElement,
-    KeyContext, MouseButton, MouseDownEvent, Pixels, Render, ScrollStrategy, SharedString,
-    Subscription, Task, UniformListScrollHandle, Window, canvas, div, prelude::*, px, uniform_list,
+    AnyElement, App, Bounds, ClickEvent, Context, Entity, FocusHandle, Focusable, FontWeight,
+    IntoElement, KeyContext, MouseButton, MouseDownEvent, Pixels, Render, ScrollStrategy,
+    SharedString, Subscription, Task, UniformListScrollHandle, Window, canvas, div, prelude::*, px,
+    uniform_list,
 };
 use rustc_hash::FxHashSet;
-use ui::{ActiveTheme, Icon, IconName, Pill, Theme};
+use ui::{ActiveTheme, Icon, IconName, Pill, Popup, TextInput, TextInputEvent, Theme};
 use vcs::ObjectId;
 
 use super::branches::{BranchesEvent, BranchesPanel};
 use super::details::DetailsPanel;
+use super::filters::{LogFilters, matching_nodes};
 use super::graph::{NodeStyle, graph_width, paint_row};
 use super::model::{LogData, LogOptions, LogSnapshot, RefKind, RefLabel};
 use crate::format::relative_time;
@@ -55,6 +63,14 @@ pub struct LogView {
     focus_handle: FocusHandle,
     now: DateTime<Local>,
     building: Option<Task<()>>,
+    filters: LogFilters,
+    text_filter: Entity<TextInput>,
+    text_debounce: Option<Task<()>>,
+    filtering: Option<Task<()>>,
+    filter_error: Option<String>,
+    popup: Option<Popup>,
+    popup_subscription: Option<Subscription>,
+    filter_bounds: Rc<RefCell<[Bounds<Pixels>; 4]>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -68,7 +84,15 @@ impl LogView {
     pub fn new(project: Entity<Project>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let branches = cx.new(|cx| BranchesPanel::new(window, cx));
         let details = cx.new(|cx| DetailsPanel::new(project.clone(), cx));
+        let text_filter =
+            cx.new(|cx| TextInput::new(window, cx).with_placeholder(t().filter_text_placeholder));
         let subscriptions = vec![
+            cx.subscribe(&text_filter, |this, input, event: &TextInputEvent, cx| {
+                if *event == TextInputEvent::Changed {
+                    let text = input.read(cx).text().to_string();
+                    this.schedule_text_filter(text, cx);
+                }
+            }),
             cx.subscribe_in(&project, window, |this, _, event, _, cx| {
                 if *event == ProjectEvent::HistoryChanged {
                     this.rebuild_data(cx);
@@ -114,6 +138,14 @@ impl LogView {
             focus_handle: cx.focus_handle(),
             now: Local::now(),
             building: None,
+            filters: LogFilters::default(),
+            text_filter,
+            text_debounce: None,
+            filtering: None,
+            filter_error: None,
+            popup: None,
+            popup_subscription: None,
+            filter_bounds: Rc::new(RefCell::new([Bounds::default(); 4])),
             _subscriptions: subscriptions,
         };
         if view.project.read(cx).loading().is_none() {
@@ -155,22 +187,88 @@ impl LogView {
     /// Reads the project's repositories into one graph, off the main thread.
     fn rebuild_data(&mut self, cx: &mut Context<Self>) {
         let repos = self.project.read(cx).repos().to_vec();
-        let options = self.options;
-        let build = cx.background_spawn(async move {
-            let data = Arc::new(LogData::build(&repos));
-            let snapshot = LogSnapshot::build(data.clone(), None, options);
-            (data, snapshot)
-        });
+        let build = cx.background_spawn(async move { Arc::new(LogData::build(&repos)) });
         self.building = Some(cx.spawn(async move |this, cx| {
-            let (data, snapshot) = build.await;
+            let data = build.await;
             this.update(cx, |this, cx| {
                 this.branches
                     .update(cx, |branches, cx| branches.set_data(&data, cx));
                 this.data = Some(data);
-                this.set_snapshot(Arc::new(snapshot), cx);
+                this.rebuild_snapshot(cx);
             })
             .ok();
         }));
+    }
+
+    pub fn filters(&self) -> &LogFilters {
+        &self.filters
+    }
+
+    pub fn text_filter(&self) -> &Entity<TextInput> {
+        &self.text_filter
+    }
+
+    pub fn set_filters(&mut self, filters: LogFilters, cx: &mut Context<Self>) {
+        if self.filters != filters {
+            self.filters = filters;
+            self.rebuild_snapshot(cx);
+        }
+    }
+
+    pub fn is_filtering(&self) -> bool {
+        self.filtering.is_some()
+    }
+
+    fn schedule_text_filter(&mut self, text: String, cx: &mut Context<Self>) {
+        self.text_debounce = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(220))
+                .await;
+            this.update(cx, |this, cx| {
+                let mut filters = this.filters.clone();
+                filters.text = text;
+                this.set_filters(filters, cx);
+            })
+            .ok();
+        }));
+    }
+
+    /// Lays out the graph again for the current filters and options, off the main thread.
+    fn rebuild_snapshot(&mut self, cx: &mut Context<Self>) {
+        let Some(data) = self.data.clone() else {
+            return;
+        };
+        let project = self.project.read(cx);
+        let repos: Vec<Arc<vcs::Repo>> = project
+            .repos()
+            .iter()
+            .map(|state| state.repo.clone())
+            .collect();
+        let root = project.root().to_path_buf();
+        let filters = self.filters.clone();
+        let options = self.options;
+        let build = cx.background_spawn(async move {
+            let keep = matching_nodes(&data, &repos, &root, &filters)?;
+            anyhow::Ok(LogSnapshot::build(data, keep, options))
+        });
+        self.filtering = Some(cx.spawn(async move |this, cx| {
+            let result = build.await;
+            this.update(cx, |this, cx| {
+                this.filtering = None;
+                match result {
+                    Ok(snapshot) => {
+                        this.filter_error = None;
+                        this.set_snapshot(Arc::new(snapshot), cx);
+                    }
+                    Err(error) => {
+                        this.filter_error = Some(format!("{error:#}"));
+                        cx.notify();
+                    }
+                }
+            })
+            .ok();
+        }));
+        cx.notify();
     }
 
     fn set_snapshot(&mut self, snapshot: Arc<LogSnapshot>, cx: &mut Context<Self>) {
@@ -193,6 +291,15 @@ impl LogView {
             }
         }
         self.sync_rows();
+        if self.selected_rows.is_empty() && !snapshot.is_empty() {
+            // What was selected is filtered out: start from the top.
+            let key = self.key_at(0);
+            self.selected = vec![key];
+            self.anchor = Some(key);
+            self.cursor = Some(key);
+            self.sync_rows();
+            self.scroll.scroll_to_item(0, ScrollStrategy::Top);
+        }
         self.shown_in_details.clear();
         self.update_details(cx);
         cx.notify();
@@ -426,6 +533,8 @@ impl LogView {
         let project = self.project.read(cx);
         let message: SharedString = if let Some(error) = project.load_error() {
             format!("{}：{error}", t().load_failed).into()
+        } else if let Some(error) = &self.filter_error {
+            format!("{}：{error}", t().filter_failed).into()
         } else if self.snapshot.is_none() {
             match project.loading() {
                 Some(count) if count > 0 => fill(t().loading_history, &[("count", &count)]).into(),
@@ -436,7 +545,11 @@ impl LogView {
             .as_ref()
             .is_some_and(|snapshot| snapshot.is_empty())
         {
-            t().no_commits.into()
+            if self.filters.is_empty() {
+                t().no_commits.into()
+            } else {
+                t().no_matching_commits.into()
+            }
         } else {
             return None;
         };
@@ -564,7 +677,8 @@ impl Render for LogView {
         let scrollbar = ui::vertical_scrollbar("log-scrollbar", &scroll_handle, window, cx);
         let branches = self.render_branches(window, cx);
         let details = self.render_details(window, cx);
-        let table = div()
+        let toolbar = self.render_toolbar(cx);
+        let list = div()
             .key_context(context)
             .track_focus(&self.focus_handle)
             .on_action(
@@ -592,8 +706,7 @@ impl Render for LogView {
                 this.move_cursor(-page, false, cx)
             }))
             .flex_1()
-            .min_w_0()
-            .h_full()
+            .min_h_0()
             .flex()
             .flex_col()
             .child(match status {
@@ -610,6 +723,14 @@ impl Render for LogView {
                     .child(scrollbar)
                     .into_any_element(),
             });
+        let table = div()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .flex()
+            .flex_col()
+            .child(toolbar)
+            .child(list);
         div()
             .size_full()
             .flex()
@@ -618,5 +739,6 @@ impl Render for LogView {
             .child(branches)
             .child(table)
             .child(details)
+            .children(self.popup.as_ref().map(|popup| popup.render()))
     }
 }

@@ -209,6 +209,125 @@ fn details_show_the_files_message_and_branches_of_the_selection(cx: &mut TestApp
     });
 }
 
+fn visible_subjects(
+    workspace: &gpui::Entity<Workspace>,
+    cx: &mut VisualTestContext,
+) -> Vec<String> {
+    for _ in 0..400 {
+        cx.run_until_parked();
+        if !workspace.read_with(cx, |workspace, cx| workspace.log().read(cx).is_filtering()) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    workspace.read_with(cx, |workspace, cx| {
+        let snapshot = workspace.log().read(cx).snapshot().unwrap().clone();
+        (0..snapshot.len())
+            .map(|row| snapshot.commit(row).1.subject.to_owned())
+            .collect()
+    })
+}
+
+fn set_filters(
+    workspace: &gpui::Entity<Workspace>,
+    cx: &mut VisualTestContext,
+    change: impl FnOnce(&mut paralog::log::filters::LogFilters),
+) {
+    workspace.update(cx, |workspace, cx| {
+        workspace.log().update(cx, |log, cx| {
+            let mut filters = log.filters().clone();
+            change(&mut filters);
+            log.set_filters(filters, cx);
+        })
+    });
+}
+
+#[gpui::test]
+fn filters_narrow_the_log(cx: &mut TestAppContext) {
+    let fixture = Fixture::project();
+    let (workspace, cx) = open(&fixture, cx);
+    let all = visible_subjects(&workspace, cx);
+    assert_eq!(all.len(), 22);
+
+    // Typing filters after a short pause.
+    let input = workspace.read_with(cx, |workspace, cx| {
+        workspace.log().read(cx).text_filter().clone()
+    });
+    cx.update(|window, cx| window.focus(&input.read(cx).focus_handle(cx), cx));
+    cx.simulate_input("WECHAT");
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(300));
+    assert_eq!(
+        visible_subjects(&workspace, cx),
+        [
+            "fix(wechat): 签名校验失败时返回明确的错误",
+            "feat(wechat): 接入微信支付回调"
+        ]
+    );
+    set_filters(&workspace, cx, |filters| {
+        filters.match_case = true;
+        filters.text = "WECHAT".into();
+    });
+    assert!(visible_subjects(&workspace, cx).is_empty());
+    set_filters(&workspace, cx, |filters| {
+        filters.match_case = false;
+        filters.regex = true;
+        filters.text = "^feat\\((auth|search)\\)".into();
+    });
+    assert_eq!(
+        visible_subjects(&workspace, cx),
+        [
+            "feat(search): index commit subjects",
+            "feat(auth): 记住上次登录的账号",
+            "feat(auth): 添加飞书登录",
+        ]
+    );
+
+    // A hash prefix finds its commit.
+    let hash = fixture.git(&["rev-parse", "--short=7", "feat/wechat"]);
+    set_filters(&workspace, cx, |filters| {
+        filters.regex = false;
+        filters.text = hash.clone();
+    });
+    assert_eq!(
+        visible_subjects(&workspace, cx),
+        ["fix(wechat): 签名校验失败时返回明确的错误"]
+    );
+
+    set_filters(&workspace, cx, |filters| {
+        filters.text.clear();
+        filters.branches = vec!["feat/login".into()];
+    });
+    assert_eq!(
+        visible_subjects(&workspace, cx),
+        [
+            "test(auth): cover the expired token case",
+            "feat(auth): 记住上次登录的账号",
+            "feat(auth): 添加飞书登录",
+            "fix: exit with an error code when the config is broken",
+            "feat(config): read settings from the home folder",
+            "feat: add the command line entry",
+            "chore: initialize the project",
+        ]
+    );
+
+    set_filters(&workspace, cx, |filters| {
+        filters.branches.clear();
+        filters.users = vec!["lisi@example.com".into()];
+        filters.paths = vec!["src/payments.rs".into()];
+    });
+    assert_eq!(
+        visible_subjects(&workspace, cx),
+        [
+            "fix(styles): define global shortcuts as utilities",
+            "refactor(stripe): move payments into one service",
+        ]
+    );
+
+    set_filters(&workspace, cx, |filters| *filters = Default::default());
+    assert_eq!(visible_subjects(&workspace, cx).len(), 22);
+}
+
 #[gpui::test]
 fn clicking_selects_and_modifiers_extend_or_toggle(cx: &mut TestAppContext) {
     let fixture = Fixture::project();

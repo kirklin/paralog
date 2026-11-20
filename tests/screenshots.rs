@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 
 use gpui::{AppContext as _, HeadlessAppContext, WindowHandle, px, size};
 use paralog::i18n::{Locale, set_locale};
+use paralog::log::view::FilterKind;
 use paralog::project::Project;
 use paralog::workspace::Workspace;
 use support::Fixture;
@@ -134,6 +135,32 @@ fn main() {
             harness.close(window);
         }
     }
+    if wanted("filter") {
+        for variant in &VARIANTS[..2] {
+            let window = harness.open(fixture.path(), variant);
+            harness.capture(window, "scratch");
+            harness
+                .cx
+                .update(|cx| {
+                    window.update(cx, |workspace, window, cx| {
+                        workspace.log().update(cx, |log, cx| {
+                            let mut filters = log.filters().clone();
+                            filters.users = vec!["kirk@example.com".into()];
+                            log.set_filters(filters, cx);
+                            log.open_filter(FilterKind::Branch, window, cx);
+                        });
+                    })
+                })
+                .expect("the window is open");
+            harness.settle(Duration::from_secs(10), |cx| {
+                window
+                    .read(cx)
+                    .is_ok_and(|workspace| !workspace.log().read(cx).is_filtering())
+            });
+            harness.capture(window, &format!("filter-{}", variant.suffix));
+            harness.close(window);
+        }
+    }
 
     // A large repository given from outside, to see the log at scale and time it.
     if let Some(big) = std::env::var_os("PARALOG_SCREENSHOT_REPO")
@@ -177,6 +204,48 @@ fn main() {
             "{rows} rows; frame at row {middle} rendered in {:?}",
             frame.elapsed()
         );
+        for text in [
+            "parser login",
+            "21053",
+            "^fix: speed up the (parser|cache) [a-z]+$",
+        ] {
+            let started = Instant::now();
+            harness
+                .cx
+                .update(|cx| {
+                    window.update(cx, |workspace, _, cx| {
+                        workspace.log().update(cx, |log, cx| {
+                            let mut filters = log.filters().clone();
+                            filters.regex = text.starts_with('^');
+                            filters.text = text.into();
+                            log.set_filters(filters, cx);
+                        });
+                    })
+                })
+                .expect("the window is open");
+            harness.settle(Duration::from_secs(60), |cx| {
+                window
+                    .read(cx)
+                    .is_ok_and(|workspace| !workspace.log().read(cx).is_filtering())
+            });
+            let found = harness.cx.update(|cx| {
+                window
+                    .read(cx)
+                    .map(|workspace| {
+                        workspace
+                            .log()
+                            .read(cx)
+                            .snapshot()
+                            .map_or(0, |snapshot| snapshot.len())
+                    })
+                    .unwrap()
+            });
+            println!(
+                "filter {text:?}: {found} commits in {:?}",
+                started.elapsed()
+            );
+        }
+        harness.capture(window, "big-filtered");
         harness.close(window);
     }
 
