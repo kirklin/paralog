@@ -1,9 +1,11 @@
 pub mod changes;
 pub mod command;
+pub mod commit;
 pub mod content;
 pub mod diff;
 pub mod graph;
 pub mod history;
+pub mod partial;
 pub mod refs;
 pub mod repo;
 pub mod search;

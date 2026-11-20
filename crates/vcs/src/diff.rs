@@ -300,6 +300,12 @@ pub fn apply_hunks(old: &str, new: &str, hunks: &[Hunk], chosen: &[bool]) -> Str
         };
         text[ranges[line].start..end].to_owned()
     };
+    // A line that ended the file gets a break when more lines follow it, in the file's style.
+    let line_break = if new.contains("\r\n") || (!new.contains('\n') && old.contains("\r\n")) {
+        "\r\n"
+    } else {
+        "\n"
+    };
     let mut out = String::with_capacity(old.len().max(new.len()));
     let mut old_line = 0usize;
     for (hunk, take) in hunks.iter().zip(chosen) {
@@ -311,7 +317,7 @@ pub fn apply_hunks(old: &str, new: &str, hunks: &[Hunk], chosen: &[bool]) -> Str
             for line in hunk.new.clone() {
                 let text = line_with_break(new, &new_ranges, line as usize);
                 if !out.is_empty() && !out.ends_with('\n') {
-                    out.push('\n');
+                    out.push_str(line_break);
                 }
                 out.push_str(&text);
             }
@@ -325,7 +331,7 @@ pub fn apply_hunks(old: &str, new: &str, hunks: &[Hunk], chosen: &[bool]) -> Str
     while old_line < old_ranges.len() {
         let text = line_with_break(old, &old_ranges, old_line);
         if !out.is_empty() && !out.ends_with('\n') {
-            out.push('\n');
+            out.push_str(line_break);
         }
         out.push_str(&text);
         old_line += 1;
