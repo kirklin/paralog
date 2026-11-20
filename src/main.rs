@@ -11,15 +11,14 @@ fn main() {
             .expect("the prompt connection is plain text");
         std::process::exit(askpass::ask(&connection, &prompt));
     }
-    let folder = std::env::args_os()
-        .nth(1)
-        .map(PathBuf::from)
-        .unwrap_or_else(|| std::env::current_dir().expect("the current folder can be read"));
+    let folders: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
     let executable = std::env::current_exe().expect("the app knows where it runs from");
     askpass::start(&executable).expect("git can ask for passwords through the app");
-    gpui_platform::application().run(move |cx: &mut App| {
-        paralog::init(cx);
-        paralog::workspace::open_window(&folder, cx).expect("the folder opens");
+    let application = gpui_platform::application();
+    application.on_reopen(paralog::windows::reopen);
+    application.run(move |cx: &mut App| {
+        paralog::init(cx, paralog::settings::default_file());
+        paralog::windows::start(folders, cx);
         cx.activate(true);
     });
 }

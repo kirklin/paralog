@@ -1,0 +1,253 @@
+mod support;
+
+use std::path::PathBuf;
+
+use gpui::{Entity, TestAppContext, VisualTestContext};
+use paralog::branches::dialogs::ConfirmDialog;
+use paralog::changes::LeftTab;
+use paralog::i18n::Locale;
+use paralog::log::model::RefKind;
+use paralog::remote::dialogs::UpdateProjectDialog;
+use paralog::settings::dialog::{Category, GitCheck, SettingsDialog};
+use paralog::settings::{QUIET_TIME, Settings, SettingsStore, UpdateMethod};
+use paralog::workspace::Workspace;
+use support::{Fixture, click, open_workspace, settle, wait};
+use ui::{ActiveTheme as _, Appearance, Menu, ThemeMode};
+use vcs::graph::SortMode;
+
+/// A repository with one commit, a branch beside `main` and a change to `notes.txt`.
+fn changed() -> Fixture {
+    let fixture = Fixture::empty();
+    fixture.commit("notes.txt", "first", "docs: start the notes");
+    fixture.git(&["branch", "topic"]);
+    fixture.write("notes.txt", "first\nsecond\n");
+    fixture
+}
+
+/// The settings as written to the fixture's settings file.
+fn written(fixture: &Fixture) -> Settings {
+    SettingsStore::load(fixture.settings_file())
+        .expect("the settings file can be read")
+        .settings()
+        .clone()
+}
+
+fn root(fixture: &Fixture) -> PathBuf {
+    fixture.path().canonicalize().expect("the fixture exists")
+}
+
+/// Lets the settings that wait for a quiet moment be written.
+fn rest(cx: &mut VisualTestContext) {
+    cx.executor().advance_clock(QUIET_TIME);
+    cx.run_until_parked();
+}
+
+fn modal<T: 'static>(
+    workspace: &Entity<Workspace>,
+    cx: &mut VisualTestContext,
+) -> Option<Entity<T>> {
+    workspace.read_with(cx, |workspace, _| workspace.modal_view::<T>())
+}
+
+#[gpui::test]
+fn the_window_opens_the_way_it_was_left(cx: &mut TestAppContext) {
+    let fixture = changed();
+    let (workspace, cx) = open_workspace(&fixture, cx);
+    click("left-tab-stash", cx);
+    let state = written(&fixture).project(&root(&fixture)).cloned().unwrap();
+    assert_eq!(state.layout.left_tab, LeftTab::Stash, "written at once");
+
+    click("button-toggle-branches", cx);
+    click("button-view-options", cx);
+    let menu = workspace
+        .read_with(cx, |workspace, cx| workspace.log().read(cx).context_menu())
+        .expect("the view options are open");
+    menu.update_in(cx, |menu: &mut Menu, window, cx| {
+        menu.pick("按时间排序", window, cx)
+    });
+    cx.run_until_parked();
+    let before = written(&fixture).project(&root(&fixture)).cloned().unwrap();
+    assert!(before.layout.branches_open, "waits for a quiet moment");
+    rest(cx);
+    let state = written(&fixture).project(&root(&fixture)).cloned().unwrap();
+    assert!(!state.layout.branches_open);
+    assert_eq!(state.layout.sort, SortMode::Date);
+
+    let mut restarted = cx.new_app();
+    let (workspace, cx) = open_workspace(&fixture, &mut restarted);
+    workspace.read_with(cx, |workspace, cx| {
+        assert_eq!(workspace.left_tab(), LeftTab::Stash);
+        let log = workspace.log().read(cx);
+        assert!(!log.is_branches_open());
+        assert_eq!(log.options().sort, SortMode::Date);
+    });
+}
+
+#[gpui::test]
+fn favorites_and_commit_messages_come_back(cx: &mut TestAppContext) {
+    let fixture = changed();
+    let (workspace, cx) = open_workspace(&fixture, cx);
+    workspace.update(cx, |workspace, cx| {
+        workspace.project().update(cx, |project, cx| {
+            project.toggle_favorite(RefKind::Local, "main", cx);
+            project.toggle_favorite(RefKind::Local, "topic", cx);
+        })
+    });
+    let message = workspace.read_with(cx, |workspace, cx| {
+        workspace.commit_panel().read(cx).message().clone()
+    });
+    message.update(cx, |input, cx| {
+        input.set_text("docs: add a second line", cx)
+    });
+    click("button-commit", cx);
+    settle(&workspace, cx);
+    assert_eq!(
+        fixture.git(&["log", "-1", "--format=%s"]),
+        "docs: add a second line"
+    );
+    message.update(cx, |input, cx| input.set_text("wip: half a thought", cx));
+    cx.run_until_parked();
+    rest(cx);
+
+    let state = written(&fixture).project(&root(&fixture)).cloned().unwrap();
+    assert_eq!(state.messages, ["docs: add a second line"]);
+    assert_eq!(state.draft, "wip: half a thought");
+
+    let mut restarted = cx.new_app();
+    let (workspace, cx) = open_workspace(&fixture, &mut restarted);
+    workspace.read_with(cx, |workspace, cx| {
+        let project = workspace.project().read(cx);
+        assert!(project.is_favorite(RefKind::Local, "topic"));
+        assert!(!project.is_favorite(RefKind::Local, "main"));
+        let panel = workspace.commit_panel().read(cx);
+        assert_eq!(panel.history(), ["docs: add a second line"]);
+        assert_eq!(
+            panel.message().read(cx).text().as_ref(),
+            "wip: half a thought"
+        );
+    });
+}
+
+#[gpui::test]
+fn the_window_keeps_where_it_was_moved(cx: &mut TestAppContext) {
+    let fixture = changed();
+    let (_workspace, cx) = open_workspace(&fixture, cx);
+    let window = cx.windows()[0];
+    cx.simulate_window_resize(window, gpui::size(gpui::px(1111.), gpui::px(777.)));
+    cx.run_until_parked();
+    rest(cx);
+    let saved = written(&fixture)
+        .project(&root(&fixture))
+        .and_then(|state| state.window)
+        .expect("the window was kept");
+    assert_eq!((saved.width, saved.height), (1111., 777.));
+}
+
+#[gpui::test]
+fn updating_the_project_remembers_the_way_for_the_project(cx: &mut TestAppContext) {
+    let (fixture, _origin) = Fixture::with_origin();
+    let (workspace, cx) = open_workspace(&fixture, cx);
+    click("button-update-project", cx);
+    let dialog = modal::<UpdateProjectDialog>(&workspace, cx).expect("updating asks how");
+    dialog.update(cx, |dialog, cx| {
+        dialog.set_rebase(true, cx);
+        dialog.set_remember(true, cx);
+    });
+    click("button-update-confirm", cx);
+    settle(&workspace, cx);
+    let state = written(&fixture).project(&root(&fixture)).cloned().unwrap();
+    assert_eq!(state.update, Some(UpdateMethod::Rebase));
+
+    cx.simulate_keystrokes("cmd-,");
+    let dialog = modal::<SettingsDialog>(&workspace, cx).expect("the settings open");
+    dialog.update(cx, |dialog, cx| {
+        dialog.select(Category::Git, cx);
+        dialog.set_update(None, cx);
+    });
+    click("button-settings-confirm", cx);
+    assert!(modal::<SettingsDialog>(&workspace, cx).is_none());
+    click("button-update-project", cx);
+    assert!(
+        modal::<UpdateProjectDialog>(&workspace, cx).is_some(),
+        "asks again once the settings say so"
+    );
+}
+
+#[gpui::test]
+fn the_settings_apply_the_theme_and_check_the_git_program(cx: &mut TestAppContext) {
+    let fixture = changed();
+    let (workspace, cx) = open_workspace(&fixture, cx);
+    cx.simulate_keystrokes("cmd-,");
+    let dialog = modal::<SettingsDialog>(&workspace, cx).expect("the settings open");
+    assert!(cx.update(|_, cx| !dialog.read(cx).is_changed(cx)));
+
+    dialog.update(cx, |dialog, cx| dialog.set_theme(ThemeMode::Dark, cx));
+    click("button-settings-apply", cx);
+    assert_eq!(written(&fixture).theme, ThemeMode::Dark);
+    assert_eq!(cx.update(|_, cx| cx.theme().appearance), Appearance::Dark);
+    assert!(
+        modal::<SettingsDialog>(&workspace, cx).is_some(),
+        "stays open"
+    );
+
+    click("settings-category-git", cx);
+    let input = dialog.read_with(cx, |dialog, _| dialog.git_input().clone());
+    input.update(cx, |input, cx| input.set_text("/nowhere/git", cx));
+    click("button-settings-test-git", cx);
+    wait(cx, |cx| {
+        dialog.read_with(cx, |dialog, _| {
+            matches!(dialog.check(), GitCheck::Failed(_))
+        })
+    });
+    click("button-settings-confirm", cx);
+    assert_eq!(
+        dialog.read_with(cx, |dialog, _| dialog.problem().cloned()),
+        Some("找不到“/nowhere/git”".into())
+    );
+    assert_eq!(written(&fixture).git, None, "nothing written");
+
+    let git = git_on_the_search_path();
+    input.update(cx, |input, cx| {
+        input.set_text(git.display().to_string(), cx)
+    });
+    click("button-settings-test-git", cx);
+    wait(cx, |cx| {
+        dialog.read_with(cx, |dialog, _| matches!(dialog.check(), GitCheck::Found(_)))
+    });
+    click("button-settings-confirm", cx);
+    assert!(modal::<SettingsDialog>(&workspace, cx).is_none());
+    assert_eq!(written(&fixture).git, Some(git.clone()));
+    assert_eq!(vcs::command::program(), git);
+    vcs::command::set_program(None);
+}
+
+#[gpui::test]
+fn a_new_language_offers_a_restart_that_reopens_the_projects(cx: &mut TestAppContext) {
+    let fixture = changed();
+    let (workspace, cx) = open_workspace(&fixture, cx);
+    cx.simulate_keystrokes("cmd-,");
+    let dialog = modal::<SettingsDialog>(&workspace, cx).expect("the settings open");
+    dialog.update(cx, |dialog, cx| dialog.set_language(Some(Locale::En), cx));
+    click("button-settings-confirm", cx);
+    assert_eq!(written(&fixture).language, Some(Locale::En));
+    assert!(
+        modal::<ConfirmDialog>(&workspace, cx).is_some(),
+        "asks whether to restart"
+    );
+    let mut restart = cx.expect_restart();
+    click("button-confirm-accept", cx);
+    assert!(written(&fixture).reopen_once);
+    assert!(
+        matches!(restart.try_recv(), Ok(Some(_))),
+        "the app restarts"
+    );
+}
+
+/// Where `git` is found on the search path.
+fn git_on_the_search_path() -> PathBuf {
+    let output = std::process::Command::new("sh")
+        .args(["-c", "command -v git"])
+        .output()
+        .expect("the shell runs");
+    PathBuf::from(String::from_utf8(output.stdout).unwrap().trim())
+}

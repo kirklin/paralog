@@ -244,6 +244,18 @@ fn classify(path: &Path, locations: &[Locations]) -> Touched {
     }
 }
 
+/// The folder opened holds no Git repository, nor is it inside one.
+#[derive(Debug)]
+pub struct NoRepository(pub PathBuf);
+
+impl std::fmt::Display for NoRepository {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "{} has no Git repository", self.0.display())
+    }
+}
+
+impl std::error::Error for NoRepository {}
+
 /// A folder opened in a window, with every Git repository inside it.
 pub struct Project {
     root: PathBuf,
@@ -275,13 +287,13 @@ impl Project {
     /// Opens `root`, starts reading the history and the working trees of its repositories,
     /// and watches them for changes.
     pub fn open(root: &Path, cx: &mut App) -> Result<Entity<Self>> {
-        let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+        let root = root
+            .canonicalize()
+            .with_context(|| format!("{} can be found", root.display()))?;
         let paths = vcs::find_repositories(&root, 4);
-        anyhow::ensure!(
-            !paths.is_empty(),
-            "{} has no Git repository",
-            root.display()
-        );
+        if paths.is_empty() {
+            return Err(NoRepository(root).into());
+        }
         let mut repos = Vec::new();
         for path in paths {
             let mut repo = vcs::Repo::open(&path)?;
@@ -298,24 +310,13 @@ impl Project {
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_else(|| root.display().to_string());
-        // The main line starts out as a favorite: `main` or `master`, and the default branch
-        // of `origin`.
-        let mut favorites = FxHashSet::default();
-        for state in &repos {
-            for name in ["main", "master"] {
-                if state.refs.branch(name).is_some() {
-                    favorites.insert((RefKind::Local, name.to_owned()));
-                }
-            }
-            if let Some(default) = state.refs.default_branch() {
-                let kind = if state.refs.remote_branch(&default).is_some() {
-                    RefKind::Remote
-                } else {
-                    RefKind::Local
-                };
-                favorites.insert((kind, default));
-            }
-        }
+        let favorites = match crate::settings::project(cx, &root).favorites {
+            Some(saved) => saved
+                .into_iter()
+                .map(|favorite| (favorite.kind, favorite.name))
+                .collect(),
+            None => main_line(&repos),
+        };
         let project = cx.new(|cx| {
             // Commands print from threads of their own, so the views learn about new lines
             // on the next tick of the main thread, and at once when an operation ends.
@@ -395,11 +396,23 @@ impl Project {
         self.favorites.contains(&(kind, name.to_owned()))
     }
 
+    /// Marks a branch or tag as a favorite or takes the mark off, keeping the favorites for
+    /// the next time the project opens.
     pub fn toggle_favorite(&mut self, kind: RefKind, name: &str, cx: &mut Context<Self>) {
         let key = (kind, name.to_owned());
         if !self.favorites.remove(&key) {
             self.favorites.insert(key);
         }
+        let mut favorites: Vec<crate::settings::Favorite> = self
+            .favorites
+            .iter()
+            .map(|(kind, name)| crate::settings::Favorite {
+                kind: *kind,
+                name: name.clone(),
+            })
+            .collect();
+        favorites.sort_by(|a, b| (a.kind, &a.name).cmp(&(b.kind, &b.name)));
+        crate::settings::update_project(cx, &self.root, |state| state.favorites = Some(favorites));
         cx.emit(ProjectEvent::FavoritesChanged);
         cx.notify();
     }
@@ -670,6 +683,28 @@ impl Project {
             .ok();
         }));
     }
+}
+
+/// The favorites of a project whose favorites were never changed: `main` or `master`, and
+/// the default branch of `origin`.
+fn main_line(repos: &[RepoState]) -> FxHashSet<(RefKind, String)> {
+    let mut favorites = FxHashSet::default();
+    for state in repos {
+        for name in ["main", "master"] {
+            if state.refs.branch(name).is_some() {
+                favorites.insert((RefKind::Local, name.to_owned()));
+            }
+        }
+        if let Some(default) = state.refs.default_branch() {
+            let kind = if state.refs.remote_branch(&default).is_some() {
+                RefKind::Remote
+            } else {
+                RefKind::Local
+            };
+            favorites.insert((kind, default));
+        }
+    }
+    favorites
 }
 
 fn load_all(

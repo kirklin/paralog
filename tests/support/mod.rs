@@ -1,7 +1,7 @@
 #![allow(dead_code)]
 
 use std::cell::Cell;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use tempfile::TempDir;
@@ -9,6 +9,8 @@ use tempfile::TempDir;
 /// A repository with a realistic history, made with the real `git` executable.
 pub struct Fixture {
     pub dir: TempDir,
+    /// The folder of the settings the app keeps while it runs on the fixture.
+    settings: TempDir,
     clock: Cell<i64>,
     author: Cell<usize>,
 }
@@ -155,9 +157,15 @@ impl Fixture {
     fn blank() -> Self {
         Self {
             dir: tempfile::tempdir().expect("a temporary folder can be created"),
+            settings: tempfile::tempdir().expect("a temporary folder can be created"),
             clock: Cell::new(chrono::Utc::now().timestamp() - 86_400 * 9),
             author: Cell::new(0),
         }
+    }
+
+    /// Where the app keeps its settings while it runs on this fixture.
+    pub fn settings_file(&self) -> PathBuf {
+        self.settings.path().join("settings.json")
     }
 
     fn configure(&self) {
@@ -209,6 +217,50 @@ impl Fixture {
         fixture.by(1);
         fixture
     }
+}
+
+/// Project folders under `parent` the way a developer's look: repositories on different
+/// branches, a folder holding two repositories, and one that was deleted. Returned in that
+/// order, the deleted one last.
+pub fn named_projects(parent: &Path) -> Vec<PathBuf> {
+    let parent = parent.canonicalize().expect("the parent folder exists");
+    let git = |folder: &Path, args: &[&str]| {
+        let status = Command::new("git")
+            .args(["-c", "user.name=Kirk", "-c", "user.email=kirk@example.com"])
+            .args(["-c", "commit.gpgsign=false"])
+            .args(args)
+            .current_dir(folder)
+            .status()
+            .expect("git runs");
+        assert!(
+            status.success(),
+            "git {args:?} works in {}",
+            folder.display()
+        );
+    };
+    let repository = |folder: &Path, branch: &str| {
+        std::fs::create_dir_all(folder).expect("the folder can be created");
+        git(folder, &["init", "-q", "-b", "main"]);
+        std::fs::write(folder.join("README.md"), "# Notes\n").expect("the file can be written");
+        git(folder, &["add", "-A"]);
+        git(folder, &["commit", "-q", "-m", "chore: start"]);
+        if branch != "main" {
+            git(folder, &["switch", "-q", "-c", branch]);
+        }
+    };
+    let payments = parent.join("payments-service");
+    repository(&payments, "main");
+    let mobile = parent.join("mobile-app");
+    repository(&mobile, "feat/onboarding");
+    let site = parent.join("官网改版");
+    repository(&site, "main");
+    let tokens = parent.join("design-tokens");
+    repository(&tokens, "fix/dark-colors");
+    let services = parent.join("services");
+    repository(&services.join("api"), "main");
+    repository(&services.join("web"), "main");
+    let gone = parent.join("old-prototype");
+    vec![payments, mobile, site, tokens, services, gone]
 }
 
 /// What `src/lib.rs` holds where [`Fixture::stopped_merge`]'s branches part.
@@ -523,7 +575,8 @@ pub fn open_workspace<'a>(
     &'a mut gpui::VisualTestContext,
 ) {
     hermetic_git();
-    cx.update(paralog::init);
+    let settings_file = fixture.settings_file();
+    cx.update(|cx| paralog::init(cx, settings_file));
     paralog::i18n::set_locale(paralog::i18n::Locale::ZhCn);
     let project = cx
         .update(|cx| paralog::project::Project::open(fixture.path(), cx))

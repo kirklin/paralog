@@ -122,6 +122,7 @@ impl LogView {
                     .tooltip(t().toggle_branches)
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.show_branches = !this.show_branches;
+                        this.save_layout(cx);
                         cx.notify();
                     })),
             )
@@ -472,6 +473,7 @@ impl LogView {
                 move |_, cx| {
                     long.update(cx, |this, cx| {
                         this.options.show_long_edges = !this.options.show_long_edges;
+                        this.save_layout(cx);
                         this.rebuild_snapshot(cx);
                     })
                 },
@@ -491,6 +493,7 @@ impl LogView {
     fn set_sort(&mut self, sort: SortMode, cx: &mut Context<Self>) {
         if self.options.sort != sort {
             self.options.sort = sort;
+            self.save_layout(cx);
             self.rebuild_snapshot(cx);
         }
     }

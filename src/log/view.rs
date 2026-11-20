@@ -41,8 +41,8 @@ pub fn bind_keys(cx: &mut App) {
 }
 
 pub const ROW_HEIGHT: Pixels = px(24.);
-const BRANCHES_WIDTH: Pixels = px(220.);
-const DETAILS_WIDTH: Pixels = px(340.);
+pub const BRANCHES_WIDTH: Pixels = px(220.);
+pub const DETAILS_WIDTH: Pixels = px(340.);
 /// The narrowest the subject column gets before the author and date columns give way.
 const MIN_SUBJECT_WIDTH: Pixels = px(180.);
 const MIN_PANEL_WIDTH: Pixels = px(160.);
@@ -165,18 +165,22 @@ impl LogView {
                 }),
             }),
         ];
+        let layout = crate::settings::project(cx, project.read(cx).root()).layout;
         let mut view = Self {
             project,
             branches,
-            branches_width: BRANCHES_WIDTH,
-            show_branches: true,
-            resize_from: BRANCHES_WIDTH,
+            branches_width: px(layout.branches_width),
+            show_branches: layout.branches_open,
+            resize_from: px(layout.branches_width),
             details,
-            details_width: DETAILS_WIDTH,
+            details_width: px(layout.details_width),
             shown_in_details: Vec::new(),
             data: None,
             snapshot: None,
-            options: LogOptions::default(),
+            options: LogOptions {
+                sort: layout.sort,
+                show_long_edges: layout.long_edges,
+            },
             selected: Vec::new(),
             anchor: None,
             cursor: None,
@@ -222,6 +226,15 @@ impl LogView {
 
     pub fn selected(&self) -> &[CommitKey] {
         &self.selected
+    }
+
+    pub fn is_branches_open(&self) -> bool {
+        self.show_branches
+    }
+
+    /// How the graph is sorted and drawn.
+    pub fn options(&self) -> LogOptions {
+        self.options
     }
 
     pub fn branches(&self) -> &Entity<BranchesPanel> {
@@ -801,6 +814,7 @@ impl LogView {
                 resize_view.update(cx, |this, cx| {
                     this.branches_width =
                         (this.resize_from + delta).clamp(MIN_PANEL_WIDTH, px(480.));
+                    this.save_layout(cx);
                     cx.notify();
                 })
             },
@@ -814,6 +828,23 @@ impl LogView {
             .border_color(border)
             .child(self.branches.clone())
             .child(div().absolute().top_0().right_0().h_full().child(handle))
+    }
+
+    /// Keeps which panels show, how wide they are and how the graph is drawn for the next
+    /// time the project opens.
+    pub(super) fn save_layout(&self, cx: &mut Context<Self>) {
+        let root = self.project.read(cx).root().to_path_buf();
+        let open = self.show_branches;
+        let branches = self.branches_width;
+        let details = self.details_width;
+        let options = self.options;
+        crate::settings::update_project_soon(cx, &root, move |state| {
+            state.layout.branches_open = open;
+            state.layout.branches_width = branches.into();
+            state.layout.details_width = details.into();
+            state.layout.sort = options.sort;
+            state.layout.long_edges = options.show_long_edges;
+        });
     }
 
     fn render_details(
@@ -833,6 +864,7 @@ impl LogView {
             move |delta, _, cx| {
                 resize_view.update(cx, |this, cx| {
                     this.details_width = (this.resize_from - delta).clamp(px(240.), px(720.));
+                    this.save_layout(cx);
                     cx.notify();
                 })
             },

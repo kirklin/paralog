@@ -763,6 +763,8 @@ pub struct ConfirmDialog {
     title: SharedString,
     detail: SharedString,
     confirm_label: SharedString,
+    /// Whether the button that goes ahead warns that it destroys something.
+    destructive: bool,
     action: Option<ConfirmAction>,
     focus_handle: FocusHandle,
 }
@@ -787,9 +789,16 @@ impl ConfirmDialog {
             title: title.into(),
             detail: detail.into(),
             confirm_label: confirm_label.into(),
+            destructive: true,
             action: Some(Box::new(action)),
             focus_handle: cx.focus_handle(),
         }
+    }
+
+    /// Shows the button that goes ahead as the usual next step, for what destroys nothing.
+    pub fn harmless(mut self) -> Self {
+        self.destructive = false;
+        self
     }
 
     pub fn confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -825,7 +834,13 @@ impl Render for ConfirmDialog {
                     )
                     .child(
                         Button::new("confirm-accept")
-                            .danger()
+                            .map(|button| {
+                                if self.destructive {
+                                    button.danger()
+                                } else {
+                                    button.primary()
+                                }
+                            })
                             .label(self.confirm_label.clone())
                             .on_click(cx.listener(|this, _, window, cx| this.confirm(window, cx))),
                     ),

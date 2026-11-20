@@ -1,0 +1,33 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="264.5 234 569 569" width="64" height="64">
+  <defs>
+    <linearGradient id="blue" gradientUnits="userSpaceOnUse" x1="279.7" y1="707.2" x2="736.1" y2="387.3">
+      <stop offset="0" stop-color="#2529d7"/>
+      <stop offset="0.2" stop-color="#2349ec"/>
+      <stop offset="0.44" stop-color="#1976fd"/>
+      <stop offset="0.56" stop-color="#1888fd"/>
+      <stop offset="0.8" stop-color="#2dbafe"/>
+      <stop offset="1" stop-color="#31dcff"/>
+    </linearGradient>
+    <linearGradient id="deeper" gradientUnits="userSpaceOnUse" x1="444" y1="0" x2="594" y2="0">
+      <stop offset="0" stop-color="#0080ff" stop-opacity="0.25"/>
+      <stop offset="0.77" stop-color="#0080ff" stop-opacity="0.25"/>
+      <stop offset="1" stop-color="#0080ff" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="under" gradientUnits="userSpaceOnUse" x1="444" y1="0" x2="490" y2="0">
+      <stop offset="0" stop-color="#0039e2" stop-opacity="0.2"/>
+      <stop offset="0.48" stop-color="#0039e2" stop-opacity="0.16"/>
+      <stop offset="1" stop-color="#0039e2" stop-opacity="0"/>
+    </linearGradient>
+    <path id="main" d="M406 234A101 101 0 0 1 453.53 424.12A18 18 0 0 0 444 440L444 597A18 18 0 0 0 453.53 612.88A101 101 0 1 1 358.47 612.88A18 18 0 0 0 368 597L368 440A18 18 0 0 0 358.47 424.12A101 101 0 0 1 406 234Z"/>
+    <path id="branch" d="M400 330L472 330L472 391A82 82 0 0 0 554 473L592.28 473A8 8 0 0 0 599.59 468.23A101 101 0 1 1 599.59 549.77A8 8 0 0 0 592.28 545L554 545A154 154 0 0 1 400 391Z"/>
+    <clipPath id="on-branch">
+      <use href="#branch"/>
+    </clipPath>
+  </defs>
+  <use href="#branch" fill="url(#blue)"/>
+  <g clip-path="url(#on-branch)">
+    <rect x="390" y="320" width="420" height="340" fill="url(#deeper)"/>
+    <rect x="390" y="320" width="420" height="340" fill="url(#under)"/>
+  </g>
+  <use href="#main" fill="url(#blue)"/>
+</svg>

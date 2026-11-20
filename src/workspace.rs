@@ -1,17 +1,12 @@
-use std::path::Path;
 use std::time::Duration;
 
 use anyhow::Result;
 use gpui::{
-    Animation, AnimationExt as _, AnyElement, App, AppContext as _, Axis, Bounds, Context, Entity,
+    Animation, AnimationExt as _, AnyElement, App, AppContext as _, Axis, Context, Entity,
     FocusHandle, Focusable, FontWeight, IntoElement, KeyBinding, KeyContext, Pixels, Render,
-    SharedString, Subscription, TitlebarOptions, Window, WindowBounds, WindowHandle, WindowOptions,
-    actions, div, point, prelude::*, pulsating_between, px, size,
+    SharedString, Subscription, Window, actions, div, point, prelude::*, pulsating_between, px,
 };
-use ui::{
-    ActiveTheme, Appearance, Button, Icon, IconName, Modal, Popup, ThemeMode, ToastAction,
-    ToastKind, Toasts,
-};
+use ui::{ActiveTheme, Button, Icon, IconName, Modal, Popup, ToastAction, ToastKind, Toasts};
 
 use crate::branches::compare::CompareView;
 use crate::branches::dialogs::{
@@ -45,12 +40,15 @@ use crate::remote::dialogs::{
     CredentialsDialog, PullDialog, PushRejectedDialog, UpdateChoice, UpdateProjectDialog,
 };
 use crate::remote::push::PushDialog;
+use crate::settings::dialog::{SettingsApplied, SettingsDialog, restart_question};
+use crate::settings::{self, ProjectState, SavedWindow, SettingsStore, UpdateMethod};
 use crate::stash::StashCommand;
 use crate::stash::dialogs::{StashBranchDialog, StashDialog};
 use crate::stash::panel::{StashPanel, StashPanelEvent};
+use crate::windows::OpenSettings;
 
 pub const TITLE_BAR_HEIGHT: gpui::Pixels = px(40.);
-const COMMIT_PANEL_WIDTH: Pixels = px(320.);
+pub const COMMIT_PANEL_WIDTH: Pixels = px(320.);
 
 actions!(
     workspace,
@@ -75,6 +73,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("alt-cmd-n", NewBranch, context),
         KeyBinding::new("cmd-t", UpdateProject, context),
         KeyBinding::new("cmd-shift-k", Push, context),
+        KeyBinding::new("cmd-,", OpenSettings, context),
     ]);
 }
 
@@ -139,10 +138,6 @@ pub struct Workspace {
     modal: Option<Modal>,
     popup: Option<Popup>,
     active_tab: Tab,
-    theme_mode: ThemeMode,
-    /// How updating brings in remote commits, once the user asked not to be asked again:
-    /// by rebasing or by merging.
-    update_rebases: Option<bool>,
     /// A push asked for while the history was being read again, to open once it is read.
     pending_push: Option<RemoteCommand>,
     focus_handle: FocusHandle,
@@ -163,10 +158,13 @@ impl Workspace {
         let commit_panel = cx.new(|cx| CommitPanel::new(project.clone(), window, cx));
         let stash_panel = cx.new(|cx| StashPanel::new(project.clone(), cx));
         let toasts = cx.new(|_| Toasts::new());
+        let layout = settings::project(cx, project.read(cx).root()).layout;
         let subscriptions = vec![
-            cx.observe_window_appearance(window, |this, window, cx| {
-                this.apply_appearance(window, cx)
+            cx.observe_window_appearance(window, |_, window, cx| settings::apply_theme(window, cx)),
+            cx.observe_global_in::<SettingsStore>(window, |_, window, cx| {
+                settings::apply_theme(window, cx)
             }),
+            cx.observe_window_bounds(window, |this, window, cx| this.keep_window(window, cx)),
             cx.observe(&project, |_, _, cx| cx.notify()),
             cx.subscribe_in(
                 &project,
@@ -234,29 +232,27 @@ impl Workspace {
                 }
             }
         });
-        let mut workspace = Self {
+        let workspace = Self {
             project,
             log,
             console,
             commit_panel,
             stash_panel,
-            left_tab: LeftTab::Commit,
-            commit_panel_open: true,
-            commit_panel_width: COMMIT_PANEL_WIDTH,
-            resize_from: COMMIT_PANEL_WIDTH,
+            left_tab: layout.left_tab,
+            commit_panel_open: layout.commit_panel_open,
+            commit_panel_width: px(layout.commit_panel_width),
+            resize_from: px(layout.commit_panel_width),
             pages: Vec::new(),
             toasts,
             modal: None,
             popup: None,
             active_tab: Tab::Log,
-            theme_mode: ThemeMode::System,
-            update_rebases: None,
             pending_push: None,
             focus_handle: cx.focus_handle(),
             _subscriptions: subscriptions,
             _credentials: credentials,
         };
-        workspace.apply_appearance(window, cx);
+        settings::apply_theme(window, cx);
         window.focus(&workspace.log.focus_handle(cx), cx);
         workspace
     }
@@ -293,6 +289,7 @@ impl Workspace {
     pub fn select_left_tab(&mut self, tab: LeftTab, window: &mut Window, cx: &mut Context<Self>) {
         self.left_tab = tab;
         self.commit_panel_open = true;
+        self.save_layout(false, cx);
         match tab {
             LeftTab::Commit => window.focus(&self.commit_panel.focus_handle(cx), cx),
             LeftTab::Stash => window.focus(&self.stash_panel.focus_handle(cx), cx),
@@ -409,15 +406,69 @@ impl Workspace {
         if !self.commit_panel_open {
             self.activate(self.active_tab, window, cx);
         }
+        self.save_layout(false, cx);
         cx.notify();
     }
 
     /// Opens the commit panel with the cursor in the message, ready to write it.
     pub fn focus_commit_message(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.commit_panel_open = true;
+        self.left_tab = LeftTab::Commit;
+        self.save_layout(false, cx);
         let message = self.commit_panel.read(cx).message().clone();
         window.focus(&message.focus_handle(cx), cx);
         cx.notify();
+    }
+
+    /// Keeps whether the left column shows, what it shows and how wide it is for the next
+    /// time the project opens, at once or, while it is being dragged wider, once it rests.
+    fn save_layout(&self, resizing: bool, cx: &mut Context<Self>) {
+        let root = self.project.read(cx).root().to_path_buf();
+        let open = self.commit_panel_open;
+        let width = self.commit_panel_width;
+        let tab = self.left_tab;
+        let change = move |state: &mut ProjectState| {
+            state.layout.commit_panel_open = open;
+            state.layout.commit_panel_width = width.into();
+            state.layout.left_tab = tab;
+        };
+        if resizing {
+            settings::update_project_soon(cx, &root, change);
+        } else {
+            settings::update_project(cx, &root, change);
+        }
+    }
+
+    /// Opens the settings of the app and of this project, offering to restart when the
+    /// language changes.
+    pub fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let root = self.project.read(cx).root().to_path_buf();
+        let dialog = cx.new(|cx| SettingsDialog::new(Some(root), window, cx));
+        let subscription = cx.subscribe_in(
+            &dialog,
+            window,
+            |_, _, applied: &SettingsApplied, window, cx| {
+                if applied.language_changed {
+                    cx.defer_in(window, |this, window, cx| {
+                        let question = restart_question(cx);
+                        this.open_modal(question, window, cx);
+                    });
+                }
+            },
+        );
+        self.popup = None;
+        self.modal = Some(
+            Modal::open(dialog, |this: &mut Workspace| &mut this.modal, window, cx)
+                .keep(subscription),
+        );
+        cx.notify();
+    }
+
+    /// Keeps where the window is for the next time the project opens.
+    fn keep_window(&self, window: &Window, cx: &mut Context<Self>) {
+        let root = self.project.read(cx).root().to_path_buf();
+        let saved = SavedWindow::new(window.window_bounds());
+        settings::update_project_soon(cx, &root, move |state| state.window = Some(saved));
     }
 
     fn confirm_rollback(
@@ -800,11 +851,11 @@ impl Workspace {
             RemoteCommand::UpdateProject {
                 repos,
                 rebase: None,
-            } => match self.update_rebases {
-                Some(rebase) => self.run_remote_command(
+            } => match settings::project(cx, project.read(cx).root()).update {
+                Some(method) => self.run_remote_command(
                     RemoteCommand::UpdateProject {
                         repos,
-                        rebase: Some(rebase),
+                        rebase: Some(method.rebases()),
                     },
                     window,
                     cx,
@@ -816,7 +867,11 @@ impl Workspace {
                         window,
                         move |this, _, choice: &UpdateChoice, window, cx| {
                             if choice.remember {
-                                this.update_rebases = Some(choice.rebase);
+                                let root = this.project.read(cx).root().to_path_buf();
+                                let method = UpdateMethod::from_rebase(choice.rebase);
+                                settings::update_project(cx, &root, |state| {
+                                    state.update = Some(method)
+                                });
                             }
                             this.run_remote_command(
                                 RemoteCommand::UpdateProject {
@@ -1159,18 +1214,6 @@ impl Workspace {
         self.report(&title.into(), &Err(error), window, cx);
     }
 
-    pub fn set_theme_mode(&mut self, mode: ThemeMode, window: &mut Window, cx: &mut Context<Self>) {
-        self.theme_mode = mode;
-        self.apply_appearance(window, cx);
-    }
-
-    fn apply_appearance(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        ui::set_appearance(
-            Appearance::resolve(self.theme_mode, window.appearance()),
-            cx,
-        );
-    }
-
     /// Shows file `index` of `requests` in a comparison tab, reusing the tab that shows the
     /// same file.
     pub fn open_diff(
@@ -1286,9 +1329,9 @@ impl Workspace {
             .flex_none()
             .items_center()
             .h(TITLE_BAR_HEIGHT)
-            .pl(px(80.))
             .pr(px(10.))
             .gap(px(10.))
+            .child(ui::title_bar_space().flex_none().w(px(70.)).h_full())
             .child(
                 Button::new("toggle-commit-panel")
                     .ghost()
@@ -1302,7 +1345,10 @@ impl Workspace {
                     ),
             )
             .child(
-                div()
+                ui::title_bar_space()
+                    .flex()
+                    .items_center()
+                    .h_full()
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(theme.text)
                     .child(project.name().to_owned()),
@@ -1386,7 +1432,7 @@ impl Workspace {
                         )
                     })),
             )
-            .child(div().flex_1())
+            .child(ui::title_bar_space().flex_1().h_full())
             .when_some(running, |this, title| {
                 this.child(
                     div()
@@ -1554,6 +1600,7 @@ impl Render for Workspace {
                 let limit = window.viewport_size().width * 0.6;
                 entity.update(cx, |this, cx| {
                     this.commit_panel_width = (this.resize_from + delta).clamp(px(240.), limit);
+                    this.save_layout(true, cx);
                     cx.notify();
                 });
             },
@@ -1592,6 +1639,9 @@ impl Render for Workspace {
                     cx,
                 )
             }))
+            .on_action(
+                cx.listener(|this, _: &OpenSettings, window, cx| this.open_settings(window, cx)),
+            )
             .on_action(cx.listener(|this, _: &Push, window, cx| {
                 let repos = this.all_repos(cx);
                 this.run_remote_command(
@@ -1687,35 +1737,4 @@ fn patch_file_stem(subject: &str) -> String {
     } else {
         stem
     }
-}
-
-/// Opens a window showing the project at `path`.
-pub fn open_window(path: &Path, cx: &mut App) -> Result<WindowHandle<Workspace>> {
-    let project = Project::open(path, cx)?;
-    let wanted = size(px(1440.), px(900.));
-    let window_size = match cx.primary_display() {
-        Some(display) => {
-            let screen = display.bounds().size;
-            size(
-                wanted.width.min(screen.width * 0.92),
-                wanted.height.min(screen.height * 0.9),
-            )
-        }
-        None => wanted,
-    };
-    let bounds = Bounds::centered(None, window_size, cx);
-    let window = cx.open_window(
-        WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(bounds)),
-            titlebar: Some(TitlebarOptions {
-                title: Some(SharedString::from(t().app_name)),
-                appears_transparent: true,
-                traffic_light_position: Some(point(px(14.), px(13.))),
-            }),
-            window_min_size: Some(size(px(720.), px(480.))),
-            ..Default::default()
-        },
-        |window, cx| cx.new(|cx| Workspace::new(project, window, cx)),
-    )?;
-    Ok(window)
 }

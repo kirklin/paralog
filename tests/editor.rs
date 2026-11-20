@@ -16,7 +16,10 @@ fn open<'a>(
     text: &str,
     cx: &'a mut TestAppContext,
 ) -> (Entity<CodeEditor>, Edits, &'a mut VisualTestContext) {
-    cx.update(paralog::init);
+    cx.update(|cx| {
+        ui::init(cx);
+        paralog::editor::bind_keys(cx);
+    });
     let text = text.to_owned();
     let (editor, cx) = cx
         .add_window_view(move |window, cx| CodeEditor::new(text, Some(Language::Rust), window, cx));

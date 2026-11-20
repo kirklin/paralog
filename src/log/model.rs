@@ -12,7 +12,10 @@ use crate::project::RepoState;
 /// Number of lane colors; matches the theme's lane palette.
 pub const LANE_COLORS: u16 = 8;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "kebab-case")]
 pub enum RefKind {
     /// HEAD when it points at a commit directly.
     Head,

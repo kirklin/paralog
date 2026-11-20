@@ -12,8 +12,10 @@ use ui::ActiveTheme;
 use crate::i18n::t;
 
 /// Which panel the left column shows.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum LeftTab {
+    #[default]
     /// The changes to commit.
     Commit,
     Stash,

@@ -26,6 +26,7 @@ use crate::i18n::{fill, t};
 use crate::path_tree::{self, PathRow};
 use crate::project::{Project, ProjectEvent};
 use crate::remote::RemoteCommand;
+use crate::settings::RECENT_MESSAGES;
 
 actions!(commit_panel, [CommitChanges, ShowDiff, RollbackChanges]);
 
@@ -39,7 +40,6 @@ pub fn bind_keys(cx: &mut App) {
 
 const ROW_HEIGHT: Pixels = px(24.);
 const INDENT: Pixels = px(14.);
-const RECENT_MESSAGES: usize = 20;
 
 /// The parts of the list of changes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -143,7 +143,10 @@ pub struct CommitPanel {
     author: Entity<TextInput>,
     sign_off: bool,
     run_hooks: bool,
+    /// The messages of earlier commits, most recent first.
     history: Vec<String>,
+    /// The message as last kept for the next time the project opens.
+    draft: String,
     error: Option<SharedString>,
     /// The commit running now and its message.
     pending: Option<PendingCommit>,
@@ -163,10 +166,13 @@ impl Focusable for CommitPanel {
 impl CommitPanel {
     pub fn new(project: Entity<Project>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let changes = project.read(cx).changes().clone();
+        let saved = crate::settings::project(cx, project.read(cx).root());
         let message = cx.new(|cx| {
-            TextInput::new(window, cx)
+            let mut input = TextInput::new(window, cx)
                 .multiline()
-                .with_placeholder(t().commit_message_placeholder)
+                .with_placeholder(t().commit_message_placeholder);
+            input.set_text(saved.draft.clone(), cx);
+            input
         });
         let author =
             cx.new(|cx| TextInput::new(window, cx).with_placeholder(t().author_placeholder));
@@ -191,6 +197,7 @@ impl CommitPanel {
                     this.error = None;
                     cx.notify();
                 }
+                this.keep_draft(cx);
             }),
         ];
         let mut collapsed = FxHashSet::default();
@@ -217,7 +224,8 @@ impl CommitPanel {
             author,
             sign_off: false,
             run_hooks: true,
-            history: Vec::new(),
+            history: saved.messages,
+            draft: saved.draft,
             error: None,
             pending: None,
             popup: None,
@@ -258,6 +266,17 @@ impl CommitPanel {
 
     pub fn history(&self) -> &[String] {
         &self.history
+    }
+
+    /// Keeps the message being written for the next time the project opens.
+    fn keep_draft(&mut self, cx: &mut Context<Self>) {
+        let text = self.message.read(cx).text().to_string();
+        if text == self.draft {
+            return;
+        }
+        self.draft = text.clone();
+        let root = self.project.read(cx).root().to_path_buf();
+        crate::settings::update_project_soon(cx, &root, move |state| state.draft = text);
     }
 
     fn rebuild(&mut self, cx: &mut Context<Self>) {
@@ -897,6 +916,9 @@ impl CommitPanel {
             self.history.retain(|previous| *previous != pending.message);
             self.history.insert(0, pending.message);
             self.history.truncate(RECENT_MESSAGES);
+            let messages = self.history.clone();
+            let root = self.project.read(cx).root().to_path_buf();
+            crate::settings::update_project(cx, &root, |state| state.messages = messages);
             self.message.update(cx, |input, cx| input.set_text("", cx));
             self.amend = false;
             self.message_before_amend = None;

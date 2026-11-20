@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use gpui::{AppContext as _, HeadlessAppContext, WindowHandle, point, px, size};
+use gpui::{AnyWindowHandle, AppContext as _, HeadlessAppContext, WindowHandle, point, px, size};
 use paralog::branches::dialogs::{BlockedDialog, NewBranchDialog};
 use paralog::branches::{BranchCommand, Mode, RefTarget};
 use paralog::changes::LeftTab;
@@ -19,7 +19,9 @@ use paralog::project::{Notice, Project, Report};
 use paralog::remote::RemoteCommand;
 use paralog::remote::dialogs::{CredentialsDialog, PullDialog, PullOption, UpdateProjectDialog};
 use paralog::remote::push::PushDialog;
+use paralog::settings::dialog::{Category, SettingsDialog};
 use paralog::stash::StashCommand;
+use paralog::welcome::{Page, Welcome};
 use paralog::workspace::{Tab, Workspace};
 use support::Fixture;
 use ui::ThemeMode;
@@ -52,24 +54,31 @@ struct Harness {
     cx: HeadlessAppContext,
     output: PathBuf,
     written: usize,
+    /// The folder of the settings the app keeps while the screenshots are taken.
+    _settings: tempfile::TempDir,
 }
 
 impl Harness {
+    /// Opens the project in `path` the way it looks the first time, in the language and
+    /// palette of `variant`.
     fn open(&mut self, path: &Path, variant: &Variant) -> WindowHandle<Workspace> {
         set_locale(variant.locale);
+        let mode = variant.mode;
+        let root = path.canonicalize().expect("the repository exists");
+        self.cx.update(|cx| {
+            paralog::settings::update(cx, |settings| {
+                settings.theme = mode;
+                settings.forget(&root);
+            })
+        });
         let project = self
             .cx
             .update(|cx| Project::open(path, cx))
             .expect("the repository opens");
-        let mode = variant.mode;
         let window = self
             .cx
             .open_window(size(px(1280.), px(760.)), |window, cx| {
-                cx.new(|cx| {
-                    let mut workspace = Workspace::new(project.clone(), window, cx);
-                    workspace.set_theme_mode(mode, window, cx);
-                    workspace
-                })
+                cx.new(|cx| Workspace::new(project.clone(), window, cx))
             })
             .expect("a headless window opens");
         self.settle(Duration::from_secs(60), |cx| {
@@ -95,7 +104,7 @@ impl Harness {
         }
     }
 
-    fn capture(&mut self, window: WindowHandle<Workspace>, name: &str) {
+    fn capture(&mut self, window: impl Into<AnyWindowHandle>, name: &str) {
         let image = self
             .cx
             .capture_screenshot(window.into())
@@ -106,11 +115,27 @@ impl Harness {
         self.written += 1;
     }
 
-    fn close(&mut self, window: WindowHandle<Workspace>) {
+    fn close(&mut self, window: impl Into<AnyWindowHandle>) {
         self.cx
             .update_window(window.into(), |_, window, _| window.remove_window())
             .expect("the window is still open");
         self.cx.run_until_parked();
+    }
+
+    /// Opens the welcome window in the language and palette of `variant`.
+    fn open_welcome(&mut self, variant: &Variant) -> WindowHandle<Welcome> {
+        set_locale(variant.locale);
+        let mode = variant.mode;
+        self.cx
+            .update(|cx| paralog::settings::update(cx, |settings| settings.theme = mode));
+        let window = self
+            .cx
+            .open_window(size(px(820.), px(560.)), |window, cx| {
+                cx.new(|cx| Welcome::new(window, cx))
+            })
+            .expect("a headless window opens");
+        self.cx.run_until_parked();
+        window
     }
 }
 
@@ -150,12 +175,15 @@ fn main() {
     let cx = HeadlessAppContext::with_platform(text_system, Arc::new(()), || {
         gpui_platform::current_headless_renderer()
     });
+    let settings = tempfile::tempdir().expect("a temporary folder can be created");
+    let settings_file = settings.path().join("settings.json");
     let mut harness = Harness {
         cx,
         output,
         written: 0,
+        _settings: settings,
     };
-    harness.cx.update(paralog::init);
+    harness.cx.update(|cx| paralog::init(cx, settings_file));
     support::hermetic_git();
 
     let fixture = Fixture::project();
@@ -568,6 +596,107 @@ fn main() {
             harness.cx.run_until_parked();
             harness.capture(window, "scratch");
             harness.capture(window, &format!("stash-dialog-{}", variant.suffix));
+            harness.close(window);
+        }
+    }
+
+    if wanted("welcome") {
+        let parent = tempfile::tempdir().expect("a temporary folder can be created");
+        let projects = support::named_projects(parent.path());
+        harness.cx.update(|cx| {
+            paralog::settings::update(cx, |settings| {
+                settings.projects.clear();
+                for (index, path) in projects.iter().enumerate().rev() {
+                    settings.opened(path, index as i64);
+                }
+            })
+        });
+        for variant in &VARIANTS {
+            let window = harness.open_welcome(variant);
+            harness.settle(Duration::from_secs(10), |cx| {
+                window.read(cx).is_ok_and(|welcome| {
+                    projects
+                        .iter()
+                        .filter(|path| path.exists())
+                        .all(|path| welcome.checkout(path).is_some())
+                })
+            });
+            harness.capture(window, "scratch");
+            harness.capture(window, &format!("welcome-{}", variant.suffix));
+            harness
+                .cx
+                .update(|cx| {
+                    window.update(cx, |welcome, window, cx| {
+                        welcome.open_menu(1, point(px(560.), px(170.)), window, cx)
+                    })
+                })
+                .expect("the window is open");
+            harness.cx.run_until_parked();
+            harness.capture(window, "scratch");
+            harness.capture(window, &format!("welcome-menu-{}", variant.suffix));
+            harness
+                .cx
+                .update(|cx| {
+                    window.update(cx, |welcome, window, cx| {
+                        welcome.show_page(Page::Customize, window, cx)
+                    })
+                })
+                .expect("the window is open");
+            harness.cx.run_until_parked();
+            harness.capture(window, "scratch");
+            harness.capture(window, &format!("welcome-customize-{}", variant.suffix));
+            harness.close(window);
+        }
+        harness
+            .cx
+            .update(|cx| paralog::settings::update(cx, |settings| settings.projects.clear()));
+        let window = harness.open_welcome(&VARIANTS[0]);
+        harness.capture(window, "scratch");
+        harness.capture(window, "welcome-empty-light");
+        harness.close(window);
+    }
+
+    if wanted("settings") {
+        for variant in &VARIANTS[..2] {
+            let fixture = Fixture::project();
+            let window = harness.open(fixture.path(), variant);
+            harness
+                .cx
+                .update(|cx| {
+                    window.update(cx, |workspace, window, cx| {
+                        workspace.open_settings(window, cx)
+                    })
+                })
+                .expect("the window is open");
+            harness.cx.run_until_parked();
+            harness.capture(window, "scratch");
+            harness.capture(window, &format!("settings-{}", variant.suffix));
+            harness
+                .cx
+                .update(|cx| {
+                    window.update(cx, |workspace, _, cx| {
+                        let dialog = workspace.modal_view::<SettingsDialog>().unwrap();
+                        dialog.update(cx, |dialog, cx| {
+                            dialog.select(Category::Git, cx);
+                            dialog.test_git(cx);
+                        });
+                    })
+                })
+                .expect("the window is open");
+            harness.settle(Duration::from_secs(10), |cx| {
+                window.read(cx).is_ok_and(|workspace| {
+                    workspace
+                        .modal_view::<SettingsDialog>()
+                        .is_some_and(|dialog| {
+                            !matches!(
+                                dialog.read(cx).check(),
+                                paralog::settings::dialog::GitCheck::Testing
+                            )
+                        })
+                })
+            });
+            harness.capture(window, "scratch");
+            harness.capture(window, &format!("settings-git-{}", variant.suffix));
             harness.close(window);
         }
     }
