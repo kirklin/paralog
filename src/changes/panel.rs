@@ -19,6 +19,7 @@ use super::model::{FileKey, Inclusion, LocalChanges, LocalChangesEvent};
 use crate::commands::Command;
 use crate::diff::{DiffRequest, Source};
 use crate::file_icon::icon_for;
+use crate::history::HistoryCommand;
 use crate::i18n::{fill, t};
 use crate::path_tree::{self, PathRow};
 use crate::project::{Project, ProjectEvent};
@@ -698,6 +699,23 @@ impl CommitPanel {
 
     /// Asks to compare entry `entry` with `HEAD`, the other changes a step away.
     pub fn open_diff(&mut self, entry: usize, cx: &mut Context<Self>) {
+        // A file in conflict opens where its sides are put together.
+        if let Some(Entry {
+            key,
+            change: Some(change),
+            ..
+        }) = self.entries.get(entry)
+            && change.kind == StatusKind::Conflicted
+        {
+            cx.emit(CommitPanelEvent::Command(
+                HistoryCommand::MergeFile {
+                    repo: key.repo,
+                    path: key.path.clone(),
+                }
+                .into(),
+            ));
+            return;
+        }
         let comparable: Vec<usize> = (0..self.entries.len())
             .filter(|index| self.entries[*index].group != Group::Ignored)
             .collect();

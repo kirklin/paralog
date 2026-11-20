@@ -116,6 +116,66 @@ pub fn syntax_color(highlight: Highlight, theme: &Theme) -> Hsla {
     }
 }
 
+/// A line as drawn, with its tabs expanded to spaces.
+pub struct Expanded {
+    pub display: String,
+    /// Where each byte of the line, and its end, lands in `display`; `None` without tabs.
+    map: Option<Vec<usize>>,
+}
+
+impl Expanded {
+    /// The place in `display` of byte `offset` of the line.
+    pub fn to_display(&self, offset: usize) -> usize {
+        match &self.map {
+            Some(map) => map[offset.min(map.len() - 1)],
+            None => offset.min(self.display.len()),
+        }
+    }
+
+    /// The byte of the line drawn at place `display`, or the one before when `display` falls
+    /// inside an expanded tab.
+    pub fn to_source(&self, display: usize) -> usize {
+        match &self.map {
+            Some(map) => map.iter().rposition(|place| *place <= display).unwrap_or(0),
+            None => display.min(self.display.len()),
+        }
+    }
+}
+
+/// Expands the tabs of `text` to the next multiple of four columns.
+pub fn expand_tabs(text: &str) -> Expanded {
+    if !text.contains('\t') {
+        return Expanded {
+            display: text.to_owned(),
+            map: None,
+        };
+    }
+    let mut display = String::with_capacity(text.len() + 8);
+    let mut map: Vec<usize> = Vec::with_capacity(text.len() + 1);
+    let mut column = 0usize;
+    for (offset, character) in text.char_indices() {
+        while map.len() < offset {
+            map.push(display.len());
+        }
+        map.push(display.len());
+        if character == '\t' {
+            let spaces = TAB_WIDTH - column % TAB_WIDTH;
+            display.extend(std::iter::repeat_n(' ', spaces));
+            column += spaces;
+        } else {
+            display.push(character);
+            column += 1;
+        }
+    }
+    while map.len() <= text.len() {
+        map.push(display.len());
+    }
+    Expanded {
+        display,
+        map: Some(map),
+    }
+}
+
 /// The text of a line as drawn, tabs expanded, with the runs that color it. `words` are the
 /// changed byte ranges of the line, painted with `word_background`.
 pub fn line_runs(
@@ -135,37 +195,22 @@ pub fn line_runs(
     } else {
         text
     };
-    // Where each byte of the line lands once tabs are expanded.
-    let has_tabs = text.contains('\t');
-    let mut display = String::with_capacity(text.len());
-    let mut map: Vec<usize> = Vec::new();
-    if has_tabs {
-        map.reserve(text.len() + 1);
-        let mut column = 0usize;
-        for (offset, character) in text.char_indices() {
-            while map.len() < offset {
-                map.push(display.len());
-            }
-            map.push(display.len());
-            if character == '\t' {
-                let spaces = TAB_WIDTH - column % TAB_WIDTH;
-                display.extend(std::iter::repeat_n(' ', spaces));
-                column += spaces;
-            } else {
-                display.push(character);
-                column += 1;
-            }
-        }
-        while map.len() <= text.len() {
-            map.push(display.len());
-        }
-    } else {
-        display.push_str(text);
-    }
-    let to_display = |offset: u32| -> usize {
-        let offset = (offset as usize).min(text.len());
-        if has_tabs { map[offset] } else { offset }
-    };
+    let expanded = expand_tabs(text);
+    let runs = styled_runs(&expanded, spans, words, font, theme, word_background);
+    (expanded.display.into(), runs)
+}
+
+/// The runs that color `expanded` by `spans`, with `words` on `word_background`.
+pub fn styled_runs(
+    expanded: &Expanded,
+    spans: &[Span],
+    words: &[Range<u32>],
+    font: &Font,
+    theme: &Theme,
+    word_background: Hsla,
+) -> Vec<TextRun> {
+    let display = &expanded.display;
+    let to_display = |offset: u32| expanded.to_display(offset as usize);
 
     let mut boundaries: Vec<usize> = vec![0, display.len()];
     for span in spans {
@@ -203,7 +248,7 @@ pub fn line_runs(
             strikethrough: None,
         });
     }
-    (display.into(), runs)
+    runs
 }
 
 fn words_of(diff: &TextDiff, hunk: u32, old_side: bool, line: u32) -> Vec<Range<u32>> {
@@ -493,7 +538,7 @@ pub fn hitboxes(
 }
 
 /// Draws an icon of the icon font centered in `area`.
-fn paint_icon(
+pub(crate) fn paint_icon(
     icon: ui::IconName,
     area: Bounds<Pixels>,
     font_size: Pixels,
@@ -823,7 +868,7 @@ fn paint_side_by_side(
 
 /// Fills the shape between a span of the divider's left edge and a span of its right edge,
 /// with curved top and bottom.
-fn band(
+pub(crate) fn band(
     divider: Bounds<Pixels>,
     left: (Pixels, Pixels),
     right: (Pixels, Pixels),

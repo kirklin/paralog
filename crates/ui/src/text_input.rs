@@ -835,11 +835,13 @@ impl TextInput {
     }
 }
 
-fn offset_to_utf16(text: &str, offset: usize) -> usize {
+/// The place of byte `offset` of `text` counted in UTF-16 units, as input methods count.
+pub fn offset_to_utf16(text: &str, offset: usize) -> usize {
     text[..offset].encode_utf16().count()
 }
 
-fn offset_from_utf16(text: &str, offset: usize) -> usize {
+/// The byte of `text` at UTF-16 place `offset`.
+pub fn offset_from_utf16(text: &str, offset: usize) -> usize {
     let mut utf16 = 0;
     for (index, character) in text.char_indices() {
         if utf16 >= offset {

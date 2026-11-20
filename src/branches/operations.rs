@@ -4,6 +4,7 @@ use vcs::command::{GitCommand, Output};
 
 use super::{BranchCommand, Mode, RefTarget};
 use crate::commands::Command;
+use crate::history::HistoryCommand;
 use crate::i18n::{fill, t};
 use crate::log::model::RefKind;
 use crate::project::{Notice, OperationContext, Report};
@@ -223,6 +224,11 @@ fn merge(context: &OperationContext, target: &RefTarget, mode: Mode) -> Result<R
                 return Ok(
                     Notice::error(fill(t().merge_conflicts, &[("name", &target.name)]))
                         .detail(t().resolve_then_commit)
+                        .action(
+                            t().resolve_conflicts,
+                            HistoryCommand::ResolveConflicts { repo },
+                        )
+                        .action(t().abort_operation, HistoryCommand::Abort { repo })
                         .into(),
                 );
             }
@@ -272,6 +278,12 @@ fn rebase_with(
             return Ok(Some(
                 Notice::error(fill(t().rebase_conflicts, &[("name", &target.name)]))
                     .detail(t().resolve_then_continue)
+                    .action(
+                        t().resolve_conflicts,
+                        HistoryCommand::ResolveConflicts { repo },
+                    )
+                    .action(t().continue_operation, HistoryCommand::Continue { repo })
+                    .action(t().abort_operation, HistoryCommand::Abort { repo })
                     .into(),
             ));
         }

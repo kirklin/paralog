@@ -54,6 +54,7 @@ sys-locale.workspace = true
 syntax.workspace = true
 trash.workspace = true
 ui.workspace = true
+unicode-segmentation.workspace = true
 vcs.workspace = true
 
 [dev-dependencies]

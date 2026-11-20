@@ -52,10 +52,14 @@ pub struct Stopped {
     pub operation: Operation,
     /// The repository's name, when the project has more than one.
     pub repo_name: Option<String>,
+    /// Files are still in conflict.
+    pub conflicts: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PopupAction {
+    /// Lists the conflicts of the stopped operation at this index.
+    Resolve(usize),
     /// Goes on with the stopped operation at this index.
     Continue(usize),
     Skip(usize),
@@ -78,6 +82,7 @@ impl PopupAction {
 
     fn icon(self) -> IconName {
         match self {
+            PopupAction::Resolve(_) => IconName::GitMerge,
             PopupAction::Continue(_) => IconName::Play,
             PopupAction::Skip(_) => IconName::SkipForward,
             PopupAction::Abort(_) => IconName::CircleX,
@@ -314,6 +319,7 @@ impl BranchPopup {
             }
         };
         match action {
+            PopupAction::Resolve(index) => named(index, &format!("{}...", t().resolve_conflicts)),
             PopupAction::Continue(index) => named(index, t().continue_named),
             PopupAction::Skip(index) => named(index, t().skip_commit),
             PopupAction::Abort(index) => named(index, t().abort_named),
@@ -329,6 +335,9 @@ impl BranchPopup {
     fn actions(&self) -> Vec<PopupAction> {
         let mut actions = Vec::new();
         for (index, stopped) in self.stopped.iter().enumerate() {
+            if stopped.conflicts {
+                actions.push(PopupAction::Resolve(index));
+            }
             if stopped.operation != Operation::Merge {
                 actions.push(PopupAction::Continue(index));
             }
@@ -436,6 +445,10 @@ impl BranchPopup {
         };
         self.highlighted = Some(row);
         match kind {
+            PopupRow::Action(PopupAction::Resolve(index)) => {
+                let repo = self.stopped[index].repo;
+                self.emit(HistoryCommand::ResolveConflicts { repo }, cx)
+            }
             PopupRow::Action(PopupAction::Continue(index)) => {
                 let repo = self.stopped[index].repo;
                 self.emit(HistoryCommand::Continue { repo }, cx)

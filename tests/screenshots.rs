@@ -13,6 +13,7 @@ use paralog::history::{HistoryCommand, RebaseAction};
 use paralog::i18n::{Locale, set_locale};
 use paralog::log::model::RefKind;
 use paralog::log::view::FilterKind;
+use paralog::merge::conflicts::ConflictsDialog;
 use paralog::project::{Notice, Project, Report};
 use paralog::remote::RemoteCommand;
 use paralog::remote::dialogs::{CredentialsDialog, PullDialog, PullOption, UpdateProjectDialog};
@@ -518,6 +519,67 @@ fn main() {
             harness.cx.run_until_parked();
             harness.capture(window, "scratch");
             harness.capture(window, &format!("console-{}", variant.suffix));
+            harness.close(window);
+        }
+    }
+
+    if wanted("merge") {
+        for variant in &VARIANTS[..2] {
+            let fixture = Fixture::stopped_merge();
+            let window = harness.open(fixture.path(), variant);
+            harness
+                .cx
+                .update(|cx| {
+                    window.update(cx, |workspace, window, cx| {
+                        workspace.run_history_command(
+                            HistoryCommand::ResolveConflicts { repo: 0 },
+                            window,
+                            cx,
+                        )
+                    })
+                })
+                .expect("the window is open");
+            harness.cx.run_until_parked();
+            harness.capture(window, "scratch");
+            harness.capture(window, &format!("conflicts-{}", variant.suffix));
+            dismiss::<ConflictsDialog>(&mut harness, window);
+
+            harness
+                .cx
+                .update(|cx| {
+                    window.update(cx, |workspace, window, cx| {
+                        workspace.run_history_command(
+                            HistoryCommand::MergeFile {
+                                repo: 0,
+                                path: "src/lib.rs".to_owned(),
+                            },
+                            window,
+                            cx,
+                        )
+                    })
+                })
+                .expect("the window is open");
+            harness.settle(Duration::from_secs(20), |cx| {
+                window.read(cx).is_ok_and(|workspace| {
+                    workspace
+                        .active_merge()
+                        .is_some_and(|merge| merge.read(cx).is_ready())
+                })
+            });
+            harness.capture(window, "scratch");
+            harness.capture(window, &format!("merge-{}", variant.suffix));
+            harness
+                .cx
+                .update(|cx| {
+                    window.update(cx, |workspace, _, cx| {
+                        let merge = workspace.active_merge().unwrap().clone();
+                        merge.update(cx, |merge, cx| merge.apply(0, true, cx));
+                    })
+                })
+                .expect("the window is open");
+            harness.cx.run_until_parked();
+            harness.capture(window, "scratch");
+            harness.capture(window, &format!("merge-applied-{}", variant.suffix));
             harness.close(window);
         }
     }

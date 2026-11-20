@@ -3,6 +3,7 @@ use vcs::ObjectId;
 use vcs::command::Output;
 
 use super::{PullSpec, PushSpec, PushTags, RemoteCommand};
+use crate::history::HistoryCommand;
 use crate::i18n::{fill, t};
 use crate::project::{Notice, OperationContext, RepoState, Report};
 
@@ -68,6 +69,21 @@ fn updated_notice(totals: (usize, usize)) -> Notice {
         Notice::new(fill(t().files_updated, &[("count", &files)]))
             .detail(fill(t().commit_count, &[("count", &commits)]))
     }
+}
+
+/// Adds the buttons that resolve the conflicts of `repo`, then go on with or give up the
+/// rebase or merge that stopped.
+fn with_next_steps(notice: Notice, repo: usize, rebase: bool) -> Notice {
+    let notice = notice.action(
+        t().resolve_conflicts,
+        HistoryCommand::ResolveConflicts { repo },
+    );
+    let notice = if rebase {
+        notice.action(t().continue_operation, HistoryCommand::Continue { repo })
+    } else {
+        notice
+    };
+    notice.action(t().abort_operation, HistoryCommand::Abort { repo })
 }
 
 /// The notice for local changes that came back from the stash with conflicts, if they did.
@@ -174,9 +190,8 @@ pub fn update_and_push(
                 } else {
                     t().merge_conflicts
                 };
-                return Ok(Notice::error(fill(pattern, &[("name", &upstream)]))
-                    .detail(next_step)
-                    .into());
+                let notice = Notice::error(fill(pattern, &[("name", &upstream)])).detail(next_step);
+                return Ok(with_next_steps(notice, spec.repo, rebase).into());
             }
             return Err(output.check(&command).expect_err("the update failed"));
         }
@@ -223,12 +238,12 @@ pub fn pull(context: &OperationContext, spec: &PullSpec) -> Result<Report> {
         let output = context.run(repo, &command)?;
         if !output.success() {
             if let Some(next_step) = in_progress(context, repo) {
-                return Ok(Notice::error(fill(
+                let notice = Notice::error(fill(
                     t().merge_conflicts,
                     &[("name", &format!("{}/{}", spec.remote, spec.branch))],
                 ))
-                .detail(next_step)
-                .into());
+                .detail(next_step);
+                return Ok(with_next_steps(notice, repo, spec.rebase).into());
             }
             return Err(output.check(&command).expect_err("the pull failed"));
         }
@@ -286,9 +301,8 @@ pub fn update_project(context: &OperationContext, repos: &[usize], rebase: bool)
                 } else {
                     t().merge_conflicts
                 };
-                return Ok(Notice::error(fill(pattern, &[("name", &upstream)]))
-                    .detail(next_step)
-                    .into());
+                let notice = Notice::error(fill(pattern, &[("name", &upstream)])).detail(next_step);
+                return Ok(with_next_steps(notice, repo, rebase).into());
             }
             return Err(output.check(&command).expect_err("the update failed"));
         }

@@ -35,6 +35,8 @@ use crate::i18n::{fill, t};
 use crate::log::LogView;
 use crate::log::model::RefKind;
 use crate::log::view::{CommitKey, LogViewEvent};
+use crate::merge::conflicts::{ConflictsDialog, ConflictsEvent, conflicted_files};
+use crate::merge::view::{MergeView, MergeViewEvent};
 use crate::project::{Notice, Project, ProjectEvent, Report};
 use crate::remote::RemoteCommand;
 use crate::remote::askpass;
@@ -87,6 +89,8 @@ pub enum PageView {
     Diff(Entity<DiffView>),
     /// The commits two branches don't share.
     Compare(Entity<CompareView>),
+    /// A conflicted file being merged.
+    Merge(Entity<MergeView>),
 }
 
 impl PageView {
@@ -94,6 +98,7 @@ impl PageView {
         match self {
             PageView::Diff(view) => view.focus_handle(cx),
             PageView::Compare(view) => view.focus_handle(cx),
+            PageView::Merge(view) => view.focus_handle(cx),
         }
     }
 
@@ -101,6 +106,7 @@ impl PageView {
         match self {
             PageView::Diff(view) => view.clone().into_any_element(),
             PageView::Compare(view) => view.clone().into_any_element(),
+            PageView::Merge(view) => view.clone().into_any_element(),
         }
     }
 }
@@ -337,6 +343,8 @@ impl Workspace {
                         repo,
                         operation,
                         repo_name: many.then(|| state.repo.name().to_owned()),
+                        conflicts: vcs::status::has_conflicts(&state.repo)
+                            .expect("the index can be read"),
                     })
                 })
                 .collect();
@@ -506,7 +514,7 @@ impl Workspace {
                         t().drop_pushed_title,
                         t().pushed_warning,
                         t().action_drop,
-                        move |cx| run_history_operation(&project, command, cx),
+                        move |_, cx| run_history_operation(&project, command, cx),
                         cx,
                     )
                 });
@@ -568,6 +576,28 @@ impl Workspace {
                 self.fill_commit_message(format!("{prefix} {subject}"), window, cx);
             }
             HistoryCommand::FillMessage(message) => self.fill_commit_message(message, window, cx),
+            HistoryCommand::ResolveConflicts { repo } => {
+                if conflicted_files(project.read(cx), repo, cx).is_empty() {
+                    self.show_notice(Notice::info(t().no_conflicts), window, cx);
+                    return;
+                }
+                let dialog = cx.new(|cx| ConflictsDialog::new(project, repo, cx));
+                let subscription = cx.subscribe_in(
+                    &dialog,
+                    window,
+                    |this, _, event: &ConflictsEvent, window, cx| {
+                        let ConflictsEvent::Command(command) = event;
+                        this.run_history_command(command.clone(), window, cx);
+                    },
+                );
+                self.popup = None;
+                self.modal = Some(
+                    Modal::open(dialog, |this: &mut Workspace| &mut this.modal, window, cx)
+                        .keep(subscription),
+                );
+                cx.notify();
+            }
+            HistoryCommand::MergeFile { repo, path } => self.open_merge(repo, path, window, cx),
             command => run_history_operation(&project, command, cx),
         }
     }
@@ -722,7 +752,7 @@ impl Workspace {
                         fill(t().delete_remote_title, &[("name", &target.name)]),
                         t().delete_remote_detail,
                         t().delete_ref,
-                        move |cx| {
+                        move |_, cx| {
                             project.update(cx, |project, cx| {
                                 project.run_operation(
                                     command.title(),
@@ -768,7 +798,7 @@ impl Workspace {
         match self.active_tab {
             Tab::Page(index) => match &self.pages.get(index)?.view {
                 PageView::Diff(view) => Some(view),
-                PageView::Compare(_) => None,
+                PageView::Compare(_) | PageView::Merge(_) => None,
             },
             Tab::Log | Tab::Console => None,
         }
@@ -779,10 +809,118 @@ impl Workspace {
         match self.active_tab {
             Tab::Page(index) => match &self.pages.get(index)?.view {
                 PageView::Compare(view) => Some(view),
-                PageView::Diff(_) => None,
+                PageView::Diff(_) | PageView::Merge(_) => None,
             },
             Tab::Log | Tab::Console => None,
         }
+    }
+
+    /// The merge shown in the active tab.
+    pub fn active_merge(&self) -> Option<&Entity<MergeView>> {
+        match self.active_tab {
+            Tab::Page(index) => match &self.pages.get(index)?.view {
+                PageView::Merge(view) => Some(view),
+                PageView::Diff(_) | PageView::Compare(_) => None,
+            },
+            Tab::Log | Tab::Console => None,
+        }
+    }
+
+    /// Opens conflicted file `path` of repository `repo` in a merge tab, or shows the one
+    /// already open.
+    pub fn open_merge(
+        &mut self,
+        repo: usize,
+        path: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let existing = self.pages.iter().position(|page| match &page.view {
+            PageView::Merge(view) => {
+                let view = view.read(cx);
+                view.repo() == repo && view.path() == path
+            }
+            PageView::Diff(_) | PageView::Compare(_) => false,
+        });
+        if let Some(position) = existing {
+            self.activate(Tab::Page(position), window, cx);
+            return;
+        }
+        let project = self.project.clone();
+        let name = path.rsplit('/').next().unwrap_or(&path).to_owned();
+        let view = cx.new(|cx| MergeView::new(project, repo, path, window, cx));
+        let subscription = cx.subscribe_in(
+            &view,
+            window,
+            |this, view, event: &MergeViewEvent, window, cx| match event {
+                MergeViewEvent::Save { text, unresolved } => {
+                    this.save_merge(view.clone(), text.clone(), *unresolved, window, cx)
+                }
+                MergeViewEvent::Cancel => this.close_merge(view, window, cx),
+            },
+        );
+        self.open_page(
+            PageView::Merge(view),
+            fill(t().merge_tab, &[("name", &name)]).into(),
+            IconName::GitMerge,
+            subscription,
+            window,
+            cx,
+        );
+    }
+
+    fn close_merge(
+        &mut self,
+        view: &Entity<MergeView>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let position = self
+            .pages
+            .iter()
+            .position(|page| matches!(&page.view, PageView::Merge(shown) if shown == view));
+        if let Some(position) = position {
+            self.close_page(position, window, cx);
+        }
+    }
+
+    /// Keeps `text` as the merged file of `view` and closes it, asking first when conflicts
+    /// are left.
+    fn save_merge(
+        &mut self,
+        view: Entity<MergeView>,
+        text: String,
+        unresolved: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (repo, path) = {
+            let view = view.read(cx);
+            (view.repo(), view.path().to_owned())
+        };
+        let command = HistoryCommand::SaveMerge { repo, path, text };
+        if unresolved == 0 {
+            run_history_operation(&self.project, command, cx);
+            self.close_merge(&view, window, cx);
+            return;
+        }
+        let project = self.project.clone();
+        let workspace = cx.entity().downgrade();
+        let dialog = cx.new(|cx| {
+            ConfirmDialog::new(
+                fill(t().unresolved_title, &[("count", &unresolved)]),
+                t().unresolved_detail,
+                t().save_anyway,
+                move |window, cx| {
+                    run_history_operation(&project, command, cx);
+                    workspace
+                        .update(cx, |this, cx| this.close_merge(&view, window, cx))
+                        .ok();
+                },
+                cx,
+            )
+        });
+        self.open_modal(dialog, window, cx);
     }
 
     /// Opens `view` in a tab of its own and shows it.
@@ -910,7 +1048,7 @@ impl Workspace {
                 .read(cx)
                 .request()
                 .is_some_and(|shown| *shown == request),
-            PageView::Compare(_) => false,
+            PageView::Compare(_) | PageView::Merge(_) => false,
         });
         if let Some(position) = existing {
             self.activate(Tab::Page(position), window, cx);

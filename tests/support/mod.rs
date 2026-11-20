@@ -211,6 +211,41 @@ impl Fixture {
     }
 }
 
+/// What `src/lib.rs` holds where [`Fixture::stopped_merge`]'s branches part.
+pub const MERGE_BASE: &str =
+    "fn first() {}\nfn second() {}\nfn third() {}\nfn fourth() {}\nfn fifth() {}\n";
+
+impl Fixture {
+    /// `main` merging `topic`, stopped where both changed `second` in `src/lib.rs` while
+    /// `topic` alone changed `fifth`, and where `main` changed `notes.txt` that `topic`
+    /// deleted.
+    pub fn stopped_merge() -> Self {
+        let fixture = Self::empty();
+        fixture.write("src/lib.rs", MERGE_BASE);
+        fixture.write("notes.txt", "remember the milk\n");
+        fixture.git(&["add", "-A"]);
+        fixture.git(&["commit", "-q", "-m", "feat: start the library"]);
+        fixture.git(&["switch", "-q", "-c", "topic"]);
+        fixture.write(
+            "src/lib.rs",
+            &MERGE_BASE
+                .replace("second()", "second_topic()")
+                .replace("fifth()", "fifth_topic()"),
+        );
+        fixture.git(&["rm", "-q", "notes.txt"]);
+        fixture.git(&["commit", "-q", "-am", "refactor: rename on topic"]);
+        fixture.git(&["switch", "-q", "main"]);
+        fixture.write(
+            "src/lib.rs",
+            &MERGE_BASE.replace("second()", "second_main()"),
+        );
+        fixture.write("notes.txt", "remember the milk and eggs\n");
+        fixture.git(&["commit", "-q", "-am", "refactor: rename on main"]);
+        fixture.git_stopping(&["merge", "topic"]);
+        fixture
+    }
+}
+
 /// A bare repository standing in for a server.
 pub struct Origin {
     pub dir: TempDir,
@@ -244,10 +279,10 @@ impl Fixture {
         self.dir.path()
     }
 
-    pub fn git(&self, args: &[&str]) -> String {
+    fn run_git(&self, args: &[&str]) -> std::process::Output {
         let (name, email) = AUTHORS[self.author.get()];
         let date = format!("{} +0800", self.clock.get());
-        let output = Command::new("git")
+        Command::new("git")
             .args(args)
             .current_dir(self.dir.path())
             .env("GIT_AUTHOR_NAME", name)
@@ -259,7 +294,11 @@ impl Fixture {
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("HOME", self.dir.path())
             .output()
-            .expect("git can be started");
+            .expect("git can be started")
+    }
+
+    pub fn git(&self, args: &[&str]) -> String {
+        let output = self.run_git(args);
         assert!(
             output.status.success(),
             "git {args:?} failed: {}",
@@ -269,6 +308,12 @@ impl Fixture {
             .unwrap()
             .trim_end()
             .to_owned()
+    }
+
+    /// Runs git where it is meant to stop with an error, such as a merge with conflicts.
+    pub fn git_stopping(&self, args: &[&str]) {
+        let output = self.run_git(args);
+        assert!(!output.status.success(), "git {args:?} was meant to stop");
     }
 
     pub fn write(&self, relative: &str, content: &str) {

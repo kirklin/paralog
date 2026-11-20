@@ -756,7 +756,7 @@ impl Render for BlockedDialog {
     }
 }
 
-type ConfirmAction = Box<dyn FnOnce(&mut App)>;
+type ConfirmAction = Box<dyn FnOnce(&mut Window, &mut App)>;
 
 /// Asks before something that can't be undone from here, such as deleting a remote branch.
 pub struct ConfirmDialog {
@@ -780,7 +780,7 @@ impl ConfirmDialog {
         title: impl Into<SharedString>,
         detail: impl Into<SharedString>,
         confirm_label: impl Into<SharedString>,
-        action: impl FnOnce(&mut App) + 'static,
+        action: impl FnOnce(&mut Window, &mut App) + 'static,
         cx: &mut Context<Self>,
     ) -> Self {
         Self {
@@ -792,11 +792,11 @@ impl ConfirmDialog {
         }
     }
 
-    pub fn confirm(&mut self, cx: &mut Context<Self>) {
-        if let Some(action) = self.action.take() {
-            action(cx);
-        }
+    pub fn confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         cx.emit(DismissEvent);
+        if let Some(action) = self.action.take() {
+            action(window, cx);
+        }
     }
 }
 
@@ -808,7 +808,7 @@ impl Render for ConfirmDialog {
             .key_context(context)
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(|_, _: &ui::Cancel, _, cx| cx.emit(DismissEvent)))
-            .on_action(cx.listener(|this, _: &ui::Confirm, _, cx| this.confirm(cx)))
+            .on_action(cx.listener(|this, _: &ui::Confirm, window, cx| this.confirm(window, cx)))
             .child(
                 ui::dialog_body().child(
                     div()
@@ -827,7 +827,7 @@ impl Render for ConfirmDialog {
                         Button::new("confirm-accept")
                             .danger()
                             .label(self.confirm_label.clone())
-                            .on_click(cx.listener(|this, _, _, cx| this.confirm(cx))),
+                            .on_click(cx.listener(|this, _, window, cx| this.confirm(window, cx))),
                     ),
             )
     }

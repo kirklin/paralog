@@ -534,7 +534,10 @@ fn a_cherry_pick_that_clashes_can_be_aborted(cx: &mut TestAppContext) {
         .read_with(cx, |workspace, _| workspace.branch_popup())
         .expect("the popup is open");
     let labels = popup.read_with(cx, |popup, _| popup.row_labels());
-    assert_eq!(&labels[..3], ["继续拣选", "跳过提交", "中止拣选"]);
+    assert_eq!(
+        &labels[..4],
+        ["解决冲突...", "继续拣选", "跳过提交", "中止拣选"]
+    );
     popup.update_in(cx, |popup, window, cx| popup.pick("中止拣选", window, cx));
     settle(&workspace, cx);
     assert_eq!(operation(&workspace, cx), None);

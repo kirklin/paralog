@@ -140,6 +140,22 @@ pub enum HistoryCommand {
     },
     /// Puts `message` into the commit panel.
     FillMessage(String),
+    /// Lists the files of `repo` in conflict, to take a side of or to merge.
+    ResolveConflicts { repo: usize },
+    /// Opens the merge window for conflicted file `path`.
+    MergeFile { repo: usize, path: String },
+    /// Takes our (or their) whole version of each of `paths`.
+    AcceptSide {
+        repo: usize,
+        paths: Vec<String>,
+        ours: bool,
+    },
+    /// Keeps `text` as the merged `path` and marks it resolved.
+    SaveMerge {
+        repo: usize,
+        path: String,
+        text: String,
+    },
     /// Goes on with the rebase, cherry-pick, revert or merge that stopped.
     Continue { repo: usize },
     /// Leaves out the commit the operation stopped at and goes on.
@@ -166,6 +182,12 @@ impl HistoryCommand {
             Self::Rebase { .. } => t().interactive_rebase.to_owned(),
             Self::CreatePatch { .. } => t().create_patch.to_owned(),
             Self::PrepareFixup { .. } | Self::FillMessage(_) => t().commit.to_owned(),
+            Self::ResolveConflicts { .. } | Self::AcceptSide { .. } => {
+                t().resolve_conflicts.to_owned()
+            }
+            Self::MergeFile { path, .. } | Self::SaveMerge { path, .. } => {
+                fill(t().merge_tab, &[("name", &path)])
+            }
             Self::Continue { .. } => t().continue_operation.to_owned(),
             Self::Skip { .. } => t().skip_commit.to_owned(),
             Self::Abort { .. } => t().abort_operation.to_owned(),

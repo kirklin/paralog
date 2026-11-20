@@ -40,6 +40,10 @@ fn stopped_notice(context: &OperationContext, repo: usize) -> Result<Option<Noti
     let mut notice = if conflicts {
         Notice::error(fill(t().operation_conflicts, &[("operation", &name)]))
             .detail(t().resolve_then_go_on)
+            .action(
+                t().resolve_conflicts,
+                HistoryCommand::ResolveConflicts { repo },
+            )
     } else {
         Notice::info(fill(t().operation_stopped, &[("operation", &name)]))
             .detail(t().change_then_go_on)
@@ -414,6 +418,12 @@ pub fn run(context: &OperationContext, command: HistoryCommand) -> Result<Report
             commits,
             path: Some(path),
         } => create_patch(context, *repo, commits, path),
+        HistoryCommand::AcceptSide { repo, paths, ours } => {
+            crate::merge::accept_side(context, *repo, paths, *ours)
+        }
+        HistoryCommand::SaveMerge { repo, path, text } => {
+            crate::merge::save(context, *repo, path, text)
+        }
         HistoryCommand::Continue { repo } => resume(context, *repo, "--continue"),
         HistoryCommand::Skip { repo } => resume(context, *repo, "--skip"),
         HistoryCommand::Abort { repo } => resume(context, *repo, "--abort"),
