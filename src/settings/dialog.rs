@@ -17,7 +17,8 @@ use ui::{
 };
 
 use super::{
-    CommitSettings, FileColors, FileHistorySettings, LogSettings, UpdateMethod, appearance,
+    CommitSettings, FileColors, FileHistorySettings, LogSettings, PushSettings, UpdateMethod,
+    appearance,
 };
 use crate::branches::dialogs::ConfirmDialog;
 use crate::i18n::{Locale, fill, t};
@@ -90,6 +91,7 @@ pub struct SettingsDialog {
     language: Option<Locale>,
     reopen_projects: bool,
     commit: CommitSettings,
+    push: PushSettings,
     log: LogSettings,
     file_history: FileHistorySettings,
     file_colors: FileColors,
@@ -106,6 +108,7 @@ pub struct SettingsDialog {
     /// Where `git` is found when no program is named, once it is looked up.
     detected: Option<Option<PathBuf>>,
     large_file_limit: Entity<TextInput>,
+    protected: Entity<TextInput>,
     update: Option<UpdateMethod>,
     check: GitCheck,
     problem: Option<SharedString>,
@@ -144,6 +147,10 @@ impl SettingsDialog {
         let large_file_limit = cx.new(|cx| {
             TextInput::new(window, cx).with_text(settings.commit.large_file_limit.to_string())
         });
+        let protected = cx.new(|cx| {
+            TextInput::new(window, cx)
+                .with_text(crate::protected::join(&crate::protected::patterns(&state)))
+        });
         let first_color = Theme::new(settings.look(window.appearance()))
             .status_color(FileStatus::Modified)
             .to_rgb();
@@ -166,6 +173,7 @@ impl SettingsDialog {
                 }
             }),
             cx.subscribe(&large_file_limit, forget_problem),
+            cx.subscribe(&protected, forget_problem),
             cx.subscribe_in(
                 &color_picker,
                 window,
@@ -203,6 +211,7 @@ impl SettingsDialog {
             language: settings.language,
             reopen_projects: settings.reopen_projects,
             commit: settings.commit,
+            push: settings.push,
             log: settings.log,
             file_history: settings.file_history,
             file_colors: settings.file_colors.clone(),
@@ -211,6 +220,7 @@ impl SettingsDialog {
             git,
             detected: None,
             large_file_limit,
+            protected,
             update: state.update,
             check: GitCheck::Untested,
             problem: None,
@@ -310,6 +320,10 @@ impl SettingsDialog {
             .filter(|limit| (1..=100_000).contains(limit))
     }
 
+    fn protected_patterns(&self, cx: &App) -> Vec<String> {
+        crate::protected::parse(self.protected.read(cx).text())
+    }
+
     /// The program each project uses after applying: every project's, and this project's
     /// own.
     fn chosen_programs(&self, cx: &App) -> (Option<PathBuf>, Option<PathBuf>) {
@@ -335,8 +349,10 @@ impl SettingsDialog {
             large_file_limit: self.size_limit(cx).unwrap_or(self.commit.large_file_limit),
             ..self.commit
         };
-        let project_changed =
-            self.project.is_some() && (self.update != state.update || project_git != state.git);
+        let project_changed = self.project.is_some()
+            && (self.update != state.update
+                || project_git != state.git
+                || self.protected_patterns(cx) != crate::protected::patterns(&state));
         self.theme != settings.theme
             || self.accent != settings.accent
             || self.code_theme != settings.code_theme
@@ -346,6 +362,7 @@ impl SettingsDialog {
             || global != settings.git
             || commit != settings.commit
             || self.size_limit(cx).is_none()
+            || self.push != settings.push
             || self.log != settings.log
             || self.file_history != settings.file_history
             || self.file_colors != settings.file_colors
@@ -381,6 +398,14 @@ impl SettingsDialog {
         let Some(limit) = self.size_limit(cx) else {
             return self.refuse(Category::Git, t().invalid_size_limit.to_owned(), cx);
         };
+        let patterns = self.protected_patterns(cx);
+        if let Some((pattern, error)) = crate::protected::invalid(&patterns) {
+            let problem = fill(
+                t().invalid_pattern,
+                &[("pattern", &pattern), ("error", &error)],
+            );
+            return self.refuse(Category::Git, problem, cx);
+        }
         self.commit.large_file_limit = limit;
         let language_changed = super::get(cx).language != self.language;
         let (global, project_git) = self.chosen_programs(cx);
@@ -389,7 +414,7 @@ impl SettingsDialog {
             (self.accent, self.code_theme, self.code_font_size);
         let language = self.language;
         let reopen = self.reopen_projects;
-        let commit = self.commit;
+        let (commit, push) = (self.commit, self.push);
         let (log, file_history) = (self.log, self.file_history);
         let file_colors = self.file_colors.clone();
         let program = global.clone();
@@ -402,6 +427,7 @@ impl SettingsDialog {
             settings.reopen_projects = reopen;
             settings.git = program;
             settings.commit = commit;
+            settings.push = push;
             settings.log = log;
             settings.file_history = file_history;
             settings.file_colors = file_colors;
@@ -411,9 +437,15 @@ impl SettingsDialog {
         if let Some(root) = self.project.clone() {
             let update = self.update;
             let own = project_git.clone();
+            let defaults = crate::protected::DEFAULT_PROTECTED
+                .iter()
+                .map(|name| (*name).to_owned())
+                .collect::<Vec<_>>();
+            let protected = (patterns != defaults).then_some(patterns);
             super::update_project(cx, &root, move |state| {
                 state.update = update;
                 state.git = own;
+                state.protected_branches = protected;
             });
             vcs::command::set_project_program(&root, project_git);
         }

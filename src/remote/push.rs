@@ -89,21 +89,22 @@ impl Focusable for PushDialog {
     }
 }
 
-/// What repository `repo`, read as `state`, would push from `branch`, the current branch
-/// when absent, up to commit `up_to` when given.
-fn plan(
-    state: &RepoState,
-    data: &LogData,
-    repo: usize,
-    branch: Option<&str>,
-    up_to: Option<ObjectId>,
-    window: &mut Window,
-    cx: &mut App,
-) -> Option<PushPlan> {
+/// Where a branch goes when pushed as it is: the remote of its upstream, else `origin`, else
+/// the first remote, and the upstream's name there, else its own.
+pub struct DefaultPush {
+    pub source: String,
+    pub remote: Option<String>,
+    pub target: String,
+    pub has_upstream: bool,
+}
+
+/// Where branch `branch` of the repository `state` describes goes when pushed as it is; the
+/// current branch when absent. `None` when no branch is checked out.
+pub fn default_push(state: &RepoState, branch: Option<&str>) -> Option<DefaultPush> {
     let refs = &state.refs;
     let source = branch.or(refs.head.branch())?.to_owned();
-    let local = refs.branch(&source);
-    let upstream = local
+    let upstream = refs
+        .branch(&source)
         .and_then(|branch| branch.upstream.as_deref())
         .and_then(|upstream| refs.remote_branch(upstream));
     let remote = upstream
@@ -115,35 +116,81 @@ fn plan(
                 .map(|remote| remote.name.clone())
         })
         .or_else(|| refs.remotes.first().map(|remote| remote.name.clone()));
-    let target_name = upstream
-        .map(|branch| branch.name.clone())
-        .unwrap_or_else(|| source.clone());
+    Some(DefaultPush {
+        target: upstream
+            .map(|branch| branch.name.clone())
+            .unwrap_or_else(|| source.clone()),
+        has_upstream: upstream.is_some(),
+        remote,
+        source,
+    })
+}
+
+/// The commits of `data` that pushing `source` of repository `repo` up to `up_to` sends to
+/// `remote`, newest first: what the upstream, or anything on that remote, lacks.
+pub fn commits_to_push(
+    state: &RepoState,
+    data: &LogData,
+    repo: usize,
+    source: &str,
+    remote: &str,
+    up_to: Option<ObjectId>,
+) -> Vec<u32> {
+    let refs = &state.refs;
+    let Some(local) = refs.branch(source) else {
+        return Vec::new();
+    };
+    let upstream = local
+        .upstream
+        .as_deref()
+        .and_then(|upstream| refs.remote_branch(upstream));
+    let Some(tip) = data.node_of(repo, &up_to.unwrap_or(local.target)) else {
+        return Vec::new();
+    };
+    let known: Vec<u32> = match upstream {
+        Some(upstream) => data.node_of(repo, &upstream.target).into_iter().collect(),
+        None => refs
+            .remote_branches
+            .iter()
+            .filter(|branch| branch.remote == remote)
+            .filter_map(|branch| data.node_of(repo, &branch.target))
+            .collect(),
+    };
+    let ahead = data.dag.reachable(&[tip]);
+    let behind = data.dag.reachable(&known);
+    let mut commits: Vec<u32> = (0..data.dag.len() as u32)
+        .filter(|node| ahead[*node as usize] && !behind[*node as usize])
+        .collect();
+    commits.sort_by_key(|node| Reverse(data.dag.time(*node)));
+    commits
+}
+
+/// What repository `repo`, read as `state`, would push from `branch`, the current branch
+/// when absent, up to commit `up_to` when given.
+fn plan(
+    state: &RepoState,
+    data: &LogData,
+    repo: usize,
+    branch: Option<&str>,
+    up_to: Option<ObjectId>,
+    window: &mut Window,
+    cx: &mut App,
+) -> Option<PushPlan> {
+    let DefaultPush {
+        source,
+        remote,
+        target: target_name,
+        has_upstream,
+    } = default_push(state, branch)?;
+    let local = state.refs.branch(&source);
     let target = cx.new(|cx| TextInput::new(window, cx).with_text(target_name));
     let mut problem = None;
     let mut commits = Vec::new();
     match (&remote, local) {
         (None, _) => problem = Some(t().no_remote.into()),
         (_, None) => problem = Some(t().detached_head.into()),
-        (Some(remote), Some(local)) => {
-            let tip = data.node_of(repo, &up_to.unwrap_or(local.target));
-            // What the remote already has: the upstream, or anything on that remote.
-            let known: Vec<u32> = match upstream {
-                Some(upstream) => data.node_of(repo, &upstream.target).into_iter().collect(),
-                None => refs
-                    .remote_branches
-                    .iter()
-                    .filter(|branch| branch.remote == *remote)
-                    .filter_map(|branch| data.node_of(repo, &branch.target))
-                    .collect(),
-            };
-            if let Some(tip) = tip {
-                let ahead = data.dag.reachable(&[tip]);
-                let behind = data.dag.reachable(&known);
-                commits = (0..data.dag.len() as u32)
-                    .filter(|node| ahead[*node as usize] && !behind[*node as usize])
-                    .collect();
-                commits.sort_by_key(|node| Reverse(data.dag.time(*node)));
-            }
+        (Some(remote), Some(_)) => {
+            commits = commits_to_push(state, data, repo, &source, remote, up_to);
         }
     }
     Some(PushPlan {
@@ -153,7 +200,7 @@ fn plan(
         up_to,
         remote: remote.unwrap_or_default(),
         target,
-        has_upstream: upstream.is_some(),
+        has_upstream,
         commits,
         problem,
     })
@@ -294,6 +341,25 @@ impl PushDialog {
         }
     }
 
+    /// The first target that is a protected branch, as `origin/main`, which can't be force
+    /// pushed to.
+    pub fn protected_target(&self, cx: &App) -> Option<String> {
+        let project = self.project.read(cx);
+        let protected =
+            crate::protected::ProtectedBranches::of(&crate::settings::project(cx, project.root()));
+        self.plans
+            .iter()
+            .filter(|plan| plan.problem.is_none())
+            .map(|plan| {
+                (
+                    plan.remote.clone(),
+                    plan.target.read(cx).text().trim().to_owned(),
+                )
+            })
+            .find(|(_, target)| protected.matches(target))
+            .map(|(remote, target)| format!("{remote}/{target}"))
+    }
+
     /// Whether some repository has something to push and a branch to push it to.
     pub fn can_push(&self, cx: &App) -> bool {
         let project = self.project.read(cx);
@@ -305,7 +371,7 @@ impl PushDialog {
     }
 
     pub fn push(&mut self, force: bool, cx: &mut Context<Self>) {
-        if !self.can_push(cx) {
+        if !self.can_push(cx) || (force && self.protected_target(cx).is_some()) {
             return;
         }
         let tags = if self.tags {
@@ -535,6 +601,7 @@ impl Render for PushDialog {
         let mut list_context = KeyContext::default();
         list_context.add("List");
         let can_push = self.can_push(cx);
+        let protected_target = self.protected_target(cx);
         let scroll_handle = self.scroll.0.borrow().base_handle.clone();
         let scrollbar = ui::vertical_scrollbar("push-scrollbar", &scroll_handle, window, cx);
         ui::dialog_panel(t().push_title, px(820.), cx)
@@ -628,7 +695,13 @@ impl Render for PushDialog {
                     .child(
                         Button::new("push-force")
                             .label(t().force_push)
-                            .disabled(!can_push)
+                            .disabled(!can_push || protected_target.is_some())
+                            .when_some(protected_target, |button, target| {
+                                button.tooltip(crate::i18n::fill(
+                                    t().force_push_protected,
+                                    &[("target", &target)],
+                                ))
+                            })
                             .on_click(cx.listener(|this, _, _, cx| this.push(true, cx))),
                     )
                     .child(

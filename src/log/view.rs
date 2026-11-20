@@ -593,6 +593,16 @@ impl LogView {
         let head = selection
             .repo
             .and_then(|repo| data.repos[repo].refs.head.target());
+        let protected = crate::protected::ProtectedBranches::of(&crate::settings::project(
+            cx,
+            self.project.read(cx).root(),
+        ));
+        let publication = crate::history::menu::Publication::of(
+            &selection,
+            &data,
+            &protected,
+            crate::settings::get(cx).commit.cherry_pick_suffix,
+        );
         let view = cx.entity().downgrade();
         let emit_view = view.clone();
         let emit: CommandHandler = Rc::new(move |command, _, cx| {
@@ -612,7 +622,7 @@ impl LogView {
             }),
         };
         let menu = Menu::build(window, cx, |menu| {
-            commit_menu(menu, &selection, head, emit, actions)
+            commit_menu(menu, &selection, head, publication, emit, actions)
         });
         self.popup = Some(Popup::at(
             menu,

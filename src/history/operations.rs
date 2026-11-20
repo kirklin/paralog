@@ -107,8 +107,12 @@ pub fn cherry_pick(
     context: &OperationContext,
     repo: usize,
     commits: &[ObjectId],
+    note_source: bool,
 ) -> Result<Report> {
     let mut args = vec!["cherry-pick".to_owned()];
+    if note_source {
+        args.push("-x".to_owned());
+    }
     args.extend(commits.iter().map(ToString::to_string));
     if let Some(notice) = run_stoppable(context, repo, context.command(repo, &args))? {
         return Ok(notice.into());
@@ -389,7 +393,11 @@ fn resume(context: &OperationContext, repo: usize, how: &str) -> Result<Report> 
 /// Runs a command that needs no more input. Runs off the main thread.
 pub fn run(context: &OperationContext, command: HistoryCommand) -> Result<Report> {
     match &command {
-        HistoryCommand::CherryPick { repo, commits } => cherry_pick(context, *repo, commits),
+        HistoryCommand::CherryPick {
+            repo,
+            commits,
+            note_source,
+        } => cherry_pick(context, *repo, commits, *note_source),
         HistoryCommand::Revert { repo, commits } => revert(context, *repo, commits),
         HistoryCommand::Reset {
             repo,

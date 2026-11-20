@@ -467,6 +467,13 @@ impl BranchesPanel {
                 .update(cx, |_, cx| cx.emit(BranchesEvent::Command(command)))
                 .ok();
         });
+        let protected = crate::branches::menu::is_protected_remote(
+            &target,
+            &crate::protected::ProtectedBranches::of(&crate::settings::project(
+                cx,
+                self.project.read(cx).root(),
+            )),
+        );
         let menu = Menu::build(window, cx, |menu| {
             ref_menu(
                 menu,
@@ -475,6 +482,7 @@ impl BranchesPanel {
                     current: current.as_deref(),
                     has_upstream: item.has_upstream,
                     favorite: item.favorite,
+                    protected,
                 },
                 emit,
             )

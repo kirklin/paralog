@@ -17,6 +17,7 @@ pub mod menus;
 pub mod merge;
 pub mod path_tree;
 pub mod project;
+pub mod protected;
 pub mod remote;
 pub mod revision;
 pub mod settings;

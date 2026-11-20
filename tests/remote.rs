@@ -4,6 +4,7 @@ use gpui::{Entity, TestAppContext, VisualTestContext};
 use paralog::remote::RemoteCommand;
 use paralog::remote::dialogs::{PullDialog, PullOption, PushRejectedDialog, UpdateProjectDialog};
 use paralog::remote::push::PushDialog;
+use paralog::settings::UpdateMethod;
 use paralog::workspace::Workspace;
 use support::{Fixture, Origin, click, open_changes, open_workspace, settle, toast_titles, wait};
 
@@ -201,6 +202,128 @@ fn a_rejected_push_rebases_onto_the_remote_and_pushes_again(cx: &mut TestAppCont
 #[gpui::test]
 fn a_rejected_push_merges_the_remote_and_pushes_again(cx: &mut TestAppContext) {
     rejected_push_comes_in_and_goes_out(false, cx);
+}
+
+/// Reads the refs and history again, after commits made outside the app.
+fn reload(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) {
+    workspace.update(cx, |workspace, cx| {
+        workspace.project().update(cx, |project, cx| {
+            project.reload(cx);
+            project.refresh_changes(cx);
+        })
+    });
+    settle(workspace, cx);
+}
+
+fn push_now(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) {
+    click("button-push", cx);
+    push_dialog(workspace, cx);
+    click("button-push-confirm", cx);
+    settle(workspace, cx);
+}
+
+#[gpui::test]
+fn a_remembered_update_takes_rejected_pushes_in_by_itself(cx: &mut TestAppContext) {
+    let (fixture, origin) = Fixture::with_origin();
+    teammate_pushes(&origin, "docs/guide.md", "# Guide", "docs: add the guide");
+    fixture.commit("src/main.rs", "// version", "feat: print the version");
+    let (workspace, cx) = open_workspace(&fixture, cx);
+
+    push_now(&workspace, cx);
+    assert!(modal::<PushRejectedDialog>(&workspace, cx).is_some());
+    assert!(
+        cx.debug_bounds("button-rejected-force").is_none(),
+        "main is protected"
+    );
+    click("checkbox-rejected-remember", cx);
+    click("button-rejected-rebase", cx);
+    settle(&workspace, cx);
+    assert_eq!(
+        origin.resolve("refs/heads/main"),
+        Some(fixture.git(&["rev-parse", "HEAD"]))
+    );
+    let root = fixture.path().canonicalize().unwrap();
+    assert!(cx.update(|_, cx| paralog::settings::get(cx).push.update_when_rejected));
+    assert_eq!(
+        cx.update(|_, cx| paralog::settings::project(cx, &root).update),
+        Some(UpdateMethod::Rebase)
+    );
+
+    teammate_pushes(&origin, "docs/faq.md", "# FAQ", "docs: add the questions");
+    fixture.commit("src/main.rs", "// exit", "fix: keep the exit code");
+    reload(&workspace, cx);
+    push_now(&workspace, cx);
+    assert!(modal::<PushRejectedDialog>(&workspace, cx).is_none());
+    assert_eq!(
+        origin.resolve("refs/heads/main"),
+        Some(fixture.git(&["rev-parse", "HEAD"]))
+    );
+    assert_eq!(
+        fixture.git(&["rev-list", "--count", "--merges", "HEAD"]),
+        "0",
+        "rebased onto the remote's commits"
+    );
+}
+
+#[gpui::test]
+fn a_rejected_push_of_an_unprotected_branch_can_go_over_the_remote(cx: &mut TestAppContext) {
+    let (fixture, origin) = Fixture::with_origin();
+    fixture.git(&["switch", "-q", "-c", "feature"]);
+    fixture.git(&["push", "-q", "-u", "origin", "feature"]);
+    let teammate = Fixture::clone_of(&origin);
+    teammate.git(&["switch", "-q", "feature"]);
+    teammate.commit("docs/guide.md", "# Guide", "docs: add the guide");
+    teammate.git(&["push", "-q", "origin", "feature"]);
+    // Fetched, the remote branch is known, as a push over it expects.
+    fixture.git(&["fetch", "-q", "origin"]);
+    let ours = fixture.commit("src/main.rs", "// ours", "feat: do it our way");
+    let (workspace, cx) = open_workspace(&fixture, cx);
+
+    push_now(&workspace, cx);
+    assert!(modal::<PushRejectedDialog>(&workspace, cx).is_some());
+    click("button-rejected-force", cx);
+    settle(&workspace, cx);
+    assert_eq!(origin.resolve("refs/heads/feature"), Some(ours));
+}
+
+#[gpui::test]
+fn commit_and_push_skips_the_dialog_unless_the_settings_ask_for_it(cx: &mut TestAppContext) {
+    let (fixture, origin) = Fixture::with_origin();
+    fixture.write("src/main.rs", "fn main() {\n    println!(\"hello\");\n}\n");
+    let (workspace, cx) = open_changes(&fixture, cx);
+    let commit_and_push = |message: &str, cx: &mut VisualTestContext| {
+        workspace.update(cx, |workspace, cx| {
+            let input = workspace.commit_panel().read(cx).message().clone();
+            input.update(cx, |input, cx| input.set_text(message.to_owned(), cx));
+        });
+        click("button-commit-and-push", cx);
+        settle(&workspace, cx);
+    };
+
+    cx.update(|_, cx| {
+        paralog::settings::update(cx, |settings| settings.push.dialog_after_commit = false)
+    });
+    commit_and_push("feat: say hello", cx);
+    wait(cx, |_| {
+        origin.resolve("refs/heads/main") == Some(fixture.git(&["rev-parse", "HEAD"]))
+    });
+    assert!(modal::<PushDialog>(&workspace, cx).is_none());
+
+    // Shown for protected branches alone, the dialog shows for `main`.
+    cx.update(|_, cx| {
+        paralog::settings::update(cx, |settings| {
+            settings.push.dialog_after_commit = true;
+            settings.push.dialog_only_protected = true;
+        })
+    });
+    fixture.write("src/main.rs", "fn main() {\n    println!(\"bye\");\n}\n");
+    reload(&workspace, cx);
+    commit_and_push("feat: say bye", cx);
+    let dialog = push_dialog(&workspace, cx);
+    assert_eq!(
+        plans(&workspace, &dialog, cx),
+        [("main".to_owned(), "origin/main".to_owned(), 1, false)]
+    );
 }
 
 #[gpui::test]

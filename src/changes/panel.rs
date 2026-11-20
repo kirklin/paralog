@@ -1809,12 +1809,7 @@ impl CommitPanel {
             self.message_before_amend = None;
             if let Some(repos) = pending.push {
                 cx.emit(CommitPanelEvent::Command(
-                    RemoteCommand::Push {
-                        repos,
-                        branch: None,
-                        up_to: None,
-                    }
-                    .into(),
+                    RemoteCommand::PushAfterCommit { repos }.into(),
                 ));
             }
         }

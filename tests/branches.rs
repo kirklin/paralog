@@ -1,7 +1,9 @@
 mod support;
 
 use gpui::{Entity, TestAppContext, VisualTestContext};
-use paralog::branches::dialogs::{BlockedDialog, NewBranchDialog, NewTagDialog, RenameDialog};
+use paralog::branches::dialogs::{
+    BlockedDialog, ConfirmDialog, NewBranchDialog, NewTagDialog, RenameDialog,
+};
 use paralog::branches::{BranchCommand, Mode, RefTarget};
 use paralog::log::model::RefKind;
 use paralog::workspace::Workspace;
@@ -299,6 +301,87 @@ fn the_branch_popup_filters_and_runs_what_is_picked(cx: &mut TestAppContext) {
             .read_with(cx, |workspace, _| workspace.branch_popup())
             .is_none()
     );
+}
+
+#[gpui::test]
+fn rebasing_commits_a_protected_branch_has_asks_first(cx: &mut TestAppContext) {
+    let (fixture, _origin) = Fixture::with_origin();
+    fixture.git(&["switch", "-q", "-c", "other", "HEAD~1"]);
+    fixture.commit(
+        "src/helper.rs",
+        "pub fn help() {}",
+        "feat(other): add a helper",
+    );
+    fixture.git(&["switch", "-q", "main"]);
+    let head = fixture.git(&["rev-parse", "HEAD"]);
+    let (workspace, cx) = open_workspace(&fixture, cx);
+
+    let rebase = |cx: &mut VisualTestContext| {
+        run(
+            &workspace,
+            BranchCommand::Rebase {
+                target: local("other"),
+                mode: Mode::Plain,
+            },
+            cx,
+        )
+    };
+    rebase(cx);
+    let question = workspace
+        .read_with(cx, |workspace, _| workspace.modal_view::<ConfirmDialog>())
+        .expect("rebasing pushed commits asks first");
+    assert_eq!(
+        question.read_with(cx, |dialog, _| dialog.title().to_string()),
+        "变基已发布的提交"
+    );
+    click("button-confirm-cancel", cx);
+    assert_eq!(fixture.git(&["rev-parse", "HEAD"]), head);
+
+    rebase(cx);
+    click("button-confirm-accept", cx);
+    settle(&workspace, cx);
+    assert_eq!(
+        fixture.git(&["rev-parse", "HEAD~1"]),
+        fixture.git(&["rev-parse", "other"]),
+        "main goes on from other"
+    );
+}
+
+#[gpui::test]
+fn protected_remote_branches_are_not_deleted_from_the_popup(cx: &mut TestAppContext) {
+    let fixture = Fixture::project();
+    let (workspace, cx) = open_workspace(&fixture, cx);
+    click("branch-widget", cx);
+    let popup = workspace
+        .read_with(cx, |workspace, _| workspace.branch_popup())
+        .expect("the popup is open");
+    let delete_entry = |name: &str, cx: &mut VisualTestContext| {
+        popup.update_in(cx, |popup, window, cx| popup.pick(name, window, cx));
+        cx.run_until_parked();
+        let menu = popup
+            .read_with(cx, |popup, _| popup.submenu().cloned())
+            .expect("the branch's menu is open");
+        menu.read_with(cx, |menu, _| {
+            let enabled = menu
+                .entries()
+                .into_iter()
+                .find(|(label, _)| label.as_ref() == "删除")
+                .expect("the menu deletes")
+                .1;
+            (
+                enabled,
+                menu.reason("删除").map(|reason| reason.to_string()),
+            )
+        })
+    };
+    assert_eq!(
+        delete_entry("origin/main", cx),
+        (
+            false,
+            Some("origin/main 是受保护的分支，不能在这里删除".to_owned())
+        )
+    );
+    assert_eq!(delete_entry("origin/feat/login", cx), (true, None));
 }
 
 #[gpui::test]

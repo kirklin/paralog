@@ -7,6 +7,7 @@ use super::{BranchCommand, Mode, RefTarget};
 use crate::commands::Command;
 use crate::i18n::{fill, t};
 use crate::log::model::RefKind;
+use crate::protected::ProtectedBranches;
 use crate::remote::RemoteCommand;
 use crate::worktrees::WorktreeCommand;
 
@@ -20,6 +21,17 @@ pub struct RefMenu<'a> {
     pub current: Option<&'a str>,
     pub has_upstream: bool,
     pub favorite: bool,
+    /// The target is a protected remote branch, which isn't deleted from here.
+    pub protected: bool,
+}
+
+/// Whether `target` is a remote branch `protected` covers, its remote left out of the name.
+pub fn is_protected_remote(target: &RefTarget, protected: &ProtectedBranches) -> bool {
+    target.kind == RefKind::Remote
+        && target
+            .name
+            .split_once('/')
+            .is_some_and(|(_, name)| protected.matches(name))
 }
 
 /// Adds the commands for a branch or tag to `menu`, each running through `emit`.
@@ -157,11 +169,13 @@ pub fn ref_menu(menu: MenuBuilder, info: RefMenu, emit: CommandHandler) -> MenuB
         );
     }
     if !is_current {
-        menu = menu.entry_with(
+        let protected = (info.protected && target.kind == RefKind::Remote)
+            .then(|| fill(t().protected_not_deleted, &[("name", &name)]).into());
+        menu = menu.entry_unless(
             t().delete_ref,
             Some(IconName::Trash2),
             None,
-            false,
+            protected,
             run(BranchCommand::Delete(target.clone())),
         );
     }

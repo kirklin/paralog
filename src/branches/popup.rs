@@ -11,7 +11,7 @@ use ui::{ActiveTheme, Icon, IconName, InputField, Menu, TextInput, TextInputEven
 
 use vcs::refs::Operation;
 
-use super::menu::{CommandHandler, RefMenu, ref_menu};
+use super::menu::{CommandHandler, RefMenu, is_protected_remote, ref_menu};
 use super::{BranchCommand, Mode, RefTarget};
 use crate::commands::Command;
 use crate::history::HistoryCommand;
@@ -19,6 +19,7 @@ use crate::history::operations::operation_name;
 use crate::i18n::{fill, t};
 use crate::log::model::RefKind;
 use crate::project::Project;
+use crate::protected::ProtectedBranches;
 use crate::remote::RemoteCommand;
 
 const ROW_HEIGHT: Pixels = px(26.);
@@ -43,6 +44,8 @@ pub struct PopupEntry {
     pub ahead: u32,
     pub behind: u32,
     pub has_upstream: bool,
+    /// A remote branch the project protects.
+    pub protected: bool,
 }
 
 /// An operation that stopped halfway in one of the repositories.
@@ -110,10 +113,12 @@ pub enum BranchPopupEvent {
     Command(Command),
 }
 
-/// Every branch and tag of the project, for the popup.
+/// Every branch and tag of the project, for the popup; `protected` are the branches it
+/// protects.
 pub fn collect_entries(
     project: &Project,
     tracking: &FxHashMap<(usize, String), (u32, u32)>,
+    protected: &ProtectedBranches,
 ) -> Vec<PopupEntry> {
     let mut entries: Vec<PopupEntry> = Vec::new();
     let mut add = |section: Section,
@@ -133,15 +138,19 @@ pub fn collect_entries(
                 entry.behind += counts.1;
                 entry.has_upstream |= has_upstream;
             }
-            None => entries.push(PopupEntry {
-                section,
-                target: RefTarget::new(kind, name, vec![repo]),
-                current,
-                favorite: project.is_favorite(kind, name),
-                ahead: counts.0,
-                behind: counts.1,
-                has_upstream,
-            }),
+            None => {
+                let target = RefTarget::new(kind, name, vec![repo]);
+                entries.push(PopupEntry {
+                    section,
+                    current,
+                    favorite: project.is_favorite(kind, name),
+                    ahead: counts.0,
+                    behind: counts.1,
+                    has_upstream,
+                    protected: is_protected_remote(&target, protected),
+                    target,
+                })
+            }
         }
     };
     for (repo, state) in project.repos().iter().enumerate() {
@@ -366,6 +375,11 @@ impl BranchPopup {
         self.submenu.is_some()
     }
 
+    /// The menu of commands open next to a branch or tag.
+    pub fn submenu(&self) -> Option<&Entity<Menu>> {
+        self.submenu.as_ref().map(|(_, menu, _)| menu)
+    }
+
     /// Picks the row labeled `label`, as clicking it would.
     pub fn pick(&mut self, label: &str, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(row) = self
@@ -528,6 +542,7 @@ impl BranchPopup {
             current: self.current.as_deref(),
             has_upstream: entry.has_upstream,
             favorite: entry.favorite,
+            protected: entry.protected,
         };
         let menu = Menu::build(window, cx, |menu| ref_menu(menu, info, emit));
         menu.update(cx, |menu, cx| menu.highlight_first(cx));

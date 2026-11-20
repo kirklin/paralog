@@ -58,12 +58,31 @@ pub enum RemoteCommand {
         up_to: Option<ObjectId>,
     },
     PushNow(Vec<PushSpec>),
-    /// Asks what to do about pushes the remote turned down.
-    ResolveRejected(Vec<PushSpec>),
-    /// Brings each branch up to its remote with a merge or a rebase, then pushes again.
+    /// After "commit and push": pushes the current branches of `repos` where they go by
+    /// default, or opens the push dialog when the settings ask for it or a push can't go as
+    /// it is.
+    PushAfterCommit {
+        repos: Vec<usize>,
+    },
+    /// Pushes `pushes` unless a remote branch has commits the local one lacks while the
+    /// local one has commits it lacks; the push dialog for `repos` opens then.
+    PushUnlessDiverged {
+        pushes: Vec<PushSpec>,
+        repos: Vec<usize>,
+    },
+    /// Asks what to do about pushes the remote turned down, or brings in the remote's
+    /// commits without asking when the settings say so; `attempts` counts the updates made
+    /// for these pushes so far.
+    ResolveRejected {
+        pushes: Vec<PushSpec>,
+        attempts: u8,
+    },
+    /// Brings each branch up to its remote with a merge or a rebase, then pushes again;
+    /// `attempts` counts the updates before this one.
     UpdateAndPush {
         pushes: Vec<PushSpec>,
         rebase: bool,
+        attempts: u8,
     },
     /// Opens the pull dialog.
     Pull {
@@ -107,10 +126,12 @@ impl RemoteCommand {
     pub fn title(&self) -> String {
         use crate::i18n::{fill, t};
         match self {
-            RemoteCommand::Push { .. } | RemoteCommand::ResolveRejected(_) => {
-                t().push_title.to_owned()
-            }
-            RemoteCommand::PushNow(pushes) | RemoteCommand::UpdateAndPush { pushes, .. } => {
+            RemoteCommand::Push { .. }
+            | RemoteCommand::ResolveRejected { .. }
+            | RemoteCommand::PushAfterCommit { .. } => t().push_title.to_owned(),
+            RemoteCommand::PushNow(pushes)
+            | RemoteCommand::UpdateAndPush { pushes, .. }
+            | RemoteCommand::PushUnlessDiverged { pushes, .. } => {
                 let branch = pushes.first().map_or("HEAD", |push| push.source.as_str());
                 fill(t().pushing, &[("name", &branch)])
             }

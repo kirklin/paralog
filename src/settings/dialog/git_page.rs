@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use gpui::{Context, IntoElement, div, prelude::*, px};
 use ui::{ActiveTheme, Button, CheckState, Checkbox, Icon, IconName, InputField, Radio};
 
-use super::{GitCheck, SettingsDialog, group, hint};
+use super::{GitCheck, SettingsDialog, group, hint, indented};
 use crate::i18n::{fill, t};
 use crate::settings::UpdateMethod;
 
@@ -112,6 +112,7 @@ impl SettingsDialog {
         };
         let has_project = self.project.is_some();
         let commit = self.commit;
+        let push = self.push;
         let chosen_update = self.update;
         let update_choice = |id: &'static str,
                              label: &'static str,
@@ -258,7 +259,58 @@ impl SettingsDialog {
                 commit.warn_bad_file_names,
                 cx,
                 |this| this.commit.warn_bad_file_names = !this.commit.warn_bad_file_names,
+            ))
+            .child(self.toggle(
+                "settings-cherry-pick-suffix",
+                t().cherry_pick_suffix,
+                commit.cherry_pick_suffix,
+                cx,
+                |this| this.commit.cherry_pick_suffix = !this.commit.cherry_pick_suffix,
             ));
+        let pushes = group(t().push_group, cx)
+            .child(self.toggle(
+                "settings-update-when-rejected",
+                t().update_when_rejected,
+                push.update_when_rejected,
+                cx,
+                |this| this.push.update_when_rejected = !this.push.update_when_rejected,
+            ))
+            .child(self.toggle(
+                "settings-dialog-after-commit",
+                t().dialog_after_commit,
+                push.dialog_after_commit,
+                cx,
+                |this| this.push.dialog_after_commit = !this.push.dialog_after_commit,
+            ))
+            .child(
+                indented().child(
+                    self.toggle(
+                        "settings-dialog-only-protected",
+                        t().dialog_only_protected,
+                        push.dialog_only_protected,
+                        cx,
+                        |this| this.push.dialog_only_protected = !this.push.dialog_only_protected,
+                    )
+                    .disabled(!push.dialog_after_commit),
+                ),
+            )
+            .when(has_project, |this| {
+                this.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.))
+                                .child(div().flex_none().child(t().protected_branches))
+                                .child(div().flex_1().child(InputField::new(&self.protected))),
+                        )
+                        .child(hint(t().protected_hint, cx)),
+                )
+            });
         let updates = has_project.then(|| {
             group(t().update_group, cx)
                 .child(
@@ -300,6 +352,7 @@ impl SettingsDialog {
                     .child(problem)
             }))
             .child(commits)
+            .child(pushes)
             .children(updates)
     }
 }

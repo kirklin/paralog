@@ -93,8 +93,13 @@ impl RebaseStep {
 /// halfway.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HistoryCommand {
-    /// Applies `commits`, oldest first, on top of the current branch.
-    CherryPick { repo: usize, commits: Vec<ObjectId> },
+    /// Applies `commits`, oldest first, on top of the current branch; with `note_source`, each
+    /// new commit's message names the commit it came from.
+    CherryPick {
+        repo: usize,
+        commits: Vec<ObjectId>,
+        note_source: bool,
+    },
     /// Adds commits that undo `commits`, newest first.
     Revert { repo: usize, commits: Vec<ObjectId> },
     /// Moves the current branch to `commit`; asks how when `mode` is absent.

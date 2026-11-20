@@ -55,6 +55,7 @@ pub struct Settings {
     pub clone_folder: Option<PathBuf>,
     /// How commits are made and what they warn about.
     pub commit: CommitSettings,
+    pub push: PushSettings,
     /// How the log shows commits.
     pub log: LogSettings,
     /// How the history of a file shows its commits.
@@ -172,6 +173,9 @@ pub struct CommitSettings {
     pub large_file_limit: u32,
     /// Warns before committing names that Windows doesn't allow.
     pub warn_bad_file_names: bool,
+    /// Picks commits already pushed to a protected branch with `-x`, which notes where they
+    /// came from.
+    pub cherry_pick_suffix: bool,
 }
 
 impl Default for CommitSettings {
@@ -184,6 +188,30 @@ impl Default for CommitSettings {
             warn_large_files: true,
             large_file_limit: 50,
             warn_bad_file_names: true,
+            cherry_pick_suffix: true,
+        }
+    }
+}
+
+/// How pushes go.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PushSettings {
+    /// Brings in the remote's commits and pushes again, without asking, when the remote turns
+    /// down a push of the current branch.
+    pub update_when_rejected: bool,
+    /// Shows the push dialog after committing with "commit and push".
+    pub dialog_after_commit: bool,
+    /// Shows it then only for pushes to protected branches.
+    pub dialog_only_protected: bool,
+}
+
+impl Default for PushSettings {
+    fn default() -> Self {
+        Self {
+            update_when_rejected: false,
+            dialog_after_commit: true,
+            dialog_only_protected: false,
         }
     }
 }
@@ -203,6 +231,7 @@ impl Default for Settings {
             projects: Vec::new(),
             clone_folder: None,
             commit: CommitSettings::default(),
+            push: PushSettings::default(),
             log: LogSettings::default(),
             file_history: FileHistorySettings::default(),
             file_colors: FileColors::default(),
@@ -293,6 +322,10 @@ pub struct ProjectState {
     pub update: Option<UpdateMethod>,
     /// The Git program of this project alone; the app's when unset.
     pub git: Option<PathBuf>,
+    /// The branches whose history is not rewritten, as regular expressions that match the
+    /// whole name of a branch, the name of the remote left out; `master` and `main` when
+    /// never set.
+    pub protected_branches: Option<Vec<String>>,
     /// The changelists in their order; one list of every change when there are none.
     pub changelists: Vec<SavedChangelist>,
 }

@@ -112,7 +112,11 @@ pub fn rejected_elsewhere(pushes: &[PushSpec], repos: &[RepoState]) -> Option<No
     )))
 }
 
-pub fn push(context: &OperationContext, pushes: &[PushSpec]) -> Result<Report> {
+/// How many times a push turned down while updating without asking is updated and tried
+/// again.
+pub const MAX_UPDATES: u8 = 10;
+
+pub fn push(context: &OperationContext, pushes: &[PushSpec], attempts: u8) -> Result<Report> {
     let mut rejected = Vec::new();
     for spec in pushes {
         let mut args: Vec<String> = vec!["push".into(), "--progress".into()];
@@ -145,7 +149,10 @@ pub fn push(context: &OperationContext, pushes: &[PushSpec]) -> Result<Report> {
         return Err(output.check(&command).expect_err("the push failed"));
     }
     if !rejected.is_empty() {
-        return Ok(Report::next(RemoteCommand::ResolveRejected(rejected)));
+        return Ok(Report::next(RemoteCommand::ResolveRejected {
+            pushes: rejected,
+            attempts,
+        }));
     }
     let commits: usize = pushes.iter().map(|spec| spec.commits).sum();
     let first = &pushes[0];
@@ -164,11 +171,55 @@ pub fn push(context: &OperationContext, pushes: &[PushSpec]) -> Result<Report> {
     Ok(notice.into())
 }
 
+/// Whether the remote branch of `spec`, as last fetched, has commits the local branch lacks
+/// while the local branch has commits it lacks, which a push can't go over; a check that
+/// fails counts as diverged.
+fn diverged(context: &OperationContext, spec: &PushSpec) -> bool {
+    let local = format!("refs/heads/{}", spec.source);
+    let tracking = format!("refs/remotes/{}/{}", spec.remote, spec.target);
+    let remote_tip = match context.git_unchecked(spec.repo, |git| {
+        git.args(["rev-parse", "--verify", "--quiet", &tracking])
+    }) {
+        Ok(output) if output.success() => output.stdout.trim().to_owned(),
+        _ => return false,
+    };
+    let Ok(counts) = context.git(spec.repo, |git| {
+        git.args(["rev-list", "--left-right", "--count"])
+            .arg(format!("{local}...{remote_tip}"))
+    }) else {
+        return true;
+    };
+    let mut numbers = counts
+        .stdout
+        .split_whitespace()
+        .map(|number| number.parse::<u64>().unwrap_or(0));
+    let (ahead, behind) = (numbers.next().unwrap_or(0), numbers.next().unwrap_or(0));
+    ahead > 0 && behind > 0
+}
+
+/// Pushes `pushes` unless one of them diverged from its remote branch; the push dialog for
+/// `repos` opens then, to update first.
+pub fn push_unless_diverged(
+    context: &OperationContext,
+    pushes: &[PushSpec],
+    repos: &[usize],
+) -> Result<Report> {
+    if pushes.iter().any(|spec| diverged(context, spec)) {
+        return Ok(Report::next(RemoteCommand::Push {
+            repos: repos.to_vec(),
+            branch: None,
+            up_to: None,
+        }));
+    }
+    push(context, pushes, 0)
+}
+
 /// Merges or rebases each branch onto what its remote has, then pushes it again.
 pub fn update_and_push(
     context: &OperationContext,
     pushes: &[PushSpec],
     rebase: bool,
+    attempts: u8,
 ) -> Result<Report> {
     if let Some(notice) = rejected_elsewhere(pushes, &context.repos) {
         return Ok(notice.into());
@@ -206,7 +257,7 @@ pub fn update_and_push(
             ..spec.clone()
         })
         .collect();
-    push(context, &again)
+    push(context, &again, attempts + 1)
 }
 
 pub fn pull(context: &OperationContext, spec: &PullSpec) -> Result<Report> {
@@ -323,10 +374,15 @@ pub fn update_project(context: &OperationContext, repos: &[usize], rebase: bool)
 /// Runs a command that needs no more input. Runs off the main thread.
 pub fn run(context: &OperationContext, command: RemoteCommand) -> Result<Report> {
     match &command {
-        RemoteCommand::PushNow(pushes) => push(context, pushes),
-        RemoteCommand::UpdateAndPush { pushes, rebase } => {
-            update_and_push(context, pushes, *rebase)
+        RemoteCommand::PushNow(pushes) => push(context, pushes, 0),
+        RemoteCommand::PushUnlessDiverged { pushes, repos } => {
+            push_unless_diverged(context, pushes, repos)
         }
+        RemoteCommand::UpdateAndPush {
+            pushes,
+            rebase,
+            attempts,
+        } => update_and_push(context, pushes, *rebase, *attempts),
         RemoteCommand::PullNow(spec) => pull(context, spec),
         RemoteCommand::Fetch { repos } => fetch(context, repos),
         RemoteCommand::UpdateProject {

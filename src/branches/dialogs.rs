@@ -797,6 +797,10 @@ impl ConfirmDialog {
         self
     }
 
+    pub fn title(&self) -> &SharedString {
+        &self.title
+    }
+
     pub fn confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         cx.emit(DismissEvent);
         if let Some(action) = self.action.take() {

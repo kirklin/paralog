@@ -22,10 +22,14 @@ fn field_label(text: &str, cx: &App) -> gpui::Div {
         .child(text.to_owned())
 }
 
-/// Says the remote turned a push down and offers to take its commits in first.
+/// Says the remote turned a push down and offers to take its commits in first, or to push
+/// over them.
 pub struct PushRejectedDialog {
     project: Entity<Project>,
     pushes: Vec<PushSpec>,
+    attempts: u8,
+    /// Remember the way chosen and update without asking from now on.
+    remember: bool,
     focus_handle: FocusHandle,
 }
 
@@ -38,18 +42,70 @@ impl Focusable for PushRejectedDialog {
 }
 
 impl PushRejectedDialog {
-    pub fn new(project: Entity<Project>, pushes: Vec<PushSpec>, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        project: Entity<Project>,
+        pushes: Vec<PushSpec>,
+        attempts: u8,
+        cx: &mut Context<Self>,
+    ) -> Self {
         Self {
             project,
             pushes,
+            attempts,
+            remember: false,
             focus_handle: cx.focus_handle(),
         }
     }
 
+    pub fn set_remember(&mut self, remember: bool, cx: &mut Context<Self>) {
+        self.remember = remember;
+        cx.notify();
+    }
+
+    /// Whether the push can go over the remote's commits: one branch, not a protected one.
+    fn can_force(&self, cx: &App) -> bool {
+        let project = self.project.read(cx);
+        let protected =
+            crate::protected::ProtectedBranches::of(&crate::settings::project(cx, project.root()));
+        matches!(self.pushes.as_slice(), [push] if !protected.matches(&push.target))
+    }
+
+    /// Pushes over the commits the remote has, keeping them only if nobody pushed since
+    /// they were fetched.
+    pub fn force(&mut self, cx: &mut Context<Self>) {
+        if !self.can_force(cx) {
+            return;
+        }
+        let pushes = std::mem::take(&mut self.pushes)
+            .into_iter()
+            .map(|push| PushSpec {
+                force: true,
+                ..push
+            })
+            .collect();
+        let command = RemoteCommand::PushNow(pushes);
+        self.project.update(cx, |project, cx| {
+            project.run_operation(
+                command.title(),
+                move |context| operations::run(context, command),
+                cx,
+            );
+        });
+        cx.emit(DismissEvent);
+    }
+
     pub fn choose(&mut self, rebase: bool, cx: &mut Context<Self>) {
+        if self.remember {
+            let root = self.project.read(cx).root().to_path_buf();
+            crate::settings::update(cx, |settings| settings.push.update_when_rejected = true);
+            crate::settings::update_project(cx, &root, |state| {
+                state.update = Some(crate::settings::UpdateMethod::from_rebase(rebase))
+            });
+        }
         let command = RemoteCommand::UpdateAndPush {
             pushes: std::mem::take(&mut self.pushes),
             rebase,
+            attempts: self.attempts,
         };
         self.project.update(cx, |project, cx| {
             project.run_operation(
@@ -71,17 +127,39 @@ impl Render for PushRejectedDialog {
             .first()
             .map(|push| format!("{}/{}", push.remote, push.target))
             .unwrap_or_default();
-        ui::dialog_panel(t().push_rejected_title, px(460.), cx)
+        let can_force = self.can_force(cx);
+        let several = self.pushes.len() > 1;
+        ui::dialog_panel(t().push_rejected_title, px(500.), cx)
             .key_context(context)
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(|_, _: &ui::Cancel, _, cx| cx.emit(DismissEvent)))
             .on_action(cx.listener(|this, _: &ui::Confirm, _, cx| this.choose(true, cx)))
             .child(
-                ui::dialog_body().child(
-                    div()
-                        .text_color(cx.theme().text_secondary)
-                        .child(fill(t().push_rejected_detail, &[("target", &target)])),
-                ),
+                ui::dialog_body()
+                    .child(
+                        div()
+                            .text_color(cx.theme().text_secondary)
+                            .child(fill(t().push_rejected_detail, &[("target", &target)])),
+                    )
+                    .when(!can_force && !several, |this| {
+                        this.child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(cx.theme().text_muted)
+                                .child(fill(t().force_push_prohibited, &[("target", &target)])),
+                        )
+                    })
+                    .child(
+                        Checkbox::new(
+                            "rejected-remember",
+                            ui::CheckState::from_bool(self.remember),
+                        )
+                        .label(t().remember_update_method)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            let remember = !this.remember;
+                            this.set_remember(remember, cx)
+                        })),
+                    ),
             )
             .child(
                 ui::dialog_footer()
@@ -90,6 +168,14 @@ impl Render for PushRejectedDialog {
                             .label(t().cancel)
                             .on_click(cx.listener(|_, _, _, cx| cx.emit(DismissEvent))),
                     )
+                    .when(can_force, |this| {
+                        this.child(
+                            Button::new("rejected-force")
+                                .danger()
+                                .label(t().force_push)
+                                .on_click(cx.listener(|this, _, _, cx| this.force(cx))),
+                        )
+                    })
                     .child(
                         Button::new("rejected-merge")
                             .label(t().merge)

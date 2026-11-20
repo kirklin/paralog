@@ -19,6 +19,8 @@ pub enum MenuItem {
         shortcut: Option<SharedString>,
         checked: Option<bool>,
         disabled: bool,
+        /// Why the entry can't be picked, shown while the pointer is over it.
+        reason: Option<SharedString>,
         handler: MenuHandler,
     },
     Submenu {
@@ -58,6 +60,29 @@ impl MenuBuilder {
             shortcut: None,
             checked: None,
             disabled: false,
+            reason: None,
+            handler: Rc::new(handler),
+        });
+        self
+    }
+
+    /// Adds an entry that can't be picked when there is a `reason`, which shows while the
+    /// pointer is over it.
+    pub fn entry_unless(
+        mut self,
+        label: impl Into<SharedString>,
+        icon: Option<IconName>,
+        shortcut: Option<&str>,
+        reason: Option<SharedString>,
+        handler: impl Fn(&mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.items.push(MenuItem::Entry {
+            label: label.into(),
+            icon,
+            shortcut: shortcut.map(|shortcut| SharedString::from(shortcut.to_owned())),
+            checked: None,
+            disabled: reason.is_some(),
+            reason,
             handler: Rc::new(handler),
         });
         self
@@ -83,6 +108,7 @@ impl MenuBuilder {
             shortcut: shortcut.map(|shortcut| SharedString::from(shortcut.to_owned())),
             checked: None,
             disabled,
+            reason: None,
             handler: Rc::new(handler),
         });
         self
@@ -100,6 +126,7 @@ impl MenuBuilder {
             shortcut: None,
             checked: Some(checked),
             disabled: false,
+            reason: None,
             handler: Rc::new(handler),
         });
         self
@@ -194,6 +221,18 @@ impl Menu {
                 MenuItem::Header(_) | MenuItem::Separator => None,
             })
             .collect()
+    }
+
+    /// Why the entry labeled `label` can't be picked, when it says.
+    pub fn reason(&self, label: &str) -> Option<SharedString> {
+        self.items.iter().find_map(|item| match item {
+            MenuItem::Entry {
+                label: text,
+                reason,
+                ..
+            } if text.as_ref() == label => reason.clone(),
+            _ => None,
+        })
     }
 
     /// Picks the entry labeled `label`, as clicking it would.
@@ -391,10 +430,12 @@ impl Menu {
                 shortcut,
                 checked,
                 disabled,
+                reason,
                 ..
             } => {
                 let highlighted = self.highlighted == Some(index);
                 let disabled = *disabled;
+                let reason = reason.clone();
                 div()
                     .id(("menu-item", index))
                     .relative()
@@ -445,6 +486,9 @@ impl Menu {
                                 this.activate(index, window, cx)
                             }),
                         )
+                    })
+                    .when_some(reason, |this, reason| {
+                        this.tooltip(crate::Tooltip::text(reason))
                     })
                     .into_any_element()
             }

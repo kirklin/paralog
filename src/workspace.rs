@@ -16,7 +16,7 @@ use crate::branches::dialogs::{
     RenameDialog,
 };
 use crate::branches::popup::{BranchPopup, BranchPopupEvent, Stopped};
-use crate::branches::{BranchCommand, Mode, operations};
+use crate::branches::{BranchCommand, Mode, RefTarget, operations};
 use crate::changes::changelist_dialogs::{ChangelistDialog, MoveToChangelistDialog};
 use crate::changes::check_dialog::{CommitCheckDialog, CommitDecision};
 use crate::changes::panel::{ChangelistRequest, CommitPanel, CommitPanelEvent};
@@ -41,13 +41,14 @@ use crate::menus::Find;
 use crate::merge::conflicts::{ConflictsDialog, ConflictsEvent, conflicted_files};
 use crate::merge::view::{MergeView, MergeViewEvent};
 use crate::project::{Notice, Project, ProjectEvent, Report};
-use crate::remote::RemoteCommand;
+use crate::protected::ProtectedBranches;
 use crate::remote::askpass;
 use crate::remote::dialogs::{
     CredentialsDialog, PullDialog, PushRejectedDialog, UpdateChoice, UpdateProjectDialog,
 };
 use crate::remote::push::{DefineRemote, PushDialog};
 use crate::remote::remotes::{RemoteRequested, RemotesDialog};
+use crate::remote::{PushSpec, RemoteCommand};
 use crate::revision::{RevisionEvent, RevisionView};
 use crate::settings::dialog::{Category, SettingsApplied, SettingsDialog, restart_question};
 use crate::settings::{self, SavedTab, SavedWindow, SettingsStore, UpdateMethod};
@@ -792,6 +793,7 @@ impl Workspace {
             .data()
             .map(|data| data.tracking.clone())
             .unwrap_or_default();
+        let protected = ProtectedBranches::of(&settings::project(cx, self.project.read(cx).root()));
         let (entries, current, repos, stopped) = {
             let project = self.project.read(cx);
             let many = project.repos().len() > 1;
@@ -811,7 +813,7 @@ impl Workspace {
                 })
                 .collect();
             (
-                crate::branches::popup::collect_entries(project, &tracking),
+                crate::branches::popup::collect_entries(project, &tracking, &protected),
                 project
                     .repos()
                     .first()
@@ -1087,6 +1089,58 @@ impl Workspace {
     ) {
         let project = self.project.clone();
         match command {
+            RemoteCommand::PushAfterCommit { repos } => {
+                // Where the branches go comes from the graph, which a commit just made may
+                // not have reached yet.
+                let Some(data) = self.log.read(cx).current_data(cx).cloned() else {
+                    self.pending_push = Some(RemoteCommand::PushAfterCommit { repos });
+                    return;
+                };
+                let push = settings::get(cx).push;
+                let state = settings::project(cx, project.read(cx).root());
+                let protected = ProtectedBranches::of(&state);
+                let states = project.read(cx).repos().to_vec();
+                let pushes: Vec<PushSpec> = repos
+                    .iter()
+                    .filter_map(|&repo| {
+                        let target = crate::remote::push::default_push(&states[repo], None)?;
+                        let remote = target.remote?;
+                        let commits = crate::remote::push::commits_to_push(
+                            &states[repo],
+                            &data,
+                            repo,
+                            &target.source,
+                            &remote,
+                            None,
+                        );
+                        Some(PushSpec {
+                            repo,
+                            remote,
+                            source: target.source,
+                            up_to: None,
+                            target: target.target,
+                            set_upstream: !target.has_upstream,
+                            force: false,
+                            tags: crate::remote::PushTags::None,
+                            commits: commits.len(),
+                        })
+                    })
+                    .collect();
+                let to_protected = pushes.iter().any(|spec| protected.matches(&spec.target));
+                let show_dialog = (push.dialog_after_commit
+                    && (!push.dialog_only_protected || to_protected))
+                    || pushes.is_empty();
+                let command = if show_dialog {
+                    RemoteCommand::Push {
+                        repos,
+                        branch: None,
+                        up_to: None,
+                    }
+                } else {
+                    RemoteCommand::PushUnlessDiverged { pushes, repos }
+                };
+                self.run_remote_command(command, window, cx);
+            }
             RemoteCommand::Push {
                 repos,
                 branch,
@@ -1128,7 +1182,7 @@ impl Workspace {
                 );
                 cx.notify();
             }
-            RemoteCommand::ResolveRejected(pushes) => {
+            RemoteCommand::ResolveRejected { pushes, attempts } => {
                 let elsewhere = crate::remote::operations::rejected_elsewhere(
                     &pushes,
                     project.read(cx).repos(),
@@ -1137,7 +1191,36 @@ impl Workspace {
                     self.show_notice(notice, window, cx);
                     return;
                 }
-                let dialog = cx.new(|cx| PushRejectedDialog::new(project, pushes, cx));
+                // Pushes of the current branch to its upstream take the remote's commits in
+                // without asking, while the settings say so and the updates don't go round
+                // forever.
+                let silently = crate::settings::get(cx).push.update_when_rejected
+                    && attempts < crate::remote::operations::MAX_UPDATES
+                    && pushes.iter().all(|push| {
+                        let refs = &project.read(cx).repos()[push.repo].refs;
+                        !push.force
+                            && refs.head.branch() == Some(push.source.as_str())
+                            && refs
+                                .branch(&push.source)
+                                .and_then(|branch| branch.upstream.clone())
+                                == Some(format!("{}/{}", push.remote, push.target))
+                    });
+                if silently {
+                    let rebase = settings::project(cx, project.read(cx).root())
+                        .update
+                        .is_some_and(UpdateMethod::rebases);
+                    self.run_remote_command(
+                        RemoteCommand::UpdateAndPush {
+                            pushes,
+                            rebase,
+                            attempts,
+                        },
+                        window,
+                        cx,
+                    );
+                    return;
+                }
+                let dialog = cx.new(|cx| PushRejectedDialog::new(project, pushes, attempts, cx));
                 self.open_modal(dialog, window, cx);
             }
             RemoteCommand::Pull { repos } => {
@@ -1279,6 +1362,27 @@ impl Workspace {
                 });
                 self.open_modal(dialog, window, cx);
             }
+            BranchCommand::Rebase { target, mode } if self.rebases_published(&target, cx) => {
+                let command = BranchCommand::Rebase { target, mode };
+                let dialog = cx.new(|cx| {
+                    ConfirmDialog::new(
+                        t().rebase_published_title,
+                        t().rebase_published_detail,
+                        t().rebase_anyway,
+                        move |_, cx| {
+                            project.update(cx, |project, cx| {
+                                project.run_operation(
+                                    command.title(),
+                                    move |context| operations::run(context, command),
+                                    cx,
+                                );
+                            });
+                        },
+                        cx,
+                    )
+                });
+                self.open_modal(dialog, window, cx);
+            }
             BranchCommand::ToggleFavorite(target) => {
                 project.update(cx, |project, cx| {
                     project.toggle_favorite(target.kind, &target.name, cx)
@@ -1300,6 +1404,46 @@ impl Workspace {
                 });
             }
         }
+    }
+
+    /// Whether rebasing the current branches onto `target` moves commits that a protected
+    /// branch already has, which would duplicate them.
+    fn rebases_published(&self, target: &RefTarget, cx: &App) -> bool {
+        let Some(data) = self.log.read(cx).data() else {
+            return false;
+        };
+        let protected = ProtectedBranches::of(&settings::project(cx, self.project.read(cx).root()));
+        target.repos.iter().any(|&repo| {
+            let refs = &data.repos[repo].refs;
+            let onto = match target.kind {
+                RefKind::Local | RefKind::Head => refs.branch(&target.name).map(|b| b.target),
+                RefKind::Remote => refs.remote_branch(&target.name).map(|b| b.target),
+                RefKind::Tag => refs
+                    .tags
+                    .iter()
+                    .find(|tag| tag.name == target.name)
+                    .map(|tag| tag.target),
+            };
+            let (Some(head), Some(onto)) = (
+                data.heads.get(repo).copied().flatten(),
+                onto.and_then(|onto| data.node_of(repo, &onto)),
+            ) else {
+                return false;
+            };
+            let tips: Vec<u32> = refs
+                .remote_branches
+                .iter()
+                .filter(|branch| protected.matches(&branch.name))
+                .filter_map(|branch| data.node_of(repo, &branch.target))
+                .collect();
+            if tips.is_empty() {
+                return false;
+            }
+            let mine = data.dag.reachable(&[head]);
+            let theirs = data.dag.reachable(&[onto]);
+            let published = data.dag.reachable(&tips);
+            (0..data.dag.len()).any(|node| mine[node] && !theirs[node] && published[node])
+        })
     }
 
     pub fn active_tab(&self) -> Tab {

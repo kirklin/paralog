@@ -162,6 +162,7 @@ fn the_menu_offers_what_the_chosen_commits_allow(cx: &mut TestAppContext) {
         Some(fixture.git(&["rev-parse", "HEAD"]))
     );
 
+    // A commit on the protected main of the remote keeps its history.
     let menu = open_menu(&workspace, &["feat: add the command line entry"], cx);
     let offered = enabled(&menu, cx);
     assert!(!offered.contains(&"撤销提交".to_owned()), "it is pushed");
@@ -169,8 +170,36 @@ fn the_menu_offers_what_the_chosen_commits_allow(cx: &mut TestAppContext) {
         !offered.contains(&"推送到此处...".to_owned()),
         "it is pushed"
     );
-    assert!(offered.contains(&"编辑提交消息...".to_owned()));
     assert!(!offered.contains(&"拣选".to_owned()), "it is on the branch");
+    for label in ["编辑提交消息...", "修正...", "压缩到...", "删除提交"] {
+        assert!(!offered.contains(&label.to_owned()), "{label} is offered");
+    }
+    assert_eq!(
+        menu.read_with(cx, |menu, _| menu.reason("编辑提交消息...")),
+        Some("这个提交已经推送到受保护的分支 origin/main".into())
+    );
+
+    // Once main isn't protected, its pushed commits can be rewritten, with a warning.
+    let root = workspace.read_with(cx, |workspace, cx| {
+        workspace.project().read(cx).root().to_path_buf()
+    });
+    workspace.update(cx, |_, cx| {
+        paralog::settings::update_project(cx, &root, |state| {
+            state.protected_branches = Some(vec!["release/.*".into()])
+        })
+    });
+    menu.update(cx, |_, cx| cx.emit(gpui::DismissEvent));
+    cx.run_until_parked();
+    let menu = open_menu(&workspace, &["feat: add the command line entry"], cx);
+    assert_eq!(
+        menu.read_with(cx, |menu, _| menu.reason("编辑提交消息...")),
+        None
+    );
+    assert!(
+        enabled(&menu, cx).contains(&"编辑提交消息...".to_owned()),
+        "{:?}",
+        enabled(&menu, cx)
+    );
 
     let menu = open_menu(&workspace, &["feat(other): add a helper"], cx);
     let offered = enabled(&menu, cx);
@@ -544,6 +573,41 @@ fn a_cherry_pick_that_clashes_can_be_aborted(cx: &mut TestAppContext) {
     assert_eq!(operation(&workspace, cx), None);
     assert_eq!(fixture.git(&["rev-parse", "HEAD"]), head);
     assert!(toast_titles(&workspace, cx).contains(&"已中止拣选".to_owned()));
+}
+
+#[gpui::test]
+fn picking_a_published_commit_notes_where_it_came_from(cx: &mut TestAppContext) {
+    let (fixture, _origin) = Fixture::with_origin();
+    let local = fixture.commit("src/main.rs", "// local", "fix: keep it local");
+    let published = id_of(&fixture, "feat: add the command line entry");
+    fixture.git(&["switch", "-q", "-c", "side", "HEAD~2"]);
+    let (workspace, cx) = open_workspace(&fixture, cx);
+    cx.update(|_, cx| {
+        paralog::settings::update(cx, |settings| settings.commit.cherry_pick_suffix = true)
+    });
+
+    let menu = open_menu(&workspace, &["feat: add the command line entry"], cx);
+    pick(&menu, "拣选", cx);
+    settle(&workspace, cx);
+    assert_eq!(
+        fixture.git(&["log", "-1", "--format=%B"]),
+        format!("feat: add the command line entry\n\n(cherry picked from commit {published})")
+    );
+
+    wait(cx, |cx| {
+        workspace.read_with(cx, |workspace, cx| {
+            workspace.log().read(cx).current_data(cx).is_some()
+        })
+    });
+    let menu = open_menu(&workspace, &["fix: keep it local"], cx);
+    pick(&menu, "拣选", cx);
+    settle(&workspace, cx);
+    assert_eq!(
+        fixture.git(&["log", "-1", "--format=%B"]),
+        "fix: keep it local",
+        "a commit no protected branch has stays as it was"
+    );
+    assert_ne!(fixture.git(&["rev-parse", "HEAD"]), local);
 }
 
 #[gpui::test]

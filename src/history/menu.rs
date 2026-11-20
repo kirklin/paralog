@@ -1,6 +1,6 @@
 use std::rc::Rc;
 
-use gpui::{App, Window};
+use gpui::{App, SharedString, Window};
 use ui::{IconName, MenuBuilder, MenuHandler};
 use vcs::ObjectId;
 
@@ -9,10 +9,14 @@ use crate::branches::menu::CommandHandler;
 use crate::branches::{BranchCommand, Mode, RefTarget};
 use crate::commands::Command;
 use crate::file_history::FileCommand;
-use crate::i18n::t;
+use crate::i18n::{fill, t};
 use crate::log::model::{LogData, RefKind};
 use crate::log::view::CommitKey;
+use crate::protected::ProtectedBranches;
 use crate::remote::RemoteCommand;
+
+/// Runs an entry of the menu of commits.
+type EntryHandler = Box<dyn Fn(&mut Window, &mut App)>;
 
 /// What the selected commits allow, worked out from the log's graph.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -106,6 +110,29 @@ impl Selection {
         }
     }
 
+    /// The first protected remote branch, as `origin/main`, that already has one of the
+    /// selected commits; their history is not rewritten then.
+    pub fn published_to(&self, data: &LogData, protected: &ProtectedBranches) -> Option<String> {
+        let repo = self.repo?;
+        let nodes: Vec<u32> = self
+            .keys
+            .iter()
+            .filter_map(|key| data.node_of(key.repo, &key.id))
+            .collect();
+        data.repos[repo]
+            .refs
+            .remote_branches
+            .iter()
+            .filter(|branch| protected.matches(&branch.name))
+            .find(|branch| {
+                data.node_of(repo, &branch.target).is_some_and(|tip| {
+                    let reachable = data.dag.reachable(&[tip]);
+                    nodes.iter().any(|node| reachable[*node as usize])
+                })
+            })
+            .map(|branch| branch.short())
+    }
+
     /// The selected commits, oldest first.
     pub fn oldest_first(&self) -> Vec<ObjectId> {
         self.keys.iter().rev().map(|key| key.id).collect()
@@ -162,14 +189,69 @@ pub struct LogActions {
     pub go_to: GoTo,
 }
 
-/// Adds the commands for the commits of `selection` to `menu`.
+/// What the commits of a selection are to the protected branches.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Publication {
+    /// The first protected remote branch, as `origin/main`, that has one of the commits; the
+    /// commands that rewrite history are off then.
+    pub published: Option<String>,
+    /// Picking the commits notes where each came from, as every one is on a protected branch.
+    pub note_source: bool,
+}
+
+impl Publication {
+    /// What the commits of `selection` are to `protected`, the cherry-pick note asked for when
+    /// `suffix`.
+    pub fn of(
+        selection: &Selection,
+        data: &LogData,
+        protected: &ProtectedBranches,
+        suffix: bool,
+    ) -> Self {
+        let note_source = suffix
+            && !selection.keys.is_empty()
+            && selection.keys.iter().all(|key| {
+                Selection::of(data, vec![*key])
+                    .published_to(data, protected)
+                    .is_some()
+            });
+        Self {
+            published: selection.published_to(data, protected),
+            note_source,
+        }
+    }
+}
+
+/// Adds the commands for the commits of `selection` to `menu`. The commands that rewrite
+/// history are off for commits already on a protected branch.
 pub fn commit_menu(
     menu: MenuBuilder,
     selection: &Selection,
     head: Option<ObjectId>,
+    publication: Publication,
     emit: CommandHandler,
     actions: LogActions,
 ) -> MenuBuilder {
+    let Publication {
+        published,
+        note_source,
+    } = publication;
+    let protected_reason: Option<SharedString> = published
+        .as_ref()
+        .map(|branch| fill(t().published_to_protected, &[("branch", branch)]).into());
+    // An entry that rewrites history, off with the reason while the commits are published.
+    let rewriting = |menu: MenuBuilder,
+                     label: &'static str,
+                     icon: Option<IconName>,
+                     disabled: bool,
+                     handler: EntryHandler| {
+        match &protected_reason {
+            Some(reason) if !disabled => {
+                menu.entry_unless(label, icon, None, Some(reason.clone()), handler)
+            }
+            _ => menu.entry_with(label, icon, None, disabled, handler),
+        }
+    };
     let run = |command: Command| {
         let emit = emit.clone();
         move |window: &mut Window, cx: &mut App| emit(command.clone(), window, cx)
@@ -205,6 +287,7 @@ pub fn commit_menu(
             history(HistoryCommand::CherryPick {
                 repo,
                 commits: selection.oldest_first(),
+                note_source,
             }),
         )
         .separator();
@@ -269,85 +352,88 @@ pub fn commit_menu(
                 commits: selection.newest_first(),
             }),
         )
-        .entry_with(
-            t().undo_commit,
-            Some(IconName::Undo),
-            None,
-            !unpushed_head || selection.branch.is_none(),
-            history(HistoryCommand::Undo { repo, commit }),
-        )
         .separator();
+    // Undoing takes back a commit that only this branch has, so a published one stays.
+    let undo_disabled = !unpushed_head || selection.branch.is_none();
+    let menu_with_undo = rewriting(
+        menu,
+        t().undo_commit,
+        Some(IconName::Undo),
+        undo_disabled,
+        Box::new(history(HistoryCommand::Undo { repo, commit })),
+    );
+    menu = menu_with_undo.separator();
 
     let rewrite_one = single.is_some()
         && selection.branch.is_some()
         && selection.on_head
         && (selection.is_head(head) || selection.line.is_some());
+    menu = rewriting(
+        menu,
+        t().reword_action,
+        Some(IconName::Pencil),
+        !rewrite_one,
+        Box::new(history(HistoryCommand::Reword {
+            repo,
+            commit,
+            message: None,
+        })),
+    );
+    menu = rewriting(
+        menu,
+        t().fixup_action,
+        None,
+        single.is_none() || !selection.on_head || selection.branch.is_none(),
+        Box::new(history(HistoryCommand::PrepareFixup {
+            repo,
+            commit,
+            squash: false,
+        })),
+    );
+    menu = rewriting(
+        menu,
+        t().squash_into_action,
+        None,
+        single.is_none() || !selection.on_head || selection.branch.is_none(),
+        Box::new(history(HistoryCommand::PrepareFixup {
+            repo,
+            commit,
+            squash: true,
+        })),
+    );
+    menu = rewriting(
+        menu,
+        t().squash_commits_action,
+        None,
+        selection.keys.len() < 2 || !selection.can_rewrite(),
+        Box::new(history(HistoryCommand::Squash {
+            repo,
+            commits: selection.oldest_first(),
+            message: None,
+        })),
+    );
+    menu = rewriting(
+        menu,
+        t().drop_commits_action,
+        Some(IconName::Trash2),
+        !selection.can_rewrite(),
+        Box::new(history(HistoryCommand::Drop {
+            repo,
+            commits: selection.oldest_first(),
+        })),
+    );
+    menu = rewriting(
+        menu,
+        t().rebase_here_action,
+        None,
+        single.is_none() || !selection.can_rewrite(),
+        Box::new(history(HistoryCommand::Rebase {
+            repo,
+            base: commit,
+            steps: None,
+        })),
+    );
     menu = menu
-        .entry_with(
-            t().reword_action,
-            Some(IconName::Pencil),
-            None,
-            !rewrite_one,
-            history(HistoryCommand::Reword {
-                repo,
-                commit,
-                message: None,
-            }),
-        )
-        .entry_with(
-            t().fixup_action,
-            None,
-            None,
-            single.is_none() || !selection.on_head || selection.branch.is_none(),
-            history(HistoryCommand::PrepareFixup {
-                repo,
-                commit,
-                squash: false,
-            }),
-        )
-        .entry_with(
-            t().squash_into_action,
-            None,
-            None,
-            single.is_none() || !selection.on_head || selection.branch.is_none(),
-            history(HistoryCommand::PrepareFixup {
-                repo,
-                commit,
-                squash: true,
-            }),
-        )
-        .entry_with(
-            t().squash_commits_action,
-            None,
-            None,
-            selection.keys.len() < 2 || !selection.can_rewrite(),
-            history(HistoryCommand::Squash {
-                repo,
-                commits: selection.oldest_first(),
-                message: None,
-            }),
-        )
-        .entry_with(
-            t().drop_commits_action,
-            Some(IconName::Trash2),
-            None,
-            !selection.can_rewrite(),
-            history(HistoryCommand::Drop {
-                repo,
-                commits: selection.oldest_first(),
-            }),
-        )
-        .entry_with(
-            t().rebase_here_action,
-            None,
-            None,
-            single.is_none() || !selection.can_rewrite(),
-            history(HistoryCommand::Rebase {
-                repo,
-                base: commit,
-                steps: None,
-            }),
-        )
         .entry_with(
             t().push_up_to_action,
             Some(IconName::ArrowUpFromLine),
