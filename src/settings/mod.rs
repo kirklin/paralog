@@ -56,6 +56,7 @@ pub struct Settings {
     /// How commits are made and what they warn about.
     pub commit: CommitSettings,
     pub push: PushSettings,
+    pub remote: RemoteSettings,
     /// How the log shows commits.
     pub log: LogSettings,
     /// How the history of a file shows its commits.
@@ -216,6 +217,58 @@ impl Default for PushSettings {
     }
 }
 
+/// How the app learns what the remotes have.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum IncomingCheck {
+    /// Fetches from every remote now and then.
+    Fetch,
+    /// Asks the remotes for their branches now and then, without fetching.
+    #[default]
+    LsRemote,
+    None,
+}
+
+/// Which tags fetching brings.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum FetchTags {
+    /// As the Git configuration says.
+    #[default]
+    Auto,
+    /// Every tag, removing local tags the remote no longer has.
+    Sync,
+    Always,
+    Never,
+}
+
+impl FetchTags {
+    pub const ALL: [FetchTags; 4] = [Self::Auto, Self::Sync, Self::Always, Self::Never];
+
+    /// The option of `git fetch` that brings these tags.
+    pub fn flag(self) -> Option<&'static str> {
+        match self {
+            Self::Auto => None,
+            Self::Sync => Some("--prune-tags"),
+            Self::Always => Some("--tags"),
+            Self::Never => Some("--no-tags"),
+        }
+    }
+}
+
+/// How the app works with remotes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RemoteSettings {
+    pub incoming: IncomingCheck,
+    pub fetch_tags: FetchTags,
+    /// How many times a fetch the user ran offered to fetch automatically.
+    pub auto_fetch_offers: u8,
+}
+
+/// How many times a fetch the user runs offers to fetch automatically.
+pub const MAX_AUTO_FETCH_OFFERS: u8 = 3;
+
 impl Default for Settings {
     fn default() -> Self {
         Self {
@@ -232,6 +285,7 @@ impl Default for Settings {
             clone_folder: None,
             commit: CommitSettings::default(),
             push: PushSettings::default(),
+            remote: RemoteSettings::default(),
             log: LogSettings::default(),
             file_history: FileHistorySettings::default(),
             file_colors: FileColors::default(),

@@ -21,6 +21,7 @@ use crate::log::model::RefKind;
 use crate::project::Project;
 use crate::protected::ProtectedBranches;
 use crate::remote::RemoteCommand;
+use crate::remote::incoming::{self, arrow_count, incoming_tooltip};
 
 const ROW_HEIGHT: Pixels = px(26.);
 const MAX_LIST_HEIGHT: Pixels = px(440.);
@@ -46,6 +47,10 @@ pub struct PopupEntry {
     pub has_upstream: bool,
     /// A remote branch the project protects.
     pub protected: bool,
+    /// The branch it tracks has commits at the remote that aren't fetched yet.
+    pub not_fetched: bool,
+    /// When its repositories last fetched, for a branch with an upstream.
+    pub last_fetch: Option<i64>,
 }
 
 /// An operation that stopped halfway in one of the repositories.
@@ -148,6 +153,8 @@ pub fn collect_entries(
                     behind: counts.1,
                     has_upstream,
                     protected: is_protected_remote(&target, protected),
+                    not_fetched: false,
+                    last_fetch: None,
                     target,
                 })
             }
@@ -214,6 +221,19 @@ pub fn collect_entries(
                 false,
             );
         }
+    }
+    for entry in entries
+        .iter_mut()
+        .filter(|entry| entry.target.kind == RefKind::Local && entry.has_upstream)
+    {
+        let repos = &entry.target.repos;
+        entry.not_fetched = repos
+            .iter()
+            .any(|&repo| project.not_fetched(repo, &entry.target.name));
+        entry.last_fetch = repos
+            .iter()
+            .filter_map(|&repo| incoming::last_fetch(&project.repos()[repo].repo))
+            .max();
     }
     // Recent branches keep the order they were used in; the rest put the current branch and
     // the favorites first.
@@ -304,6 +324,13 @@ impl BranchPopup {
 
     pub fn search(&self) -> &Entity<TextInput> {
         &self.search
+    }
+
+    /// The branch or tag of `kind` named `name`, as the popup lists it.
+    pub fn entry(&self, kind: RefKind, name: &str) -> Option<&PopupEntry> {
+        self.entries
+            .iter()
+            .find(|entry| entry.target.kind == kind && entry.target.name == name)
     }
 
     /// The text of every row, top to bottom.
@@ -643,23 +670,36 @@ impl BranchPopup {
                     .when(entry.ahead > 0, |this| {
                         this.child(
                             div()
+                                .id(("popup-outgoing", index))
                                 .flex()
                                 .items_center()
                                 .text_size(px(11.))
                                 .text_color(theme.git_added)
                                 .child(Icon::new(IconName::ArrowUp).size(px(11.)))
-                                .child(entry.ahead.to_string()),
+                                .child(arrow_count(entry.ahead))
+                                .tooltip(ui::Tooltip::text(fill(
+                                    t().ahead_tooltip,
+                                    &[("count", &entry.ahead)],
+                                ))),
                         )
                     })
-                    .when(entry.behind > 0, |this| {
+                    .when(entry.behind > 0 || entry.not_fetched, |this| {
                         this.child(
                             div()
+                                .id(("popup-incoming", index))
                                 .flex()
                                 .items_center()
                                 .text_size(px(11.))
                                 .text_color(theme.accent_text)
                                 .child(Icon::new(IconName::ArrowDown).size(px(11.)))
-                                .child(entry.behind.to_string()),
+                                .when(entry.behind > 0, |this| {
+                                    this.child(arrow_count(entry.behind))
+                                })
+                                .tooltip(ui::Tooltip::text(incoming_tooltip(
+                                    entry.behind,
+                                    entry.not_fetched,
+                                    entry.last_fetch,
+                                ))),
                         )
                     })
                     .child(

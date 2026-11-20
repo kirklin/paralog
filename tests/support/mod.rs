@@ -671,7 +671,8 @@ pub fn hermetic_git() {
     ]);
 }
 
-/// Starts `cx` as the app on the settings in `file`, in Chinese unless they name a language.
+/// Starts `cx` as the app on the settings in `file`, in Chinese unless they name a language,
+/// and without checking remotes in the background, which tests turn on where they need it.
 /// The language comes from the settings as the app starts, since it is one for every test
 /// the process runs at once.
 pub fn start_app(file: PathBuf, cx: &mut gpui::TestAppContext) {
@@ -681,6 +682,7 @@ pub fn start_app(file: PathBuf, cx: &mut gpui::TestAppContext) {
         .settings()
         .clone();
     settings.language.get_or_insert(paralog::i18n::Locale::ZhCn);
+    settings.remote.incoming = paralog::settings::IncomingCheck::None;
     std::fs::create_dir_all(file.parent().expect("the settings are in a folder"))
         .expect("the folder of the settings can be made");
     std::fs::write(

@@ -283,7 +283,7 @@ impl LogView {
     fn branch_picker(&self, window: &mut Window, cx: &mut Context<Self>) -> Option<Entity<Picker>> {
         let data = self.data.clone()?;
         let mut options = vec![PickerOption::new("HEAD", "HEAD").icon(IconName::Crosshair)];
-        for item in collect_items(&data, self.project.read(cx).favorites()) {
+        for item in collect_items(&data, self.project.read(cx)) {
             let icon = match item.kind {
                 RefKind::Tag => IconName::Tag,
                 RefKind::Remote => IconName::Cloud,

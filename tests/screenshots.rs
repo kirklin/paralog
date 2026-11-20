@@ -73,6 +73,7 @@ impl Harness {
         self.cx.update(|cx| {
             paralog::settings::update(cx, |settings| {
                 settings.theme = mode;
+                settings.remote.incoming = paralog::settings::IncomingCheck::None;
                 settings.forget(&root);
             })
         });

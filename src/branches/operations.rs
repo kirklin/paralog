@@ -375,15 +375,16 @@ fn update(context: &OperationContext, target: &RefTarget) -> Result<Report> {
             bail!("{} has no upstream branch", target.name);
         };
         if refs.head.branch() == Some(target.name.as_str()) {
-            context.git(repo, |git| git.args(["fetch", &upstream.remote]))?;
+            context.fetch(repo, &[&upstream.remote, "--prune", "--progress"])?;
             context.git(repo, |git| {
                 git.args(["merge", "--ff-only", &upstream.short()])
             })?;
         } else {
             let refspec = format!("refs/heads/{}:refs/heads/{}", upstream.name, branch.name);
-            context.git(repo, |git| git.args(["fetch", &upstream.remote, &refspec]))?;
+            context.fetch(repo, &[&upstream.remote, &refspec])?;
         }
     }
+    crate::remote::incoming::remote_reached();
     Ok(Notice::new(fill(t().updated_branch, &[("name", &target.name)])).into())
 }
 

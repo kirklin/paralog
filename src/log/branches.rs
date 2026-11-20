@@ -18,6 +18,7 @@ use crate::branches::menu::{CommandHandler, RefMenu, ref_menu};
 use crate::commands::Command;
 use crate::i18n::{fill, t};
 use crate::project::{Project, ProjectEvent};
+use crate::remote::incoming::{self, arrow_count, incoming_tooltip};
 
 const ROW_HEIGHT: gpui::Pixels = px(24.);
 const INDENT: gpui::Pixels = px(12.);
@@ -40,6 +41,10 @@ pub struct BranchItem {
     pub has_upstream: bool,
     pub ahead: u32,
     pub behind: u32,
+    /// The branch it tracks has commits at the remote that aren't fetched yet.
+    pub not_fetched: bool,
+    /// When its repositories last fetched, for a branch with an upstream.
+    pub last_fetch: Option<i64>,
 }
 
 impl BranchItem {
@@ -53,9 +58,9 @@ impl BranchItem {
     }
 }
 
-/// Every branch and tag of the project, sorted by kind and name; `favorites` are the ones
-/// the user starred.
-pub fn collect_items(data: &LogData, favorites: &FxHashSet<(RefKind, String)>) -> Vec<BranchItem> {
+/// Every branch and tag in `data`, the history of `project`, sorted by kind and name.
+pub fn collect_items(data: &LogData, project: &Project) -> Vec<BranchItem> {
+    let favorites = project.favorites();
     let mut items: Vec<BranchItem> = Vec::new();
     let mut add = |kind: RefKind,
                    name: &str,
@@ -87,6 +92,8 @@ pub fn collect_items(data: &LogData, favorites: &FxHashSet<(RefKind, String)>) -
                 has_upstream,
                 ahead: tracking.0,
                 behind: tracking.1,
+                not_fetched: false,
+                last_fetch: None,
             }),
         }
     };
@@ -131,6 +138,24 @@ pub fn collect_items(data: &LogData, favorites: &FxHashSet<(RefKind, String)>) -
                 (0, 0),
             );
         }
+    }
+    for item in items
+        .iter_mut()
+        .filter(|item| item.kind == RefKind::Local && item.has_upstream)
+    {
+        item.not_fetched = item.targets.iter().any(|target| {
+            incoming::not_fetched(
+                project.remote_tips(),
+                target.repo,
+                &data.repos[target.repo].refs,
+                &item.name,
+            )
+        });
+        item.last_fetch = item
+            .targets
+            .iter()
+            .filter_map(|target| incoming::last_fetch(&project.repos()[target.repo].repo))
+            .max();
     }
     items.sort_by(|a, b| (a.kind, &a.name).cmp(&(b.kind, &b.name)));
     items
@@ -202,8 +227,10 @@ impl BranchesPanel {
                 }
             }),
             cx.subscribe(&project, |this, _, event: &ProjectEvent, cx| {
-                if *event == ProjectEvent::FavoritesChanged
-                    && let Some(data) = this.data.clone()
+                if matches!(
+                    event,
+                    ProjectEvent::FavoritesChanged | ProjectEvent::RemotesChecked
+                ) && let Some(data) = this.data.clone()
                 {
                     this.set_data(&data, cx);
                 }
@@ -230,7 +257,7 @@ impl BranchesPanel {
 
     pub fn set_data(&mut self, data: &Arc<LogData>, cx: &mut Context<Self>) {
         self.data = Some(data.clone());
-        self.items = collect_items(data, self.project.read(cx).favorites());
+        self.items = collect_items(data, self.project.read(cx));
         self.multi_repo = data.repos.len() > 1;
         self.head = data
             .repos
@@ -602,29 +629,34 @@ impl BranchesPanel {
                         .text_size(px(11.))
                         .text_color(theme.git_added)
                         .child(Icon::new(IconName::ArrowUp).size(px(11.)))
-                        .child(item.ahead.to_string())
+                        .child(arrow_count(item.ahead))
                         .tooltip(ui::Tooltip::text(fill(
                             t().ahead_tooltip,
                             &[("count", &item.ahead)],
                         ))),
                 )
             })
-            .when_some(item.filter(|item| item.behind > 0), |this, item| {
-                this.child(
-                    div()
-                        .id(("behind", index))
-                        .flex()
-                        .items_center()
-                        .text_size(px(11.))
-                        .text_color(theme.accent_text)
-                        .child(Icon::new(IconName::ArrowDown).size(px(11.)))
-                        .child(item.behind.to_string())
-                        .tooltip(ui::Tooltip::text(fill(
-                            t().behind_tooltip,
-                            &[("count", &item.behind)],
-                        ))),
-                )
-            })
+            .when_some(
+                item.filter(|item| item.behind > 0 || item.not_fetched),
+                |this, item| {
+                    this.child(
+                        div()
+                            .id(("behind", index))
+                            .debug_selector(|| format!("branch-incoming-{}", item.name))
+                            .flex()
+                            .items_center()
+                            .text_size(px(11.))
+                            .text_color(theme.accent_text)
+                            .child(Icon::new(IconName::ArrowDown).size(px(11.)))
+                            .when(item.behind > 0, |this| this.child(arrow_count(item.behind)))
+                            .tooltip(ui::Tooltip::text(incoming_tooltip(
+                                item.behind,
+                                item.not_fetched,
+                                item.last_fetch,
+                            ))),
+                    )
+                },
+            )
             .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                 this.on_row_click(index, event, window, cx)
             }))

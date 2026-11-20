@@ -1,11 +1,23 @@
 use std::path::PathBuf;
 
-use gpui::{Context, IntoElement, div, prelude::*, px};
-use ui::{ActiveTheme, Button, CheckState, Checkbox, Icon, IconName, InputField, Radio};
+use gpui::{ClickEvent, Context, IntoElement, Window, div, prelude::*, px};
+use ui::{
+    ActiveTheme, Button, CheckState, Checkbox, Icon, IconName, InputField, Menu, Popup, Radio,
+};
 
 use super::{GitCheck, SettingsDialog, group, hint, indented};
 use crate::i18n::{fill, t};
-use crate::settings::UpdateMethod;
+use crate::settings::{FetchTags, IncomingCheck, UpdateMethod};
+
+/// The name and the description of each way of fetching tags.
+fn fetch_tags_text(mode: FetchTags) -> (&'static str, &'static str) {
+    match mode {
+        FetchTags::Auto => (t().fetch_tags_auto, t().fetch_tags_auto_detail),
+        FetchTags::Sync => (t().fetch_tags_sync, "--prune-tags"),
+        FetchTags::Always => (t().fetch_tags_always, "--tags"),
+        FetchTags::Never => (t().fetch_tags_never, "--no-tags"),
+    }
+}
 
 impl SettingsDialog {
     /// Runs the Git program the field names, or the one found on the search path, and shows
@@ -67,6 +79,33 @@ impl SettingsDialog {
         cx.notify();
     }
 
+    fn open_fetch_tags(&mut self, event: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let dialog = cx.entity().downgrade();
+        let chosen = self.remote.fetch_tags;
+        let menu = Menu::build(window, cx, |mut menu| {
+            for mode in FetchTags::ALL {
+                let (name, detail) = fetch_tags_text(mode);
+                let dialog = dialog.clone();
+                menu = menu.toggle(format!("{name}  {detail}"), mode == chosen, move |_, cx| {
+                    dialog
+                        .update(cx, |this, cx| {
+                            this.change(|this| this.remote.fetch_tags = mode, cx)
+                        })
+                        .ok();
+                });
+            }
+            menu
+        });
+        self.popup = Some(Popup::at(
+            menu,
+            event.position(),
+            |this: &mut SettingsDialog| &mut this.popup,
+            window,
+            cx,
+        ));
+        cx.notify();
+    }
+
     pub(super) fn render_git(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let theme = cx.theme().clone();
         let result = match &self.check {
@@ -113,6 +152,7 @@ impl SettingsDialog {
         let has_project = self.project.is_some();
         let commit = self.commit;
         let push = self.push;
+        let remote = self.remote;
         let chosen_update = self.update;
         let update_choice = |id: &'static str,
                              label: &'static str,
@@ -122,6 +162,7 @@ impl SettingsDialog {
                 .label(label)
                 .on_click(cx.listener(move |this, _, _, cx| this.set_update(update, cx)))
         };
+        let (tags_name, tags_detail) = fetch_tags_text(remote.fetch_tags);
         let program = div()
             .flex()
             .flex_col()
@@ -311,9 +352,9 @@ impl SettingsDialog {
                         .child(hint(t().protected_hint, cx)),
                 )
             });
-        let updates = has_project.then(|| {
-            group(t().update_group, cx)
-                .child(
+        let updates = group(t().update_group, cx)
+            .when(has_project, |this| {
+                this.child(
                     div()
                         .flex()
                         .items_center()
@@ -339,7 +380,49 @@ impl SettingsDialog {
                         )),
                 )
                 .child(hint(t().project_only, cx))
-        });
+            })
+            .child(self.toggle(
+                "settings-auto-fetch",
+                t().auto_fetch,
+                remote.incoming == IncomingCheck::Fetch,
+                cx,
+                |this| {
+                    this.remote.incoming = if this.remote.incoming == IncomingCheck::Fetch {
+                        IncomingCheck::LsRemote
+                    } else {
+                        IncomingCheck::Fetch
+                    }
+                },
+            ))
+            .child(
+                self.toggle(
+                    "settings-check-incoming",
+                    t().check_incoming,
+                    remote.incoming != IncomingCheck::None,
+                    cx,
+                    |this| {
+                        this.remote.incoming = match this.remote.incoming {
+                            IncomingCheck::None => IncomingCheck::LsRemote,
+                            _ => IncomingCheck::None,
+                        }
+                    },
+                )
+                .disabled(remote.incoming == IncomingCheck::Fetch),
+            );
+        let tags = div()
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .child(t().fetch_tags)
+            .child(
+                Button::new("settings-fetch-tags")
+                    .small()
+                    .label(format!("{tags_name}  {tags_detail}"))
+                    .trailing_icon(IconName::ChevronDown)
+                    .on_click(cx.listener(|this, event: &ClickEvent, window, cx| {
+                        this.open_fetch_tags(event, window, cx)
+                    })),
+            );
         div()
             .flex()
             .flex_col()
@@ -353,6 +436,7 @@ impl SettingsDialog {
             }))
             .child(commits)
             .child(pushes)
-            .children(updates)
+            .child(updates)
+            .child(tags)
     }
 }

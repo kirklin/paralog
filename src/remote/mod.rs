@@ -1,5 +1,6 @@
 pub mod askpass;
 pub mod dialogs;
+pub mod incoming;
 pub mod operations;
 pub mod push;
 pub mod remotes;
@@ -69,6 +70,7 @@ pub enum RemoteCommand {
     PushUnlessDiverged {
         pushes: Vec<PushSpec>,
         repos: Vec<usize>,
+        check_remote: bool,
     },
     /// Asks what to do about pushes the remote turned down, or brings in the remote's
     /// commits without asking when the settings say so; `attempts` counts the updates made
@@ -119,6 +121,8 @@ pub enum RemoteCommand {
         repo: usize,
         name: String,
     },
+    /// Fetches from the remotes now and then from now on.
+    EnableAutoFetch,
 }
 
 impl RemoteCommand {
@@ -145,6 +149,7 @@ impl RemoteCommand {
             RemoteCommand::RemoveRemote { name, .. } => {
                 fill(t().removing_remote, &[("name", name)])
             }
+            RemoteCommand::EnableAutoFetch => t().enable_auto_fetch.to_owned(),
         }
     }
 }

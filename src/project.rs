@@ -5,17 +5,20 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context as _, Result};
-use gpui::{App, AppContext as _, Context, Entity, EventEmitter, SharedString, Task};
+use gpui::{App, AppContext as _, Context, Entity, EventEmitter, SharedString, Subscription, Task};
 use notify::Watcher as _;
 use rustc_hash::FxHashSet;
 use ui::ToastKind;
-use vcs::command::{Console, GitCommand, Output};
+use vcs::command::{Console, ConsoleLine, GitCommand, Output, Stream};
 use vcs::history::CommitStore;
 use vcs::refs::{self, Refs};
 
 use crate::changes::model::LocalChanges;
 use crate::commands::Command;
+use crate::i18n::t;
 use crate::log::model::RefKind;
+use crate::remote::incoming::{self, RemoteTips};
+use crate::settings::{FetchTags, IncomingCheck, SettingsStore};
 
 /// One repository of the project and what was last read from it.
 #[derive(Clone)]
@@ -122,15 +125,27 @@ pub enum ProjectEvent {
     },
     /// The favorite branches changed.
     FavoritesChanged,
+    /// A check of the remotes learned where their branches are.
+    RemotesChecked,
 }
 
 /// What an operation can do while it runs off the main thread.
 pub struct OperationContext {
     pub repos: Vec<RepoState>,
     pub console: Console,
+    /// Which tags fetching brings, as the settings said when the operation started.
+    pub fetch_tags: FetchTags,
 }
 
 impl OperationContext {
+    /// Runs `git fetch` with `args` in repository `repo`, bringing the tags the settings ask
+    /// for, and fails when git does.
+    pub fn fetch(&self, repo: usize, args: &[&str]) -> Result<Output> {
+        self.git(repo, |git| {
+            git.arg("fetch").args(args).args(self.fetch_tags.flag())
+        })
+    }
+
     /// Runs git in repository `repo` and fails when git does.
     pub fn git(
         &self,
@@ -272,6 +287,13 @@ pub struct Project {
     queue: VecDeque<PendingOperation>,
     next_operation: u64,
     favorites: FxHashSet<(RefKind, String)>,
+    /// Where the remotes' branches are, as the last check of the remotes found.
+    remote_tips: RemoteTips,
+    /// How the remotes are checked now and then, as the settings said when the checks were
+    /// set up.
+    remote_check: IncomingCheck,
+    /// The fetch in the background that waits or runs, by its operation id.
+    background_fetch: Option<u64>,
     _load: Option<Task<()>>,
     _progress: Option<Task<()>>,
     _operation: Option<Task<()>>,
@@ -279,6 +301,9 @@ pub struct Project {
     _watcher: Option<notify::RecommendedWatcher>,
     _watch: Option<Task<()>>,
     _ignore_check: Option<Task<()>>,
+    _remote_checks: Option<Task<()>>,
+    _remote_listing: Option<Task<()>>,
+    _settings: Option<Subscription>,
 }
 
 impl EventEmitter<ProjectEvent> for Project {}
@@ -354,6 +379,9 @@ impl Project {
                 queue: VecDeque::new(),
                 next_operation: 0,
                 favorites,
+                remote_tips: RemoteTips::default(),
+                remote_check: IncomingCheck::None,
+                background_fetch: None,
                 _load: None,
                 _progress: None,
                 _operation: None,
@@ -361,9 +389,18 @@ impl Project {
                 _watcher: None,
                 _watch: None,
                 _ignore_check: None,
+                _remote_checks: None,
+                _remote_listing: None,
+                _settings: None,
             };
             project.reload(cx);
             project.refresh_changes(cx);
+            project.schedule_remote_checks(cx);
+            project._settings = Some(cx.observe_global::<SettingsStore>(|this, cx| {
+                if crate::settings::get(cx).remote.incoming != this.remote_check {
+                    this.schedule_remote_checks(cx);
+                }
+            }));
             project
         });
         project.update(cx, |project, cx| project.watch(cx))?;
@@ -473,10 +510,7 @@ impl Project {
         let Some(operation) = self.queue.pop_front() else {
             return;
         };
-        let context = OperationContext {
-            repos: self.repos.clone(),
-            console: self.console.clone(),
-        };
+        let context = self.operation_context(cx);
         self.running = Some(operation.title.clone());
         cx.notify();
         let id = operation.id;
@@ -487,6 +521,9 @@ impl Project {
             let result = task.await;
             this.update(cx, |this, cx| {
                 this.running = None;
+                if this.background_fetch == Some(id) {
+                    this.background_fetch = None;
+                }
                 this.flush_console(cx);
                 cx.emit(ProjectEvent::OperationFinished {
                     id,
@@ -499,6 +536,95 @@ impl Project {
             })
             .ok();
         }));
+    }
+
+    fn operation_context(&self, cx: &App) -> OperationContext {
+        OperationContext {
+            repos: self.repos.clone(),
+            console: self.console.clone(),
+            fetch_tags: crate::settings::get(cx).remote.fetch_tags,
+        }
+    }
+
+    /// Where the remotes' branches are, as the last check of the remotes found.
+    pub fn remote_tips(&self) -> &RemoteTips {
+        &self.remote_tips
+    }
+
+    /// Whether the branch local branch `name` of repository `repo` tracks moved, at its
+    /// remote, to a commit that isn't fetched yet.
+    pub fn not_fetched(&self, repo: usize, name: &str) -> bool {
+        incoming::not_fetched(&self.remote_tips, repo, &self.repos[repo].refs, name)
+    }
+
+    /// Checks the remotes now and then the way the settings say, the first time soon.
+    fn schedule_remote_checks(&mut self, cx: &mut Context<Self>) {
+        let check = crate::settings::get(cx).remote.incoming;
+        self.remote_check = check;
+        self._remote_checks = (check != IncomingCheck::None).then(|| {
+            cx.spawn(async move |this, cx| {
+                let mut delay = incoming::FIRST_CHECK;
+                loop {
+                    cx.background_executor().timer(delay).await;
+                    delay = incoming::CHECK_INTERVAL;
+                    if this
+                        .update(cx, |this, cx| this.check_remotes(check, cx))
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            })
+        });
+    }
+
+    /// Fetches from the remotes, or asks them where their branches are, without asking the
+    /// user anything.
+    fn check_remotes(&mut self, check: IncomingCheck, cx: &mut Context<Self>) {
+        match check {
+            IncomingCheck::None => {}
+            // A fetch waits for the user's operations, and they wait for it, since both
+            // write the same refs.
+            IncomingCheck::Fetch => {
+                if self.background_fetch.is_none() {
+                    let id = self.run_operation(
+                        t().fetching_in_background,
+                        |context| {
+                            incoming::fetch_quietly(context)?;
+                            Ok(Report::default())
+                        },
+                        cx,
+                    );
+                    self.background_fetch = Some(id);
+                }
+            }
+            IncomingCheck::LsRemote => {
+                let context = self.operation_context(cx);
+                let listed =
+                    cx.background_spawn(async move { incoming::list_remote_tips(&context) });
+                self._remote_listing = Some(cx.spawn(async move |this, cx| {
+                    let listed = listed.await;
+                    this.update(cx, |this, cx| {
+                        match listed {
+                            Ok(tips) => {
+                                this.remote_tips = tips;
+                                cx.emit(ProjectEvent::RemotesChecked);
+                            }
+                            // Git didn't start; what went wrong goes where its output goes.
+                            Err(error) => {
+                                this.console.push(ConsoleLine::Output {
+                                    stream: Stream::Stderr,
+                                    text: format!("{error:#}"),
+                                });
+                                this.flush_console(cx);
+                            }
+                        }
+                        cx.notify();
+                    })
+                    .ok();
+                }));
+            }
+        }
     }
 
     /// Reads the working trees again.

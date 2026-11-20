@@ -12,13 +12,13 @@ use gpui::{
 };
 use ui::{
     Accent, ActiveTheme, Appearance, Button, CODE_FONT_SIZES, CheckState, Checkbox, CodeTheme,
-    ColorPicker, ColorPickerEvent, FileStatus, Look, Radio, TextInput, TextInputEvent, Theme,
-    ThemeMode,
+    ColorPicker, ColorPickerEvent, FileStatus, Look, MODAL_PRIORITY, Popup, Radio, TextInput,
+    TextInputEvent, Theme, ThemeMode,
 };
 
 use super::{
-    CommitSettings, FileColors, FileHistorySettings, LogSettings, PushSettings, UpdateMethod,
-    appearance,
+    CommitSettings, FileColors, FileHistorySettings, LogSettings, PushSettings, RemoteSettings,
+    UpdateMethod, appearance,
 };
 use crate::branches::dialogs::ConfirmDialog;
 use crate::i18n::{Locale, fill, t};
@@ -92,6 +92,7 @@ pub struct SettingsDialog {
     reopen_projects: bool,
     commit: CommitSettings,
     push: PushSettings,
+    remote: RemoteSettings,
     log: LogSettings,
     file_history: FileHistorySettings,
     file_colors: FileColors,
@@ -112,6 +113,7 @@ pub struct SettingsDialog {
     update: Option<UpdateMethod>,
     check: GitCheck,
     problem: Option<SharedString>,
+    popup: Option<Popup>,
     focus_handle: FocusHandle,
     _check_task: Option<Task<()>>,
     _detect_task: Task<()>,
@@ -212,6 +214,7 @@ impl SettingsDialog {
             reopen_projects: settings.reopen_projects,
             commit: settings.commit,
             push: settings.push,
+            remote: settings.remote,
             log: settings.log,
             file_history: settings.file_history,
             file_colors: settings.file_colors.clone(),
@@ -224,6 +227,7 @@ impl SettingsDialog {
             update: state.update,
             check: GitCheck::Untested,
             problem: None,
+            popup: None,
             focus_handle: cx.focus_handle(),
             _check_task: None,
             _detect_task: detect_task,
@@ -237,6 +241,7 @@ impl SettingsDialog {
 
     pub fn select(&mut self, category: Category, cx: &mut Context<Self>) {
         self.category = category;
+        self.popup = None;
         cx.notify();
     }
 
@@ -363,6 +368,7 @@ impl SettingsDialog {
             || commit != settings.commit
             || self.size_limit(cx).is_none()
             || self.push != settings.push
+            || self.remote != settings.remote
             || self.log != settings.log
             || self.file_history != settings.file_history
             || self.file_colors != settings.file_colors
@@ -414,7 +420,7 @@ impl SettingsDialog {
             (self.accent, self.code_theme, self.code_font_size);
         let language = self.language;
         let reopen = self.reopen_projects;
-        let (commit, push) = (self.commit, self.push);
+        let (commit, push, remote) = (self.commit, self.push, self.remote);
         let (log, file_history) = (self.log, self.file_history);
         let file_colors = self.file_colors.clone();
         let program = global.clone();
@@ -428,6 +434,7 @@ impl SettingsDialog {
             settings.git = program;
             settings.commit = commit;
             settings.push = push;
+            settings.remote = remote;
             settings.log = log;
             settings.file_history = file_history;
             settings.file_colors = file_colors;
@@ -793,6 +800,11 @@ impl Render for SettingsDialog {
                             .label(t().ok)
                             .on_click(cx.listener(|this, _, _, cx| this.confirm(cx))),
                     ),
+            )
+            .children(
+                self.popup
+                    .as_ref()
+                    .map(|popup| popup.render_above(MODAL_PRIORITY)),
             )
     }
 }

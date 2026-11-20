@@ -46,12 +46,13 @@ use crate::remote::askpass;
 use crate::remote::dialogs::{
     CredentialsDialog, PullDialog, PushRejectedDialog, UpdateChoice, UpdateProjectDialog,
 };
+use crate::remote::incoming::{Tracking, arrow_count, incoming_tooltip};
 use crate::remote::push::{DefineRemote, PushDialog};
 use crate::remote::remotes::{RemoteRequested, RemotesDialog};
 use crate::remote::{PushSpec, RemoteCommand};
 use crate::revision::{RevisionEvent, RevisionView};
 use crate::settings::dialog::{Category, SettingsApplied, SettingsDialog, restart_question};
-use crate::settings::{self, SavedTab, SavedWindow, SettingsStore, UpdateMethod};
+use crate::settings::{self, IncomingCheck, SavedTab, SavedWindow, SettingsStore, UpdateMethod};
 use crate::stash::StashCommand;
 use crate::stash::dialogs::{StashBranchDialog, StashDialog};
 use crate::stash::panel::{StashPanel, StashPanelEvent};
@@ -266,6 +267,8 @@ impl Workspace {
                     }
                     LogViewEvent::Command(command) => this.run_command(command.clone(), window, cx),
                     LogViewEvent::DataChanged => {
+                        // The arrows of the current branch come from the new history.
+                        cx.notify();
                         if let Some(command) = this.pending_push.take() {
                             this.run_remote_command(command, window, cx);
                         }
@@ -1096,7 +1099,9 @@ impl Workspace {
                     self.pending_push = Some(RemoteCommand::PushAfterCommit { repos });
                     return;
                 };
-                let push = settings::get(cx).push;
+                let settings = settings::get(cx);
+                let push = settings.push;
+                let check_remote = settings.remote.incoming != IncomingCheck::None;
                 let state = settings::project(cx, project.read(cx).root());
                 let protected = ProtectedBranches::of(&state);
                 let states = project.read(cx).repos().to_vec();
@@ -1137,7 +1142,11 @@ impl Workspace {
                         up_to: None,
                     }
                 } else {
-                    RemoteCommand::PushUnlessDiverged { pushes, repos }
+                    RemoteCommand::PushUnlessDiverged {
+                        pushes,
+                        repos,
+                        check_remote,
+                    }
                 };
                 self.run_remote_command(command, window, cx);
             }
@@ -1292,6 +1301,25 @@ impl Workspace {
                     cx.notify();
                 }
             },
+            // A fetch the user runs offers, a few times, to fetch automatically.
+            RemoteCommand::Fetch { repos } => {
+                let remote = settings::get(cx).remote;
+                let offer = remote.incoming != IncomingCheck::Fetch
+                    && remote.auto_fetch_offers < settings::MAX_AUTO_FETCH_OFFERS;
+                project.update(cx, |project, cx| {
+                    project.run_operation(
+                        t().fetching,
+                        move |context| crate::remote::operations::fetch(context, &repos, offer),
+                        cx,
+                    );
+                });
+            }
+            RemoteCommand::EnableAutoFetch => {
+                settings::update(cx, |settings| {
+                    settings.remote.incoming = IncomingCheck::Fetch
+                });
+                self.show_notice(Notice::new(t().auto_fetch_enabled), window, cx);
+            }
             command => {
                 project.update(cx, |project, cx| {
                     project.run_operation(
@@ -1855,6 +1883,12 @@ impl Workspace {
         match result {
             Ok(report) => {
                 if let Some(notice) = &report.notice {
+                    let offers_auto_fetch = notice.actions.iter().any(|action| {
+                        action.command == Command::Remote(RemoteCommand::EnableAutoFetch)
+                    });
+                    if offers_auto_fetch {
+                        settings::update(cx, |settings| settings.remote.auto_fetch_offers += 1);
+                    }
                     let workspace = cx.entity().downgrade();
                     let actions = notice
                         .actions
@@ -1862,12 +1896,18 @@ impl Workspace {
                         .map(|action| {
                             let workspace = workspace.clone();
                             let command = action.command.clone();
+                            // The command runs after the notices are done with the click,
+                            // since it may show a notice of its own.
                             ToastAction::new(action.label.clone(), move |window, cx| {
-                                workspace
-                                    .update(cx, |this, cx| {
-                                        this.run_command(command.clone(), window, cx)
-                                    })
-                                    .ok();
+                                let workspace = workspace.clone();
+                                let command = command.clone();
+                                window.defer(cx, move |window, cx| {
+                                    workspace
+                                        .update(cx, |this, cx| {
+                                            this.run_command(command, window, cx)
+                                        })
+                                        .ok();
+                                });
                             })
                         })
                         .collect();
@@ -2019,7 +2059,38 @@ impl Workspace {
         self.activate(next, window, cx);
     }
 
+    /// How the current branches stand against their upstreams.
+    fn current_tracking(&self, cx: &App) -> Tracking {
+        let project = self.project.read(cx);
+        let data = self.log.read(cx).data();
+        let mut tracking = Tracking::default();
+        for (repo, state) in project.repos().iter().enumerate() {
+            let Some(name) = state.refs.head.branch() else {
+                continue;
+            };
+            let has_upstream = state
+                .refs
+                .branch(name)
+                .is_some_and(|branch| branch.upstream.is_some());
+            if !has_upstream {
+                continue;
+            }
+            if let Some((ahead, behind)) =
+                data.and_then(|data| data.tracking.get(&(repo, name.to_owned())))
+            {
+                tracking.outgoing += ahead;
+                tracking.incoming += behind;
+            }
+            tracking.not_fetched |= project.not_fetched(repo, name);
+            tracking.last_fetch = tracking
+                .last_fetch
+                .max(crate::remote::incoming::last_fetch(&state.repo));
+        }
+        tracking
+    }
+
     fn render_title_bar(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let tracking = self.current_tracking(cx);
         let theme = cx.theme();
         let project = self.project.read(cx);
         let repos = project.repos();
@@ -2072,6 +2143,43 @@ impl Workspace {
                     .hover(|style| style.bg(theme.hover))
                     .child(Icon::new(IconName::GitBranch).size(px(14.)))
                     .child(branch)
+                    .when(tracking.incoming > 0 || tracking.not_fetched, |this| {
+                        this.child(
+                            div()
+                                .id("branch-incoming")
+                                .debug_selector(|| "branch-incoming".to_owned())
+                                .flex()
+                                .items_center()
+                                .text_size(px(11.))
+                                .text_color(theme.accent_text)
+                                .child(Icon::new(IconName::ArrowDown).size(px(11.)))
+                                .when(tracking.incoming > 0, |this| {
+                                    this.child(arrow_count(tracking.incoming))
+                                })
+                                .tooltip(ui::Tooltip::text(incoming_tooltip(
+                                    tracking.incoming,
+                                    tracking.not_fetched,
+                                    tracking.last_fetch,
+                                ))),
+                        )
+                    })
+                    .when(tracking.outgoing > 0, |this| {
+                        this.child(
+                            div()
+                                .id("branch-outgoing")
+                                .debug_selector(|| "branch-outgoing".to_owned())
+                                .flex()
+                                .items_center()
+                                .text_size(px(11.))
+                                .text_color(theme.git_added)
+                                .child(Icon::new(IconName::ArrowUp).size(px(11.)))
+                                .child(arrow_count(tracking.outgoing))
+                                .tooltip(ui::Tooltip::text(fill(
+                                    t().ahead_tooltip,
+                                    &[("count", &tracking.outgoing)],
+                                ))),
+                        )
+                    })
                     .when_some(stopped, |this, operation| {
                         this.child(
                             div()
