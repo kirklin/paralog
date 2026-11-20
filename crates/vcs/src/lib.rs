@@ -12,6 +12,7 @@ pub mod partial;
 pub mod refs;
 pub mod repo;
 pub mod search;
+pub mod shell;
 pub mod stash;
 pub mod status;
 pub mod tree;

@@ -2,8 +2,8 @@ use std::ffi::{OsStr, OsString};
 use std::io::{BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result};
@@ -206,6 +206,41 @@ fn base_environment(command: &mut Command) {
 /// Extra environment for every command, such as the program that answers password prompts.
 static EXTRA_ENVIRONMENT: Mutex<Vec<(OsString, OsString)>> = Mutex::new(Vec::new());
 
+/// Whether commands run in the environment of the user's login shell, which
+/// [`LOGIN_ENVIRONMENT`] holds once it is read.
+static LOGIN_EXPECTED: AtomicBool = AtomicBool::new(false);
+
+/// The environment of the user's login shell, or why it could not be read.
+static LOGIN_ENVIRONMENT: OnceLock<Result<Vec<(OsString, OsString)>, String>> = OnceLock::new();
+
+/// Reads the environment login shell `shell` sets up, in the background, for every later
+/// command to run in, as from a terminal; commands that start before it is read wait for it.
+pub fn use_login_environment(shell: PathBuf) {
+    LOGIN_EXPECTED.store(true, Ordering::SeqCst);
+    std::thread::spawn(move || {
+        let environment =
+            crate::shell::login_environment(&shell).map_err(|error| format!("{error:#}"));
+        LOGIN_ENVIRONMENT
+            .set(environment)
+            .expect("the login environment is read once");
+    });
+}
+
+/// Gives `process` the environment of the login shell when commands run in it, waiting
+/// while it is read.
+fn login_environment(process: &mut Command) -> Result<()> {
+    if !LOGIN_EXPECTED.load(Ordering::SeqCst) {
+        return Ok(());
+    }
+    match LOGIN_ENVIRONMENT.wait() {
+        Ok(variables) => {
+            process.envs(variables.iter().map(|(name, value)| (name, value)));
+            Ok(())
+        }
+        Err(error) => anyhow::bail!("the environment of the login shell can't be read: {error}"),
+    }
+}
+
 /// The Git program the user chose; `git` found on the search path when unset.
 static PROGRAM: Mutex<Option<PathBuf>> = Mutex::new(None);
 
@@ -224,7 +259,9 @@ pub fn program() -> PathBuf {
 
 /// The version `program` reports, such as `2.47.1`, or why it could not be run.
 pub fn version(program: &Path) -> Result<String> {
-    let output = Command::new(program)
+    let mut command = Command::new(program);
+    login_environment(&mut command)?;
+    let output = command
         .arg("--version")
         .stdin(Stdio::null())
         .output()
@@ -302,6 +339,7 @@ fn run_watched(
         })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    login_environment(&mut process)?;
     base_environment(&mut process);
     for (key, value) in EXTRA_ENVIRONMENT.lock().iter() {
         process.env(key, value);
