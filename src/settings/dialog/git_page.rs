@@ -7,7 +7,7 @@ use ui::{
 
 use super::{GitCheck, SettingsDialog, group, hint, indented};
 use crate::i18n::{fill, t};
-use crate::settings::{FetchTags, IncomingCheck, UpdateMethod};
+use crate::settings::{FetchTags, IncomingCheck, StashDiff, UpdateMethod};
 
 /// The name and the description of each way of fetching tags.
 fn fetch_tags_text(mode: FetchTags) -> (&'static str, &'static str) {
@@ -162,6 +162,14 @@ impl SettingsDialog {
                 .label(label)
                 .on_click(cx.listener(move |this, _, _, cx| this.set_update(update, cx)))
         };
+        let stash_choice =
+            |id: &'static str, label: &'static str, diff: StashDiff, cx: &mut Context<Self>| {
+                Radio::new(id, remote.stash_diff == diff)
+                    .label(label)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.change(|this| this.remote.stash_diff = diff, cx)
+                    }))
+            };
         let (tags_name, tags_detail) = fetch_tags_text(remote.fetch_tags);
         let program = div()
             .flex()
@@ -423,6 +431,21 @@ impl SettingsDialog {
                         this.open_fetch_tags(event, window, cx)
                     })),
             );
+        let stash = group(t().stash, cx).child(t().stash_diff_title).child(
+            indented()
+                .child(stash_choice(
+                    "settings-stash-local",
+                    t().stash_diff_local,
+                    StashDiff::Local,
+                    cx,
+                ))
+                .child(stash_choice(
+                    "settings-stash-parent",
+                    t().stash_diff_parent,
+                    StashDiff::Parent,
+                    cx,
+                )),
+        );
         div()
             .flex()
             .flex_col()
@@ -438,5 +461,6 @@ impl SettingsDialog {
             .child(pushes)
             .child(updates)
             .child(tags)
+            .child(stash)
     }
 }

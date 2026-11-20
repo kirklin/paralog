@@ -490,11 +490,22 @@ impl DiffView {
         }
         let key = FileKey::new(request.repo, request.path.clone());
         let changes = self.changes.read(cx);
+        let change = changes.change(&key);
+        let head = change.and_then(|change| change.head.map(|version| version.id));
+        // Hunks are unstaged or go into a commit only when the comparison starts from
+        // `HEAD`, as a stash or an old commit compared with the working tree doesn't.
+        let from_head = match &request.old {
+            Source::Head => true,
+            Source::Empty => head.is_none(),
+            Source::Blob(id) => head == Some(*id),
+            Source::Index | Source::Worktree => false,
+        };
         match (&request.old, &request.new) {
             (Source::Index, Source::Worktree) => Some((HunkUse::Stage, key)),
-            (_, Source::Index) => Some((HunkUse::Unstage, key)),
-            (_, Source::Worktree) if !changes.is_merging(key.repo) => {
-                let head = changes.change(&key)?.head.map(|version| version.id);
+            (_, Source::Index) if from_head => Some((HunkUse::Unstage, key)),
+            (_, Source::Worktree)
+                if from_head && change.is_some() && !changes.is_merging(key.repo) =>
+            {
                 Some((HunkUse::Commit { head }, key))
             }
             _ => None,

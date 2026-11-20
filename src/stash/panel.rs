@@ -20,6 +20,7 @@ use crate::file_icon::{change_color, file_icon};
 use crate::format::{relative_time, short_hash};
 use crate::i18n::t;
 use crate::project::{Project, ProjectEvent};
+use crate::settings::StashDiff;
 
 const ROW_HEIGHT: Pixels = px(24.);
 
@@ -244,7 +245,8 @@ impl StashPanel {
         cx.notify();
     }
 
-    /// Compares the files of the stash of `row`, starting at `row`'s file.
+    /// Compares the files of the stash of `row`, starting at `row`'s file: each with the file
+    /// in the working tree, or with the commit the stash was made on, as the settings say.
     pub fn open_file(&mut self, row: usize, cx: &mut Context<Self>) {
         let Some(Row::File {
             item,
@@ -271,21 +273,36 @@ impl StashPanel {
         } else {
             file
         };
+        let with_parent = crate::settings::get(cx).remote.stash_diff == StashDiff::Parent;
         let requests = contents
             .tracked
             .iter()
             .chain(&contents.untracked)
-            .map(|change| DiffRequest {
-                repo: stash.repo,
-                path: change.path.clone(),
-                old_path: change
-                    .old_path
-                    .clone()
-                    .unwrap_or_else(|| change.path.clone()),
-                old: source(change.old.as_ref()),
-                new: source(change.new.as_ref()),
-                old_label: base_label.clone(),
-                new_label: stash_label.clone(),
+            .map(|change| {
+                if with_parent {
+                    DiffRequest {
+                        repo: stash.repo,
+                        path: change.path.clone(),
+                        old_path: change
+                            .old_path
+                            .clone()
+                            .unwrap_or_else(|| change.path.clone()),
+                        old: source(change.old.as_ref()),
+                        new: source(change.new.as_ref()),
+                        old_label: base_label.clone(),
+                        new_label: stash_label.clone(),
+                    }
+                } else {
+                    DiffRequest {
+                        repo: stash.repo,
+                        path: change.path.clone(),
+                        old_path: change.path.clone(),
+                        old: source(change.new.as_ref()),
+                        new: Source::Worktree,
+                        old_label: stash_label.clone(),
+                        new_label: t().local.into(),
+                    }
+                }
             })
             .collect();
         cx.emit(StashPanelEvent::OpenDiff { requests, index });

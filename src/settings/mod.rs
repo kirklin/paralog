@@ -256,12 +256,24 @@ impl FetchTags {
     }
 }
 
-/// How the app works with remotes.
+/// What a stash is compared with when its differences show.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum StashDiff {
+    /// The file in the working tree now.
+    #[default]
+    Local,
+    /// The commit the stash was made on.
+    Parent,
+}
+
+/// How the app works with remotes and stashes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RemoteSettings {
     pub incoming: IncomingCheck,
     pub fetch_tags: FetchTags,
+    pub stash_diff: StashDiff,
     /// How many times a fetch the user ran offered to fetch automatically.
     pub auto_fetch_offers: u8,
 }

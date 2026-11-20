@@ -1,6 +1,8 @@
 mod support;
 
 use gpui::{Entity, TestAppContext, VisualTestContext};
+use paralog::diff::Source;
+use paralog::settings::{self, StashDiff};
 use paralog::stash::StashCommand;
 use paralog::stash::dialogs::{StashBranchDialog, StashDialog};
 use paralog::workspace::{Tab, Workspace};
@@ -102,18 +104,47 @@ fn a_stash_opens_to_its_files_and_compares_them(cx: &mut TestAppContext) {
             (1, "todo.txt".to_owned()),
         ]
     );
-    workspace.update(cx, |workspace, cx| {
-        workspace
-            .stash_panel()
-            .update(cx, |panel, cx| panel.open_file(2, cx))
+    let open = |row: usize, cx: &mut VisualTestContext| {
+        workspace.update(cx, |workspace, cx| {
+            workspace
+                .stash_panel()
+                .update(cx, |panel, cx| panel.open_file(row, cx))
+        });
+        cx.run_until_parked();
+        workspace.read_with(cx, |workspace, cx| {
+            let request = workspace
+                .active_diff()
+                .and_then(|diff| diff.read(cx).request().cloned())
+                .expect("a comparison is open");
+            (
+                request.path,
+                request.new == Source::Worktree,
+                request.old_label.to_string(),
+                request.new_label.to_string(),
+            )
+        })
+    };
+    assert_eq!(
+        open(2, cx),
+        (
+            "todo.txt".to_owned(),
+            true,
+            "stash@{0}".to_owned(),
+            "本地".to_owned()
+        ),
+        "a stash compares with the working tree first"
+    );
+
+    cx.update(|_, cx| {
+        settings::update(cx, |settings| {
+            settings.remote.stash_diff = StashDiff::Parent
+        })
     });
-    cx.run_until_parked();
-    let shown = workspace.read_with(cx, |workspace, cx| {
-        workspace
-            .active_diff()
-            .and_then(|diff| diff.read(cx).request().map(|request| request.path.clone()))
-    });
-    assert_eq!(shown.as_deref(), Some("todo.txt"));
+    let base = fixture.git(&["rev-parse", "--short=8", "stash@{0}^"]);
+    assert_eq!(
+        open(1, cx),
+        ("notes.txt".to_owned(), false, base, "stash@{0}".to_owned())
+    );
 }
 
 #[gpui::test]
