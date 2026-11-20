@@ -22,7 +22,7 @@ pub enum FileMode {
 }
 
 impl FileMode {
-    fn from_kind(kind: EntryKind) -> Option<Self> {
+    pub(crate) fn from_kind(kind: EntryKind) -> Option<Self> {
         match kind {
             EntryKind::Blob => Some(FileMode::Regular),
             EntryKind::BlobExecutable => Some(FileMode::Executable),

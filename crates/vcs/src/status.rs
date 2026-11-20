@@ -1,0 +1,260 @@
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+
+use anyhow::{Context as _, Result};
+use bstr::{BStr, ByteSlice};
+use gix::dir::entry::{Kind as DiskKind, Status as DiskStatus};
+use gix::dir::walk::EmissionMode;
+use gix::status::UntrackedFiles;
+use gix::status::index_worktree::Item as WorktreeItem;
+use gix::status::plumbing::index_as_worktree_with_renames::Summary;
+
+use crate::Repo;
+use crate::changes::{FileMode, Version};
+
+/// How a tracked file differs from `HEAD`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum StatusKind {
+    Added,
+    Modified,
+    Deleted,
+    /// Moved from `old_path`, with or without edits.
+    Renamed,
+    /// A merge left both sides of the file to choose from.
+    Conflicted,
+}
+
+/// A tracked file whose working tree version differs from `HEAD`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LocalChange {
+    pub kind: StatusKind,
+    pub path: String,
+    /// Where a renamed file was in `HEAD`.
+    pub old_path: Option<String>,
+    /// The file in `HEAD`; new files have none.
+    pub head: Option<Version>,
+    /// Whether the index holds something other than `HEAD` for the file.
+    pub staged: bool,
+    /// Whether the working tree holds something other than the index.
+    pub unstaged: bool,
+}
+
+/// What differs between `HEAD`, the index and the working tree of a repository.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Status {
+    /// Tracked files that differ from `HEAD`, by path.
+    pub changes: Vec<LocalChange>,
+    /// Files Git does not track, by path.
+    pub untracked: Vec<String>,
+    /// Ignored files, and ignored folders as `folder/`, when asked for.
+    pub ignored: Vec<String>,
+}
+
+/// What the index holds compared with `HEAD`.
+enum Staged {
+    Added,
+    Deleted(Version),
+    Modified(Version),
+    Renamed { from: String, head: Version },
+}
+
+/// What the working tree holds compared with the index.
+enum Unstaged {
+    Modified(Option<Version>),
+    Removed(Option<Version>),
+    Conflict,
+    IntentToAdd,
+}
+
+fn index_version(id: &gix::oid, mode: gix::index::entry::Mode) -> Option<Version> {
+    let kind = mode.to_tree_entry_mode()?.kind();
+    Some(Version {
+        id: id.to_owned(),
+        mode: FileMode::from_kind(kind)?,
+    })
+}
+
+fn text(path: &BStr) -> String {
+    path.to_str_lossy().into_owned()
+}
+
+/// Compares `HEAD`, the index and the working tree of `repo`, listing each untracked file
+/// and, when `with_ignored` holds, the ignored ones. Stops early once `cancel` is set.
+pub fn read(repo: &Repo, with_ignored: bool, cancel: Arc<AtomicBool>) -> Result<Status> {
+    let gix = repo.gix();
+    let mut platform = gix
+        .status(gix::progress::Discard)
+        .context("the status of the working tree can be read")?
+        .untracked_files(UntrackedFiles::Files)
+        .should_interrupt_owned(cancel);
+    if with_ignored {
+        platform = platform
+            .dirwalk_options(|options| options.emit_ignored(Some(EmissionMode::CollapseDirectory)));
+    }
+    let mut staged: BTreeMap<String, Staged> = BTreeMap::new();
+    let mut unstaged: BTreeMap<String, Unstaged> = BTreeMap::new();
+    let mut status = Status::default();
+    let items = platform
+        .into_iter(None)
+        .context("the status of the working tree can be read")?;
+    for item in items {
+        let item = item.context("the status of the working tree can be read")?;
+        match item {
+            gix::status::Item::TreeIndex(change) => {
+                use gix::diff::index::ChangeRef;
+                match change {
+                    ChangeRef::Addition { location, .. } => {
+                        staged.insert(text(&location), Staged::Added);
+                    }
+                    ChangeRef::Deletion {
+                        location,
+                        entry_mode,
+                        id,
+                        ..
+                    } => {
+                        if let Some(head) = index_version(&id, entry_mode) {
+                            staged.insert(text(&location), Staged::Deleted(head));
+                        }
+                    }
+                    ChangeRef::Modification {
+                        location,
+                        previous_entry_mode,
+                        previous_id,
+                        ..
+                    } => {
+                        if let Some(head) = index_version(&previous_id, previous_entry_mode) {
+                            staged.insert(text(&location), Staged::Modified(head));
+                        }
+                    }
+                    ChangeRef::Rewrite {
+                        source_location,
+                        source_entry_mode,
+                        source_id,
+                        location,
+                        copy,
+                        ..
+                    } => {
+                        let head = index_version(&source_id, source_entry_mode);
+                        let entry = match (copy, head) {
+                            (false, Some(head)) => Staged::Renamed {
+                                from: text(&source_location),
+                                head,
+                            },
+                            _ => Staged::Added,
+                        };
+                        staged.insert(text(&location), entry);
+                    }
+                }
+            }
+            gix::status::Item::IndexWorktree(item) => {
+                let summary = item.summary();
+                match item {
+                    WorktreeItem::Modification {
+                        entry, rela_path, ..
+                    } => {
+                        let index = index_version(&entry.id, entry.mode);
+                        let entry = match summary {
+                            Some(Summary::Conflict) => Unstaged::Conflict,
+                            Some(Summary::Removed) => Unstaged::Removed(index),
+                            Some(Summary::Modified | Summary::TypeChange) => {
+                                Unstaged::Modified(index)
+                            }
+                            Some(Summary::IntentToAdd) => Unstaged::IntentToAdd,
+                            _ => continue,
+                        };
+                        unstaged.insert(text(rela_path.as_ref()), entry);
+                    }
+                    WorktreeItem::DirectoryContents { entry, .. } => {
+                        if entry.disk_kind == Some(DiskKind::Repository) {
+                            continue;
+                        }
+                        let path = text(entry.rela_path.as_ref());
+                        match entry.status {
+                            DiskStatus::Untracked => status.untracked.push(path),
+                            DiskStatus::Ignored(_) => {
+                                if entry.disk_kind == Some(DiskKind::Directory) {
+                                    status.ignored.push(format!("{path}/"));
+                                } else {
+                                    status.ignored.push(path);
+                                }
+                            }
+                            DiskStatus::Pruned | DiskStatus::Tracked => {}
+                        }
+                    }
+                    WorktreeItem::Rewrite { .. } => {
+                        unreachable!(
+                            "renames between the index and the working tree are not tracked"
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    let mut paths: Vec<&String> = staged.keys().chain(unstaged.keys()).collect();
+    paths.sort_unstable();
+    paths.dedup();
+    let head_tree = match gix.head_tree() {
+        Ok(tree) => Some(tree),
+        Err(_) if gix.head()?.is_unborn() => None,
+        Err(error) => return Err(error).context("the tree of HEAD can be read"),
+    };
+    for path in paths {
+        let index = staged.get(path);
+        let worktree = unstaged.get(path);
+        let change = |kind, old_path, head| LocalChange {
+            kind,
+            path: path.clone(),
+            old_path,
+            head,
+            staged: index.is_some(),
+            unstaged: worktree.is_some(),
+        };
+        let change = match (index, worktree) {
+            (_, Some(Unstaged::Conflict)) => {
+                let head = match &head_tree {
+                    Some(tree) => tree
+                        .lookup_entry_by_path(path)
+                        .with_context(|| format!("{path} can be looked up in HEAD"))?
+                        .and_then(|entry| {
+                            Some(Version {
+                                id: entry.object_id(),
+                                mode: FileMode::from_kind(entry.mode().kind())?,
+                            })
+                        }),
+                    None => None,
+                };
+                change(StatusKind::Conflicted, None, head)
+            }
+            (Some(Staged::Added), Some(Unstaged::Removed(_))) => continue,
+            (Some(Staged::Added), _) | (None, Some(Unstaged::IntentToAdd)) => {
+                change(StatusKind::Added, None, None)
+            }
+            (Some(Staged::Deleted(head)), _) => change(StatusKind::Deleted, None, Some(*head)),
+            (Some(Staged::Modified(head)), Some(Unstaged::Removed(_))) => {
+                change(StatusKind::Deleted, None, Some(*head))
+            }
+            (Some(Staged::Modified(head)), _) => change(StatusKind::Modified, None, Some(*head)),
+            (Some(Staged::Renamed { from, head }), Some(Unstaged::Removed(_))) => LocalChange {
+                kind: StatusKind::Deleted,
+                path: from.clone(),
+                old_path: None,
+                head: Some(*head),
+                staged: true,
+                unstaged: true,
+            },
+            (Some(Staged::Renamed { from, head }), _) => {
+                change(StatusKind::Renamed, Some(from.clone()), Some(*head))
+            }
+            (None, Some(Unstaged::Modified(head))) => change(StatusKind::Modified, None, *head),
+            (None, Some(Unstaged::Removed(head))) => change(StatusKind::Deleted, None, *head),
+            (None, None) => unreachable!("every path comes from one of the two lists"),
+        };
+        status.changes.push(change);
+    }
+    status.changes.sort_by(|a, b| a.path.cmp(&b.path));
+    status.untracked.sort_unstable();
+    status.ignored.sort_unstable();
+    Ok(status)
+}

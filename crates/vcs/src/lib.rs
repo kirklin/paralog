@@ -7,6 +7,7 @@ pub mod history;
 pub mod refs;
 pub mod repo;
 pub mod search;
+pub mod status;
 pub mod tree;
 
 pub use gix::ObjectId;
