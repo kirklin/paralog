@@ -303,3 +303,13 @@ pub fn any_relevant(repo: &Repo, paths: &[String]) -> Result<bool> {
     }
     Ok(false)
 }
+
+/// Whether the index holds files that are still in conflict.
+pub fn has_conflicts(repo: &Repo) -> Result<bool> {
+    let gix = repo.gix();
+    let index = gix.index_or_empty().context("the index can be read")?;
+    Ok(index
+        .entries()
+        .iter()
+        .any(|entry| entry.stage() != gix::index::entry::Stage::Unconflicted))
+}

@@ -197,6 +197,7 @@ fn merge_conflicts_are_reported_with_the_head_version() {
     let repo = TestRepo::new();
     repo.write("shared.txt", "base\n");
     repo.commit("base");
+    assert!(!status::has_conflicts(&Repo::open(repo.path()).unwrap()).unwrap());
     repo.git(&["switch", "-q", "-c", "topic"]);
     repo.write("shared.txt", "topic\n");
     repo.commit("topic");
@@ -211,6 +212,7 @@ fn merge_conflicts_are_reported_with_the_head_version() {
         .output()
         .unwrap();
     assert!(!output.status.success(), "the merge stops at the conflict");
+    assert!(status::has_conflicts(&Repo::open(repo.path()).unwrap()).unwrap());
 
     let status = read(&repo, false);
     assert_eq!(

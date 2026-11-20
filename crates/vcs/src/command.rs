@@ -205,9 +205,14 @@ fn base_environment(command: &mut Command) {
 /// Extra environment for every command, such as the program that answers password prompts.
 static EXTRA_ENVIRONMENT: Mutex<Vec<(OsString, OsString)>> = Mutex::new(Vec::new());
 
-/// Sets environment variables every later command gets.
+/// Sets environment variables every later command gets, replacing earlier values of the same
+/// variables and keeping the others.
 pub fn set_environment(variables: Vec<(OsString, OsString)>) {
-    *EXTRA_ENVIRONMENT.lock() = variables;
+    let mut environment = EXTRA_ENVIRONMENT.lock();
+    for (key, value) in variables {
+        environment.retain(|(existing, _)| *existing != key);
+        environment.push((key, value));
+    }
 }
 
 /// Runs `command`, writing it and its output to `console` as it goes.
