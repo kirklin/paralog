@@ -1,7 +1,10 @@
 use gpui::{App, BoxShadow, Global, Hsla, Pixels, SharedString, WindowAppearance, point, px, rgb};
 
 /// Which palette the user asked for. `System` follows the window appearance.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "kebab-case")]
 pub enum ThemeMode {
     #[default]
     System,

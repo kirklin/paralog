@@ -13,6 +13,7 @@ mod scrollbar;
 mod splitter;
 mod text_input;
 mod theme;
+mod title_bar;
 mod toast;
 mod tooltip;
 
@@ -35,6 +36,7 @@ pub use scrollbar::*;
 pub use splitter::*;
 pub use text_input::*;
 pub use theme::*;
+pub use title_bar::*;
 pub use toast::*;
 pub use tooltip::*;
 

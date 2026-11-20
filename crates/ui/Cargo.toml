@@ -8,5 +8,6 @@ publish.workspace = true
 [dependencies]
 gpui.workspace = true
 lucide-icons.workspace = true
+serde.workspace = true
 smallvec.workspace = true
 unicode-segmentation.workspace = true

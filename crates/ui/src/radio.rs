@@ -50,8 +50,10 @@ impl RenderOnce for Radio {
     fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
         let theme = cx.theme();
         let disabled = self.disabled;
+        let selector = self.id.clone();
         div()
             .id(self.id)
+            .debug_selector(move || format!("radio-{selector}"))
             .flex()
             .flex_none()
             .items_center()

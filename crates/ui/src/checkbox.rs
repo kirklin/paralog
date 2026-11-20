@@ -83,8 +83,10 @@ impl RenderOnce for Checkbox {
             CheckState::Unchecked => None,
         };
         let disabled = self.disabled;
+        let selector = self.id.clone();
         div()
             .id(self.id)
+            .debug_selector(move || format!("checkbox-{selector}"))
             .flex()
             .flex_none()
             .items_center()
