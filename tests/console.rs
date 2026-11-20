@@ -73,10 +73,12 @@ fn operations_run_in_order_and_report_in_notices_and_the_console(cx: &mut TestAp
         assert_eq!(
             commands,
             [
+                "git version",
                 format!("git tag -a v9.9.9 -m '{LONG_MESSAGE}'").as_str(),
                 "git branch -d no-such-branch",
                 "git branch topic"
-            ]
+            ],
+            "the window checks Git as it opens"
         );
         assert!(
             lines
@@ -97,12 +99,13 @@ fn operations_run_in_order_and_report_in_notices_and_the_console(cx: &mut TestAp
             .as_ref()
             .is_some_and(|detail| detail.contains("branch 'no-such-branch' not found"))
     );
-    // Three commands, what the failing one printed, and the line saying it failed; the
-    // commands that succeeded show no closing line.
+    // The Git check with the version it printed, three commands, what the failing one
+    // printed, and the line saying it failed; the commands that succeeded show no closing
+    // line.
     let shown_lines = workspace.read_with(cx, |workspace, cx| {
         workspace.console().read(cx).line_count()
     });
-    assert_eq!(shown_lines, 5);
+    assert_eq!(shown_lines, 7);
 
     let details = cx
         .debug_bounds("toast-action-查看详情")
@@ -207,12 +210,14 @@ fn selects_lines_with_the_mouse_and_copies_them(cx: &mut TestAppContext) {
     cx.dispatch_action(ui::SelectAll);
     let all = copied(cx);
     let lines: Vec<&str> = all.lines().collect();
-    assert_eq!(lines.len(), 2, "{all}");
-    assert!(lines[0].ends_with("] git branch topic"), "{all}");
-    assert!(lines[1].ends_with("] git branch second"), "{all}");
+    assert_eq!(lines.len(), 4, "{all}");
+    assert!(lines[0].ends_with("] git version"), "{all}");
+    assert!(lines[1].starts_with("git version "), "{all}");
+    assert!(lines[2].ends_with("] git branch topic"), "{all}");
+    assert!(lines[3].ends_with("] git branch second"), "{all}");
 
     let start = point(bounds.left() + px(2.), row(0));
-    let end = point(bounds.right() - px(40.), row(1));
+    let end = point(bounds.right() - px(40.), row(3));
     cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::none());
     cx.simulate_mouse_move(end, Some(MouseButton::Left), Modifiers::none());
     cx.simulate_mouse_up(end, MouseButton::Left, Modifiers::none());
@@ -232,8 +237,8 @@ fn selects_lines_with_the_mouse_and_copies_them(cx: &mut TestAppContext) {
             .shape_line("m".into(), size, &[run], None)
             .width
     });
-    let column = lines[1].find("second").unwrap() as f32 + 2.5;
-    let word = point(bounds.left() + px(12.) + width * column, row(1));
+    let column = lines[3].find("second").unwrap() as f32 + 2.5;
+    let word = point(bounds.left() + px(12.) + width * column, row(3));
     cx.simulate_event(MouseDownEvent {
         button: MouseButton::Left,
         position: word,

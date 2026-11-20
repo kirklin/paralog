@@ -273,14 +273,73 @@ pub fn version(program: &Path) -> Result<String> {
         program.display(),
         String::from_utf8_lossy(&output.stderr).trim()
     );
-    let version = text.trim().strip_prefix("git version ").with_context(|| {
-        format!(
-            "{} is not Git: it says {:?}",
-            program.display(),
-            text.trim()
-        )
-    })?;
-    Ok(version.to_owned())
+    reported_version(&text, program)
+}
+
+/// The oldest Git the app works with: merging and pulling with `--autostash` came in 2.27.
+pub const OLDEST_GIT: [u32; 3] = [2, 27, 0];
+
+/// What keeps the Git program from being used.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GitProblem {
+    /// It can't be run, or it is not Git; why, in words.
+    Unusable(String),
+    /// It is older than [`OLDEST_GIT`]; its version as it reports it.
+    TooOld(String),
+}
+
+/// Runs `program version` in `root` the way every command runs, written to `console` under
+/// `label`, and gives the version the program reports, such as `2.47.1`, or what keeps it
+/// from being used.
+pub fn check_git(
+    program: &Path,
+    root: &Path,
+    label: &str,
+    console: &Console,
+) -> Result<String, GitProblem> {
+    let command = GitCommand::new(root).arg("version");
+    let unusable = |error: anyhow::Error| GitProblem::Unusable(format!("{error:#}"));
+    let output = match run_watched(program, &command, label, console, None, None) {
+        Ok(output) => output.expect("a command nobody can stop runs to its end"),
+        Err(error) => {
+            // Nothing ran to print why, so the console tells it.
+            let reason = format!("{error:#}");
+            console.push(ConsoleLine::Output {
+                stream: Stream::Stderr,
+                text: reason.clone(),
+            });
+            return Err(GitProblem::Unusable(reason));
+        }
+    };
+    let output = output.check(&command).map_err(unusable)?;
+    let version = reported_version(&output.stdout, program).map_err(unusable)?;
+    if version_numbers(&version) < OLDEST_GIT {
+        return Err(GitProblem::TooOld(version));
+    }
+    Ok(version)
+}
+
+/// The version in what `git version` printed, such as `2.47.1 (Apple Git-155)`.
+fn reported_version(printed: &str, program: &Path) -> Result<String> {
+    let printed = printed.trim();
+    printed
+        .strip_prefix("git version ")
+        .map(str::to_owned)
+        .with_context(|| format!("{} is not Git: it says {printed:?}", program.display()))
+}
+
+/// The numbers a version starts with, such as `[2, 47, 1]` for `2.47.1.windows.1`; the ones
+/// it leaves out count as 0.
+pub fn version_numbers(version: &str) -> [u32; 3] {
+    let mut numbers = [0; 3];
+    let first = version.split_whitespace().next().unwrap_or_default();
+    for (number, part) in numbers.iter_mut().zip(first.split('.')) {
+        match part.parse() {
+            Ok(value) => *number = value,
+            Err(_) => break,
+        }
+    }
+    numbers
 }
 
 /// Sets environment variables every later command gets, replacing earlier values of the same
@@ -299,8 +358,10 @@ pub type Progress = Arc<dyn Fn(&str) + Send + Sync>;
 
 /// Runs `command`, writing it and its output to `console` as it goes.
 pub fn run(command: &GitCommand, repo_name: &str, console: &Console) -> Result<Output> {
-    Ok(run_watched(command, repo_name, console, None, None)?
-        .expect("a command nobody can stop runs to its end"))
+    Ok(
+        run_watched(&program(), command, repo_name, console, None, None)?
+            .expect("a command nobody can stop runs to its end"),
+    )
 }
 
 /// Runs `command` like [`run`], telling `progress` each progress line as git prints it, and
@@ -312,10 +373,18 @@ pub fn run_with_progress(
     progress: Progress,
     cancel: &AtomicBool,
 ) -> Result<Option<Output>> {
-    run_watched(command, repo_name, console, Some(progress), Some(cancel))
+    run_watched(
+        &program(),
+        command,
+        repo_name,
+        console,
+        Some(progress),
+        Some(cancel),
+    )
 }
 
 fn run_watched(
+    program: &Path,
     command: &GitCommand,
     repo_name: &str,
     console: &Console,
@@ -327,7 +396,7 @@ fn run_watched(
         repo: repo_name.to_owned(),
         text: command.display(),
     });
-    let mut process = Command::new(program());
+    let mut process = Command::new(program);
     process
         .args(["-c", "core.quotepath=false", "-c", "color.ui=false"])
         .args(&command.args)
@@ -349,7 +418,7 @@ fn run_watched(
     }
     let mut child = process
         .spawn()
-        .with_context(|| format!("{} can be started", command.display()))?;
+        .with_context(|| format!("{} can be started", program.display()))?;
     if let Some(input) = &command.stdin {
         let mut stdin = child.stdin.take().expect("stdin is piped");
         stdin.write_all(input).context("git reads its input")?;
@@ -541,6 +610,63 @@ mod tests {
 
     fn version_error(program: &Path) -> String {
         format!("{:#}", version(program).unwrap_err())
+    }
+
+    #[test]
+    fn reads_the_numbers_a_version_starts_with() {
+        assert_eq!(version_numbers("2.50.1 (Apple Git-155)"), [2, 50, 1]);
+        assert_eq!(version_numbers("2.47.1.windows.1"), [2, 47, 1]);
+        assert_eq!(version_numbers("2.27"), [2, 27, 0]);
+        assert!(version_numbers("2.26.2") < OLDEST_GIT);
+        assert!(version_numbers("2.27.0") >= OLDEST_GIT);
+        assert!(version_numbers("3.0") >= OLDEST_GIT);
+    }
+
+    #[test]
+    fn checks_git_where_the_console_shows_it() {
+        let directory = tempfile::tempdir().unwrap();
+        let console = Console::default();
+        let version = check_git(Path::new("git"), directory.path(), "demo", &console).unwrap();
+        assert!(version_numbers(&version) >= OLDEST_GIT, "{version}");
+        let lines = console.lines(0..console.len());
+        assert!(
+            matches!(&lines[0].1, ConsoleLine::Command { repo, text } if repo == "demo" && text == "git version"),
+            "{lines:?}"
+        );
+        assert!(
+            matches!(&lines[1].1, ConsoleLine::Output { text, .. } if text.starts_with("git version ")),
+            "{lines:?}"
+        );
+
+        let console = Console::default();
+        let missing = check_git(
+            Path::new("/nowhere/git"),
+            directory.path(),
+            "demo",
+            &console,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(&missing, GitProblem::Unusable(reason) if reason.contains("/nowhere/git can be started")),
+            "{missing:?}"
+        );
+        let lines = console.lines(0..console.len());
+        assert!(
+            matches!(&lines[1].1, ConsoleLine::Output { stream: Stream::Stderr, text } if text.contains("/nowhere/git")),
+            "the console tells why: {lines:?}"
+        );
+
+        let other = check_git(
+            Path::new("/bin/echo"),
+            directory.path(),
+            "demo",
+            &Console::default(),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(&other, GitProblem::Unusable(reason) if reason.contains("is not Git")),
+            "{other:?}"
+        );
     }
 
     #[test]

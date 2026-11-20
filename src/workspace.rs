@@ -7,6 +7,7 @@ use gpui::{
     Subscription, Window, actions, div, img, point, prelude::*, pulsating_between, px,
 };
 use ui::{ActiveTheme, Button, Icon, IconName, Modal, Popup, ToastAction, ToastKind, Toasts};
+use vcs::command::GitProblem;
 
 use crate::annotate::{AnnotateEvent, AnnotateView};
 use crate::branches::compare::CompareView;
@@ -47,7 +48,7 @@ use crate::remote::dialogs::{
 use crate::remote::push::{DefineRemote, PushDialog};
 use crate::remote::remotes::{RemoteRequested, RemotesDialog};
 use crate::revision::{RevisionEvent, RevisionView};
-use crate::settings::dialog::{SettingsApplied, SettingsDialog, restart_question};
+use crate::settings::dialog::{Category, SettingsApplied, SettingsDialog, restart_question};
 use crate::settings::{self, SavedTab, SavedWindow, SettingsStore, UpdateMethod};
 use crate::stash::StashCommand;
 use crate::stash::dialogs::{StashBranchDialog, StashDialog};
@@ -322,6 +323,24 @@ impl Workspace {
                 }
             }
         });
+        // The Git program the user chose runs once as the window opens, in the console, to tell
+        // at once when it can't be used.
+        let check = {
+            let project = project.read(cx);
+            let root = project.root().to_path_buf();
+            let label = project.name().to_owned();
+            let console = project.console().clone();
+            cx.background_spawn(async move {
+                vcs::command::check_git(&vcs::command::program(), &root, &label, &console)
+            })
+        };
+        cx.spawn(async move |this, cx| {
+            if let Err(problem) = check.await {
+                this.update(cx, |this, cx| this.show_git_problem(problem, cx))
+                    .ok();
+            }
+        })
+        .detach();
         let tab = Tab::from(layout.tab);
         let workspace = Self {
             project,
@@ -566,6 +585,48 @@ impl Workspace {
         self.activate(Tab::Changes, window, cx);
         let message = self.commit_panel.read(cx).message().clone();
         window.focus(&message.focus_handle(cx), cx);
+    }
+
+    /// Tells that the chosen Git program can't be used, with a way to the setting that picks
+    /// it.
+    fn show_git_problem(&mut self, problem: GitProblem, cx: &mut Context<Self>) {
+        let (title, detail) = match problem {
+            GitProblem::Unusable(reason) => (t().git_failed.to_owned(), reason),
+            GitProblem::TooOld(version) => {
+                let [major, minor, _] = vcs::command::OLDEST_GIT;
+                let required = format!("{major}.{minor}");
+                (
+                    t().git_too_old.to_owned(),
+                    fill(
+                        t().git_too_old_detail,
+                        &[("version", &version), ("required", &required)],
+                    ),
+                )
+            }
+        };
+        let workspace = cx.entity().downgrade();
+        let settings = ToastAction::new(t().git_settings_action, move |window, cx| {
+            workspace
+                .update(cx, |this, cx| this.open_git_settings(window, cx))
+                .ok();
+        });
+        self.toasts.update(cx, |toasts, cx| {
+            toasts.show(
+                ToastKind::Error,
+                title,
+                Some(detail.into()),
+                vec![settings],
+                cx,
+            )
+        });
+    }
+
+    /// Opens the settings where the Git program is chosen.
+    pub fn open_git_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_settings(window, cx);
+        if let Some(dialog) = self.modal_view::<SettingsDialog>() {
+            dialog.update(cx, |dialog, cx| dialog.select(Category::Git, cx));
+        }
     }
 
     /// Opens the settings of the app and of this project, offering to restart when the
