@@ -90,6 +90,14 @@ impl Repo {
             .map(|name| name.to_string())
     }
 
+    /// Opens the repository again under the same name, to see what changed in its
+    /// configuration since it was opened, such as its remotes.
+    pub fn reopen(&self) -> Result<Self> {
+        let mut repo = Self::open(&self.root)?;
+        repo.name = self.name.clone();
+        Ok(repo)
+    }
+
     /// Names the repository after its place inside `workspace`, which reads better than the
     /// folder name when several repositories are open together.
     pub fn set_name_relative_to(&mut self, workspace: &Path) {

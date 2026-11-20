@@ -1,8 +1,9 @@
 use std::ffi::{OsStr, OsString};
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result};
@@ -255,8 +256,35 @@ pub fn set_environment(variables: Vec<(OsString, OsString)>) {
     }
 }
 
+/// Receives the progress lines a command prints, such as `Receiving objects:  12%`, from the
+/// threads that read its output.
+pub type Progress = Arc<dyn Fn(&str) + Send + Sync>;
+
 /// Runs `command`, writing it and its output to `console` as it goes.
 pub fn run(command: &GitCommand, repo_name: &str, console: &Console) -> Result<Output> {
+    Ok(run_watched(command, repo_name, console, None, None)?
+        .expect("a command nobody can stop runs to its end"))
+}
+
+/// Runs `command` like [`run`], telling `progress` each progress line as git prints it, and
+/// stops git when `cancel` is raised, giving `None` then.
+pub fn run_with_progress(
+    command: &GitCommand,
+    repo_name: &str,
+    console: &Console,
+    progress: Progress,
+    cancel: &AtomicBool,
+) -> Result<Option<Output>> {
+    run_watched(command, repo_name, console, Some(progress), Some(cancel))
+}
+
+fn run_watched(
+    command: &GitCommand,
+    repo_name: &str,
+    console: &Console,
+    progress: Option<Progress>,
+    cancel: Option<&AtomicBool>,
+) -> Result<Option<Output>> {
     let started = Instant::now();
     console.push(ConsoleLine::Command {
         repo: repo_name.to_owned(),
@@ -290,50 +318,109 @@ pub fn run(command: &GitCommand, repo_name: &str, console: &Console) -> Result<O
     }
     let stdout = child.stdout.take().expect("stdout is piped");
     let stderr = child.stderr.take().expect("stderr is piped");
-    let error_console = console.clone();
-    let errors = std::thread::spawn(move || read_lines(stderr, Stream::Stderr, &error_console));
-    let out = read_lines(stdout, Stream::Stdout, console);
+    let (output_console, error_console) = (console.clone(), console.clone());
+    let output_progress = progress.clone();
+    let output = std::thread::spawn(move || {
+        read_lines(
+            stdout,
+            Stream::Stdout,
+            &output_console,
+            output_progress.as_deref(),
+        )
+    });
+    let errors = std::thread::spawn(move || {
+        read_lines(stderr, Stream::Stderr, &error_console, progress.as_deref())
+    });
+    let status = match cancel {
+        None => child.wait().context("git finishes")?,
+        Some(cancel) => loop {
+            if cancel.load(Ordering::Relaxed) {
+                child.kill().context("git can be stopped")?;
+                child.wait().context("git stops")?;
+                console.push(ConsoleLine::Finished {
+                    code: -1,
+                    duration: started.elapsed(),
+                });
+                return Ok(None);
+            }
+            if let Some(status) = child.try_wait().context("git can be watched")? {
+                break status;
+            }
+            std::thread::sleep(Duration::from_millis(30));
+        },
+    };
+    let out = output.join().expect("the stdout reader finishes");
     let err = errors.join().expect("the stderr reader finishes");
-    let status = child.wait().context("git finishes")?;
     let code = status.code().unwrap_or(-1);
     console.push(ConsoleLine::Finished {
         code,
         duration: started.elapsed(),
     });
-    Ok(Output {
+    Ok(Some(Output {
         code,
         stdout: out,
         stderr: err,
-    })
+    }))
 }
 
-/// Collects a stream while echoing it to the console line by line; progress lines that end
-/// in a carriage return replace each other.
-fn read_lines(stream: impl Read, kind: Stream, console: &Console) -> String {
+/// Collects a stream while echoing it to the console line by line. A line that a carriage
+/// return ends on its own is progress that the next one replaces: it goes to `progress`
+/// instead of the console.
+fn read_lines(
+    stream: impl Read,
+    kind: Stream,
+    console: &Console,
+    progress: Option<&(dyn Fn(&str) + Send + Sync)>,
+) -> String {
     let mut reader = BufReader::new(stream);
     let mut all = Vec::new();
-    let mut buffer = Vec::new();
+    let mut line: Vec<u8> = Vec::new();
+    let mut chunk = [0u8; 8192];
+    let mut after_return = false;
+    let finish = |line: &[u8]| {
+        let text = String::from_utf8_lossy(line);
+        if !text.is_empty() {
+            console.push(ConsoleLine::Output {
+                stream: kind,
+                text: text.into_owned(),
+            });
+        }
+    };
+    let report = |line: &[u8]| {
+        let text = String::from_utf8_lossy(line);
+        if let Some(progress) = progress
+            && !text.trim().is_empty()
+        {
+            progress(text.trim());
+        }
+    };
     loop {
-        buffer.clear();
-        let read = reader.read_until(b'\n', &mut buffer).unwrap_or(0);
+        let read = reader.read(&mut chunk).unwrap_or(0);
         if read == 0 {
             break;
         }
-        all.extend_from_slice(&buffer);
-        let text = String::from_utf8_lossy(&buffer);
-        let last = text
-            .trim_end_matches(['\n', '\r'])
-            .rsplit('\r')
-            .next()
-            .unwrap_or("")
-            .to_owned();
-        if !last.is_empty() {
-            console.push(ConsoleLine::Output {
-                stream: kind,
-                text: last,
-            });
+        all.extend_from_slice(&chunk[..read]);
+        for &byte in &chunk[..read] {
+            if std::mem::take(&mut after_return) {
+                if byte == b'\n' {
+                    finish(&line);
+                    line.clear();
+                    continue;
+                }
+                report(&line);
+                line.clear();
+            }
+            match byte {
+                b'\n' => {
+                    finish(&line);
+                    line.clear();
+                }
+                b'\r' => after_return = true,
+                _ => line.push(byte),
+            }
         }
     }
+    finish(&line);
     String::from_utf8_lossy(&all).into_owned()
 }
 
@@ -416,5 +503,49 @@ mod tests {
 
     fn version_error(program: &Path) -> String {
         format!("{:#}", version(program).unwrap_err())
+    }
+
+    #[test]
+    fn progress_that_a_carriage_return_ends_stays_out_of_the_console() {
+        let console = Console::default();
+        let reported = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen = reported.clone();
+        let progress = move |line: &str| seen.lock().push(line.to_owned());
+        let printed = b"Cloning into 'x'...\nReceiving objects:  50%\rReceiving objects: 100%, done.\nwindows line\r\nlast";
+        let all = read_lines(&printed[..], Stream::Stderr, &console, Some(&progress));
+        assert_eq!(all, String::from_utf8_lossy(printed));
+        assert_eq!(*reported.lock(), ["Receiving objects:  50%"]);
+        let lines: Vec<String> = console
+            .lines(0..console.len())
+            .into_iter()
+            .map(|(_, line)| match line {
+                ConsoleLine::Output { text, .. } => text,
+                other => panic!("{other:?} is not output"),
+            })
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                "Cloning into 'x'...",
+                "Receiving objects: 100%, done.",
+                "windows line",
+                "last"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_command_asked_to_stop_gives_nothing() {
+        let directory = tempfile::tempdir().unwrap();
+        let reported: Progress = Arc::new(|_| {});
+        let stopped = run_with_progress(
+            &GitCommand::new(directory.path()).args(["init", "-q"]),
+            "demo",
+            &Console::default(),
+            reported,
+            &AtomicBool::new(true),
+        )
+        .unwrap();
+        assert!(stopped.is_none());
     }
 }

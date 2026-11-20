@@ -333,7 +333,7 @@ pub fn head_of(folder: &std::path::Path) -> Result<Option<Head>> {
     read_head(&repo.to_thread_local()).map(Some)
 }
 
-fn read_head(repo: &gix::Repository) -> Result<Head> {
+pub(crate) fn read_head(repo: &gix::Repository) -> Result<Head> {
     let head = repo.head().context("HEAD can be read")?;
     let branch = head
         .referent_name()

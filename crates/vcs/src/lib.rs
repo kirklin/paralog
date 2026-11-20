@@ -15,6 +15,7 @@ pub mod search;
 pub mod stash;
 pub mod status;
 pub mod tree;
+pub mod worktree;
 
 pub use gix::ObjectId;
 pub use repo::{Repo, find_repositories};
