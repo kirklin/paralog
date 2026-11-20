@@ -12,7 +12,6 @@ use serde::{Deserialize, Serialize};
 use ui::{Accent, Appearance, CodeTheme, DEFAULT_CODE_FONT_SIZE, Look, ThemeMode};
 use vcs::graph::SortMode;
 
-use crate::changes::LeftTab;
 use crate::i18n::Locale;
 use crate::log::model::RefKind;
 
@@ -200,13 +199,28 @@ impl UpdateMethod {
     }
 }
 
-/// Which panels a project window shows and how wide they are.
+/// The tabs a project window always has, as kept for the next time it opens.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SavedTab {
+    Changes,
+    Stash,
+    #[default]
+    Log,
+    Console,
+    Worktrees,
+}
+
+/// Which tab and panels a project window shows and how wide they are.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Layout {
-    pub commit_panel_open: bool,
-    pub commit_panel_width: f32,
-    pub left_tab: LeftTab,
+    /// The tab shown last.
+    pub tab: SavedTab,
+    /// Whether the local changes show the difference of the chosen file beside them.
+    pub diff_preview: bool,
+    /// How wide the list of local changes is while the difference shows beside it.
+    pub changes_width: f32,
     pub branches_open: bool,
     pub branches_width: f32,
     pub details_width: f32,
@@ -217,9 +231,9 @@ pub struct Layout {
 impl Default for Layout {
     fn default() -> Self {
         Self {
-            commit_panel_open: true,
-            commit_panel_width: crate::workspace::COMMIT_PANEL_WIDTH.into(),
-            left_tab: LeftTab::Commit,
+            tab: SavedTab::Log,
+            diff_preview: true,
+            changes_width: crate::changes::panel::CHANGES_WIDTH.into(),
             branches_open: true,
             branches_width: crate::log::view::BRANCHES_WIDTH.into(),
             details_width: crate::log::view::DETAILS_WIDTH.into(),

@@ -1,8 +1,9 @@
 mod support;
 
 use gpui::{Entity, TestAppContext, VisualTestContext};
-use paralog::workspace::Workspace;
-use support::{Fixture, GO_SERVICE_PATH, click, open_workspace, settle, toast_titles, wait};
+use paralog::diff::DiffView;
+use paralog::workspace::{Tab, Workspace};
+use support::{Fixture, GO_SERVICE_PATH, click, open_changes, settle, toast_titles, wait};
 
 fn row_labels(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) -> Vec<(usize, String)> {
     workspace.read_with(cx, |workspace, cx| {
@@ -24,11 +25,127 @@ fn type_message(workspace: &Entity<Workspace>, text: &str, cx: &mut VisualTestCo
     });
 }
 
+/// The comparison beside the list.
+fn preview(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) -> Entity<DiffView> {
+    workspace.read_with(cx, |workspace, cx| {
+        workspace.commit_panel().read(cx).preview().clone()
+    })
+}
+
+/// The file the comparison beside the list shows, once it is read.
+fn previewed(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) -> Option<String> {
+    let diff = preview(workspace, cx);
+    wait(cx, |cx| diff.read_with(cx, |diff, _| !diff.is_loading()));
+    diff.read_with(cx, |diff, _| {
+        diff.request().map(|request| request.path.clone())
+    })
+}
+
+/// The label of the row the cursor is on.
+fn cursor_label(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) -> Option<String> {
+    let row = workspace.read_with(cx, |workspace, cx| {
+        workspace.commit_panel().read(cx).cursor_row()
+    })?;
+    Some(row_labels(workspace, cx)[row].1.clone())
+}
+
+#[gpui::test]
+fn the_chosen_file_shows_beside_the_list(cx: &mut TestAppContext) {
+    let fixture = Fixture::project();
+    fixture.edit_working_tree();
+    let (workspace, cx) = open_changes(&fixture, cx);
+    assert_eq!(previewed(&workspace, cx), None, "nothing is chosen yet");
+
+    click(
+        format!("change-row-{}", row_of(&workspace, "goservice.go", cx)),
+        cx,
+    );
+    assert_eq!(previewed(&workspace, cx).as_deref(), Some(GO_SERVICE_PATH));
+
+    // The keyboard moves the choice, and the comparison with it.
+    click(
+        format!("change-row-{}", row_of(&workspace, "main.rs", cx)),
+        cx,
+    );
+    assert_eq!(previewed(&workspace, cx).as_deref(), Some("src/main.rs"));
+    cx.simulate_keystrokes("down");
+    assert_eq!(cursor_label(&workspace, cx).as_deref(), Some("README.md"));
+    assert_eq!(previewed(&workspace, cx).as_deref(), Some("README.md"));
+
+    // Stepping to another file in the comparison chooses it in the list.
+    let comparable: Vec<String> = workspace.read_with(cx, |workspace, cx| {
+        workspace
+            .commit_panel()
+            .read(cx)
+            .entries()
+            .iter()
+            .map(|entry| entry.key.path.clone())
+            .collect()
+    });
+    let readme = comparable
+        .iter()
+        .position(|path| path == "README.md")
+        .expect("the deleted README is listed");
+    let after = comparable[readme + 1].clone();
+    assert_eq!(after, GO_SERVICE_PATH);
+    let name = "goservice.go";
+    click(
+        format!(
+            "change-chevron-{}",
+            row_of(&workspace, "services/testenv", cx)
+        ),
+        cx,
+    );
+    assert!(
+        row_labels(&workspace, cx)
+            .iter()
+            .all(|(_, label)| label != name)
+    );
+    click("button-next-file", cx);
+    assert_eq!(previewed(&workspace, cx).as_deref(), Some(after.as_str()));
+    assert_eq!(
+        cursor_label(&workspace, cx).as_deref(),
+        Some(name),
+        "the closed folder opens to the file"
+    );
+
+    // Return opens the file in a tab of its own.
+    click(format!("change-row-{}", row_of(&workspace, name, cx)), cx);
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    workspace.read_with(cx, |workspace, cx| {
+        assert_eq!(workspace.active_tab(), Tab::Page(0));
+        let shown = workspace.active_diff().expect("a comparison opens");
+        assert_eq!(
+            shown
+                .read(cx)
+                .request()
+                .map(|request| request.path.as_str()),
+            Some(after.as_str())
+        );
+    });
+
+    // Without the comparison beside it, the list only chooses.
+    click("button-tab-changes", cx);
+    click("button-changes-preview", cx);
+    assert!(workspace.read_with(cx, |workspace, cx| {
+        !workspace.commit_panel().read(cx).is_preview_open()
+    }));
+    assert_eq!(previewed(&workspace, cx), None);
+    click(
+        format!("change-row-{}", row_of(&workspace, "goservice.go", cx)),
+        cx,
+    );
+    assert_eq!(previewed(&workspace, cx), None);
+    click("button-changes-preview", cx);
+    assert_eq!(previewed(&workspace, cx).as_deref(), Some(GO_SERVICE_PATH));
+}
+
 #[gpui::test]
 fn lists_the_changes_as_a_tree_with_untracked_files_folded(cx: &mut TestAppContext) {
     let fixture = Fixture::project();
     fixture.edit_working_tree();
-    let (workspace, cx) = open_workspace(&fixture, cx);
+    let (workspace, cx) = open_changes(&fixture, cx);
     let labels: Vec<(usize, String)> = row_labels(&workspace, cx);
     let expected: Vec<(usize, String)> = [
         (0, "更改"),
@@ -69,7 +186,7 @@ fn lists_the_changes_as_a_tree_with_untracked_files_folded(cx: &mut TestAppConte
 fn commits_the_checked_files_and_only_the_checked_hunks(cx: &mut TestAppContext) {
     let fixture = Fixture::project();
     fixture.edit_working_tree();
-    let (workspace, cx) = open_workspace(&fixture, cx);
+    let (workspace, cx) = open_changes(&fixture, cx);
 
     click(
         format!("change-check-{}", row_of(&workspace, "main.rs", cx)),
@@ -78,15 +195,10 @@ fn commits_the_checked_files_and_only_the_checked_hunks(cx: &mut TestAppContext)
 
     let row = row_of(&workspace, "goservice.go", cx);
     click(format!("change-row-{row}"), cx);
-    cx.simulate_keystrokes("enter");
+    let diff = preview(&workspace, cx);
     wait(cx, |cx| {
-        workspace.read_with(cx, |workspace, cx| {
-            workspace
-                .active_diff()
-                .is_some_and(|diff| diff.read(cx).text_diff().is_some())
-        })
+        diff.read_with(cx, |diff, _| diff.text_diff().is_some())
     });
-    let diff = workspace.read_with(cx, |workspace, _| workspace.active_diff().unwrap().clone());
     assert_eq!(
         diff.read_with(cx, |diff, cx| diff.included_hunks(cx)),
         Some(vec![true, true])
@@ -126,8 +238,8 @@ fn commits_the_checked_files_and_only_the_checked_hunks(cx: &mut TestAppContext)
             ["fix(wechat): verify the callback signature"]
         );
     });
-    // The open comparison follows the new HEAD, and what was left out stays out of the next
-    // commit.
+    // The comparison beside the list follows the new HEAD, and what was left out stays out of
+    // the next commit.
     wait(cx, |cx| {
         diff.read_with(cx, |diff, _| {
             diff.text_diff().is_some_and(|text| text.hunks.len() == 1)
@@ -143,7 +255,7 @@ fn commits_the_checked_files_and_only_the_checked_hunks(cx: &mut TestAppContext)
 fn explains_what_is_missing_before_committing(cx: &mut TestAppContext) {
     let fixture = Fixture::project();
     fixture.edit_working_tree();
-    let (workspace, cx) = open_workspace(&fixture, cx);
+    let (workspace, cx) = open_changes(&fixture, cx);
     let head = fixture.git(&["rev-parse", "HEAD"]);
 
     click("button-commit".to_owned(), cx);
@@ -173,7 +285,7 @@ fn explains_what_is_missing_before_committing(cx: &mut TestAppContext) {
 fn amending_starts_from_the_last_message(cx: &mut TestAppContext) {
     let fixture = Fixture::project();
     fixture.edit_working_tree();
-    let (workspace, cx) = open_workspace(&fixture, cx);
+    let (workspace, cx) = open_changes(&fixture, cx);
     let parent = fixture.git(&["rev-parse", "HEAD~1"]);
     let tree = fixture.git(&["rev-parse", "HEAD^{tree}"]);
 
@@ -230,7 +342,7 @@ fn amending_starts_from_the_last_message(cx: &mut TestAppContext) {
 fn untracked_files_go_in_once_checked(cx: &mut TestAppContext) {
     let fixture = Fixture::project();
     fixture.edit_working_tree();
-    let (workspace, cx) = open_workspace(&fixture, cx);
+    let (workspace, cx) = open_changes(&fixture, cx);
     click(
         format!("change-check-{}", row_of(&workspace, "更改", cx)),
         cx,
@@ -261,7 +373,7 @@ fn untracked_files_go_in_once_checked(cx: &mut TestAppContext) {
 fn rolls_back_after_confirming(cx: &mut TestAppContext) {
     let fixture = Fixture::project();
     fixture.edit_working_tree();
-    let (workspace, cx) = open_workspace(&fixture, cx);
+    let (workspace, cx) = open_changes(&fixture, cx);
 
     click(
         format!("change-row-{}", row_of(&workspace, "main.rs", cx)),
@@ -286,7 +398,7 @@ fn rolls_back_after_confirming(cx: &mut TestAppContext) {
 fn the_arrow_of_a_hunk_rolls_back_just_that_hunk(cx: &mut TestAppContext) {
     let fixture = Fixture::project();
     fixture.edit_working_tree();
-    let (workspace, cx) = open_workspace(&fixture, cx);
+    let (workspace, cx) = open_changes(&fixture, cx);
 
     let row = row_of(&workspace, "goservice.go", cx);
     click(format!("change-row-{row}"), cx);

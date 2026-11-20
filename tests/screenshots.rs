@@ -8,7 +8,6 @@ use gpui::{AnyWindowHandle, AppContext as _, HeadlessAppContext, WindowHandle, p
 use paralog::about::{About, GitVersion};
 use paralog::branches::dialogs::{BlockedDialog, NewBranchDialog};
 use paralog::branches::{BranchCommand, Mode, RefTarget};
-use paralog::changes::LeftTab;
 use paralog::diff::model::{UnifiedRow, unified_rows};
 use paralog::diff::paint::SelectEvent;
 use paralog::diff::selection::Pane;
@@ -343,18 +342,47 @@ fn main() {
             harness
                 .cx
                 .update(|cx| {
-                    window.update(cx, |workspace, _, cx| {
+                    window.update(cx, |workspace, window, cx| {
+                        workspace.activate(Tab::Changes, window, cx);
                         workspace.commit_panel().update(cx, |panel, cx| {
                             panel.message().update(cx, |input, cx| {
                                 input.set_text("fix(wechat): verify the callback signature", cx)
-                            })
+                            });
+                            let entry = panel
+                                .entries()
+                                .iter()
+                                .position(|entry| entry.key.path == support::GO_SERVICE_PATH)
+                                .expect("the edited Go service is listed");
+                            panel.choose_entry(entry, cx);
                         })
+                    })
+                })
+                .expect("the window is open");
+            harness.settle(Duration::from_secs(20), |cx| {
+                window.read(cx).is_ok_and(|workspace| {
+                    let panel = workspace.commit_panel().read(cx);
+                    panel.preview().read(cx).text_diff().is_some()
+                })
+            });
+            harness.capture(window, "scratch");
+            harness.capture(window, &format!("changes-{}", variant.suffix));
+            harness
+                .cx
+                .update(|cx| {
+                    window.update(cx, |workspace, _, cx| {
+                        let preview = workspace.commit_panel().read(cx).preview().clone();
+                        preview.update(cx, |preview, cx| {
+                            preview.set_mode(paralog::diff::paint::DiffMode::Unified, cx)
+                        });
                     })
                 })
                 .expect("the window is open");
             harness.cx.run_until_parked();
             harness.capture(window, "scratch");
-            harness.capture(window, &format!("changes-{}", variant.suffix));
+            harness.capture(
+                window,
+                &format!("changes-preview-unified-{}", variant.suffix),
+            );
 
             harness
                 .cx
@@ -607,7 +635,7 @@ fn main() {
                 .cx
                 .update(|cx| {
                     window.update(cx, |workspace, window, cx| {
-                        workspace.select_left_tab(LeftTab::Stash, window, cx);
+                        workspace.activate(Tab::Stash, window, cx);
                         workspace.stash_panel().update(cx, |panel, cx| {
                             panel.toggle(1, cx);
                             panel.select(2, cx);

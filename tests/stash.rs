@@ -1,10 +1,9 @@
 mod support;
 
 use gpui::{Entity, TestAppContext, VisualTestContext};
-use paralog::changes::LeftTab;
 use paralog::stash::StashCommand;
 use paralog::stash::dialogs::{StashBranchDialog, StashDialog};
-use paralog::workspace::Workspace;
+use paralog::workspace::{Tab, Workspace};
 use support::{Fixture, click, open_workspace, settle, toast_titles};
 
 /// A repository with one commit, a change to `notes.txt` and an untracked `todo.txt`.
@@ -38,10 +37,10 @@ fn newest_stash(fixture: &Fixture) -> vcs::ObjectId {
 fn stashes_the_changes_with_a_message_and_lists_the_stash(cx: &mut TestAppContext) {
     let fixture = changed();
     let (workspace, cx) = open_workspace(&fixture, cx);
-    click("left-tab-stash", cx);
+    click("button-tab-stash", cx);
     assert_eq!(
-        workspace.read_with(cx, |workspace, _| workspace.left_tab()),
-        LeftTab::Stash
+        workspace.read_with(cx, |workspace, _| workspace.active_tab()),
+        Tab::Stash
     );
     assert!(labels(&workspace, cx).is_empty());
 
@@ -81,10 +80,10 @@ fn stashes_the_changes_with_a_message_and_lists_the_stash(cx: &mut TestAppContex
     );
     assert_eq!(fixture.git(&["stash", "list"]), "");
 
-    click("left-tab-commit", cx);
+    click("button-tab-changes", cx);
     assert_eq!(
-        workspace.read_with(cx, |workspace, _| workspace.left_tab()),
-        LeftTab::Commit
+        workspace.read_with(cx, |workspace, _| workspace.active_tab()),
+        Tab::Changes
     );
 }
 
@@ -93,7 +92,7 @@ fn a_stash_opens_to_its_files_and_compares_them(cx: &mut TestAppContext) {
     let fixture = changed();
     fixture.git(&["stash", "push", "--include-untracked", "-m", "both files"]);
     let (workspace, cx) = open_workspace(&fixture, cx);
-    click("left-tab-stash", cx);
+    click("button-tab-stash", cx);
     click("stash-chevron-0", cx);
     assert_eq!(
         labels(&workspace, cx),
@@ -123,7 +122,7 @@ fn applies_pops_and_drops_after_asking(cx: &mut TestAppContext) {
     fixture.git(&["stash", "push", "-m", "notes"]);
     let stash = newest_stash(&fixture);
     let (workspace, cx) = open_workspace(&fixture, cx);
-    click("left-tab-stash", cx);
+    click("button-tab-stash", cx);
     click("stash-row-0", cx);
 
     click("button-stash-apply", cx);

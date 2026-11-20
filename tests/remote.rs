@@ -5,7 +5,7 @@ use paralog::remote::RemoteCommand;
 use paralog::remote::dialogs::{PullDialog, PullOption, PushRejectedDialog, UpdateProjectDialog};
 use paralog::remote::push::PushDialog;
 use paralog::workspace::Workspace;
-use support::{Fixture, Origin, click, open_workspace, settle, toast_titles, wait};
+use support::{Fixture, Origin, click, open_changes, open_workspace, settle, toast_titles, wait};
 
 fn run(workspace: &Entity<Workspace>, command: RemoteCommand, cx: &mut VisualTestContext) {
     workspace.update_in(cx, |workspace, window, cx| {
@@ -372,7 +372,7 @@ fn local_changes_that_clash_with_the_update_stay_in_the_stash(cx: &mut TestAppCo
 fn commit_and_push_opens_the_push_dialog_with_the_new_commit(cx: &mut TestAppContext) {
     let (fixture, origin) = Fixture::with_origin();
     fixture.write("src/main.rs", "fn main() {\n    println!(\"hello\");\n}\n");
-    let (workspace, cx) = open_workspace(&fixture, cx);
+    let (workspace, cx) = open_changes(&fixture, cx);
     workspace.update(cx, |workspace, cx| {
         let message = workspace.commit_panel().read(cx).message().clone();
         message.update(cx, |input, cx| input.set_text("feat: say hello", cx));

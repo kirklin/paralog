@@ -1,5 +1,4 @@
 use std::ops::Range;
-use std::rc::Rc;
 
 use chrono::{DateTime, Local};
 use gpui::{
@@ -15,7 +14,6 @@ use vcs::refs::StashEntry;
 use vcs::stash::StashContents;
 
 use super::StashCommand;
-use crate::changes::{LeftTab, TabHandler, left_tabs};
 use crate::commands::Command;
 use crate::diff::{DiffRequest, Source};
 use crate::file_icon::{change_color, icon_for};
@@ -32,7 +30,6 @@ pub enum StashPanelEvent {
         index: usize,
     },
     Command(Command),
-    SelectTab(LeftTab),
 }
 
 /// A stash as the panel lists it.
@@ -556,23 +553,15 @@ impl StashPanel {
 
     fn render_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let chosen = self.selected_item().is_some();
-        let stashes = self.items.len();
-        let panel = cx.entity().downgrade();
-        let on_select: TabHandler = Rc::new(move |tab, _, cx| {
-            panel
-                .update(cx, |_, cx| cx.emit(StashPanelEvent::SelectTab(tab)))
-                .ok();
-        });
         let repos: Vec<usize> = (0..self.project.read(cx).repos().len()).collect();
         div()
             .flex()
+            .flex_col()
             .flex_none()
             .items_center()
-            .h(px(36.))
-            .pl(px(14.))
-            .pr(px(6.))
+            .w(px(36.))
+            .pt(px(6.))
             .gap(px(2.))
-            .child(left_tabs(LeftTab::Stash, stashes, on_select, cx))
             .child(
                 Button::new("stash-save")
                     .ghost()
@@ -680,7 +669,7 @@ impl Render for StashPanel {
             div()
                 .relative()
                 .flex_1()
-                .min_h_0()
+                .min_w_0()
                 .child(
                     uniform_list(
                         "stash-rows",
@@ -727,7 +716,6 @@ impl Render for StashPanel {
             }))
             .size_full()
             .flex()
-            .flex_col()
             .text_size(px(13.))
             .child(toolbar)
             .child(body)

@@ -8,8 +8,8 @@ use crate::welcome::Listed;
 use crate::windows::{self, OpenFolder, OpenSettings};
 use crate::workspace::{
     CheckoutRevision, CloseTab, Fetch, FocusCommitMessage, ManageRemotes, NewBranch, NewTag, Pull,
-    Push, Refresh, ShowBranches, ShowConsole, ShowLog, ShowStashes, ShowWorktrees, StashChanges,
-    ToggleCommitPanel, UpdateProject,
+    Push, Refresh, ShowBranches, ShowConsole, ShowLocalChanges, ShowLog, ShowStashes,
+    ShowWorktrees, StashChanges, UpdateProject,
 };
 
 gpui::actions!(
@@ -146,7 +146,7 @@ fn menus(recent: &[PathBuf]) -> Vec<Menu> {
             MenuItem::action(strings.menu_find, Find),
         ]),
         Menu::new(strings.menu_view).items([
-            MenuItem::action(strings.menu_commit_panel, ToggleCommitPanel),
+            MenuItem::action(strings.tab_changes, ShowLocalChanges),
             MenuItem::action(strings.menu_stashes, ShowStashes),
             MenuItem::separator(),
             MenuItem::action(strings.tab_log, ShowLog),

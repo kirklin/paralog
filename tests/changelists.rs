@@ -3,7 +3,7 @@ mod support;
 use gpui::{DismissEvent, Entity, Modifiers, MouseButton, TestAppContext, VisualTestContext};
 use paralog::changes::changelist_dialogs::{ChangelistDialog, MoveToChangelistDialog, Target};
 use paralog::workspace::Workspace;
-use support::{Fixture, click, open_workspace, settle, wait};
+use support::{Fixture, click, open_changes, settle, wait};
 use ui::{Menu, TextInput};
 
 fn labels(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) -> Vec<String> {
@@ -88,7 +88,7 @@ fn committed(fixture: &Fixture) -> String {
 #[gpui::test]
 fn sorts_changes_into_lists_and_commits_the_active_one(cx: &mut TestAppContext) {
     let fixture = project();
-    let (workspace, cx) = open_workspace(&fixture, cx);
+    let (workspace, cx) = open_changes(&fixture, cx);
     assert_eq!(labels(&workspace, cx), ["更改", "a.txt", "b.txt", "c.txt"]);
 
     let menu = menu_of(&workspace, "b.txt", cx);
@@ -194,7 +194,7 @@ fn sorts_changes_into_lists_and_commits_the_active_one(cx: &mut TestAppContext) 
 fn keeps_the_lists_for_the_next_time(cx: &mut TestAppContext) {
     let fixture = project();
     {
-        let (workspace, cx) = open_workspace(&fixture, cx);
+        let (workspace, cx) = open_changes(&fixture, cx);
         click(
             format!("change-row-{}", row_of(&workspace, "c.txt", cx)),
             cx,
@@ -215,7 +215,7 @@ fn keeps_the_lists_for_the_next_time(cx: &mut TestAppContext) {
         cx.update(|_, cx| paralog::settings::flush(cx));
     }
     let mut started = cx.new_app();
-    let (workspace, cx) = open_workspace(&fixture, &mut started);
+    let (workspace, cx) = open_changes(&fixture, &mut started);
     wait(cx, |cx| labels(&workspace, cx).len() == 5);
     assert_eq!(
         labels(&workspace, cx),

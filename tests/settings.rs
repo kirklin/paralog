@@ -4,14 +4,13 @@ use std::path::PathBuf;
 
 use gpui::{Entity, TestAppContext, VisualTestContext, px};
 use paralog::branches::dialogs::ConfirmDialog;
-use paralog::changes::LeftTab;
 use paralog::i18n::Locale;
 use paralog::log::model::RefKind;
 use paralog::remote::dialogs::UpdateProjectDialog;
 use paralog::settings::dialog::{Category, GitCheck, SettingsDialog};
-use paralog::settings::{QUIET_TIME, Settings, SettingsStore, UpdateMethod};
-use paralog::workspace::Workspace;
-use support::{Fixture, click, open_workspace, settle, wait};
+use paralog::settings::{QUIET_TIME, SavedTab, Settings, SettingsStore, UpdateMethod};
+use paralog::workspace::{Tab, Workspace};
+use support::{Fixture, click, open_changes, open_workspace, settle, wait};
 use ui::{Accent, ActiveTheme as _, Appearance, CodeTheme, Menu, ThemeMode};
 use vcs::graph::SortMode;
 
@@ -53,10 +52,11 @@ fn modal<T: 'static>(
 fn the_window_opens_the_way_it_was_left(cx: &mut TestAppContext) {
     let fixture = changed();
     let (workspace, cx) = open_workspace(&fixture, cx);
-    click("left-tab-stash", cx);
+    click("button-tab-stash", cx);
     let state = written(&fixture).project(&root(&fixture)).cloned().unwrap();
-    assert_eq!(state.layout.left_tab, LeftTab::Stash, "written at once");
+    assert_eq!(state.layout.tab, SavedTab::Stash, "written at once");
 
+    click("button-tab-log", cx);
     click("button-toggle-branches", cx);
     click("button-view-options", cx);
     let menu = workspace
@@ -73,10 +73,17 @@ fn the_window_opens_the_way_it_was_left(cx: &mut TestAppContext) {
     assert!(!state.layout.branches_open);
     assert_eq!(state.layout.sort, SortMode::Date);
 
+    click("button-tab-changes", cx);
+    click("button-changes-preview", cx);
+    let state = written(&fixture).project(&root(&fixture)).cloned().unwrap();
+    assert_eq!(state.layout.tab, SavedTab::Changes);
+    assert!(!state.layout.diff_preview);
+
     let mut restarted = cx.new_app();
     let (workspace, cx) = open_workspace(&fixture, &mut restarted);
     workspace.read_with(cx, |workspace, cx| {
-        assert_eq!(workspace.left_tab(), LeftTab::Stash);
+        assert_eq!(workspace.active_tab(), Tab::Changes);
+        assert!(!workspace.commit_panel().read(cx).is_preview_open());
         let log = workspace.log().read(cx);
         assert!(!log.is_branches_open());
         assert_eq!(log.options().sort, SortMode::Date);
@@ -86,7 +93,7 @@ fn the_window_opens_the_way_it_was_left(cx: &mut TestAppContext) {
 #[gpui::test]
 fn favorites_and_commit_messages_come_back(cx: &mut TestAppContext) {
     let fixture = changed();
-    let (workspace, cx) = open_workspace(&fixture, cx);
+    let (workspace, cx) = open_changes(&fixture, cx);
     workspace.update(cx, |workspace, cx| {
         workspace.project().update(cx, |project, cx| {
             project.toggle_favorite(RefKind::Local, "main", cx);

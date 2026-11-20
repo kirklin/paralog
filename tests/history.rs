@@ -6,7 +6,7 @@ use paralog::history::ResetMode;
 use paralog::history::dialogs::{MessageDialog, ResetDialog};
 use paralog::history::rebase_dialog::RebaseDialog;
 use paralog::remote::push::PushDialog;
-use paralog::workspace::Workspace;
+use paralog::workspace::{Tab, Workspace};
 use support::{Fixture, Origin, click, open_workspace, settle, toast_titles, wait};
 use ui::Menu;
 use vcs::refs::Operation;
@@ -604,6 +604,12 @@ fn fixup_and_squash_prepare_the_commit_message(cx: &mut TestAppContext) {
     let menu = open_menu(&workspace, &["feat: parse the config"], cx);
     pick(&menu, "修正...", cx);
     assert_eq!(message(cx), "fixup! feat: parse the config");
+    assert_eq!(
+        workspace.read_with(cx, |workspace, _| workspace.active_tab()),
+        Tab::Changes,
+        "the message shows where it is committed from"
+    );
+    click("button-tab-log", cx);
     let menu = open_menu(&workspace, &["fix: keep the exit code"], cx);
     pick(&menu, "压缩到...", cx);
     assert_eq!(message(cx), "squash! fix: keep the exit code");

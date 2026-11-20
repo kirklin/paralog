@@ -592,6 +592,19 @@ pub fn open_workspace<'a>(
     (workspace, cx)
 }
 
+/// Opens `fixture` like [`open_workspace`] and shows its local changes.
+pub fn open_changes<'a>(
+    fixture: &Fixture,
+    cx: &'a mut gpui::TestAppContext,
+) -> (
+    gpui::Entity<paralog::workspace::Workspace>,
+    &'a mut gpui::VisualTestContext,
+) {
+    let (workspace, cx) = open_workspace(fixture, cx);
+    click("button-tab-changes", cx);
+    (workspace, cx)
+}
+
 /// Clicks the middle of the element marked `selector`.
 pub fn click(selector: impl Into<String>, cx: &mut gpui::VisualTestContext) {
     let selector = selector.into();

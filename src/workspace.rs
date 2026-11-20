@@ -2,9 +2,9 @@ use std::time::Duration;
 
 use anyhow::Result;
 use gpui::{
-    Animation, AnimationExt as _, AnyElement, App, AppContext as _, Axis, Context, Entity,
-    FocusHandle, Focusable, FontWeight, IntoElement, KeyBinding, KeyContext, Pixels, Render,
-    SharedString, Subscription, Window, actions, div, point, prelude::*, pulsating_between, px,
+    Animation, AnimationExt as _, AnyElement, App, AppContext as _, Context, Entity, FocusHandle,
+    Focusable, FontWeight, IntoElement, KeyBinding, KeyContext, Pixels, Render, SharedString,
+    Subscription, Window, actions, div, point, prelude::*, pulsating_between, px,
 };
 use ui::{ActiveTheme, Button, Icon, IconName, Modal, Popup, ToastAction, ToastKind, Toasts};
 
@@ -16,7 +16,6 @@ use crate::branches::dialogs::{
 };
 use crate::branches::popup::{BranchPopup, BranchPopupEvent, Stopped};
 use crate::branches::{BranchCommand, Mode, operations};
-use crate::changes::LeftTab;
 use crate::changes::changelist_dialogs::{ChangelistDialog, MoveToChangelistDialog};
 use crate::changes::panel::{ChangelistRequest, CommitPanel, CommitPanelEvent};
 use crate::changes::rollback::RollbackDialog;
@@ -48,7 +47,7 @@ use crate::remote::push::{DefineRemote, PushDialog};
 use crate::remote::remotes::{RemoteRequested, RemotesDialog};
 use crate::revision::{RevisionEvent, RevisionView};
 use crate::settings::dialog::{SettingsApplied, SettingsDialog, restart_question};
-use crate::settings::{self, ProjectState, SavedWindow, SettingsStore, UpdateMethod};
+use crate::settings::{self, SavedTab, SavedWindow, SettingsStore, UpdateMethod};
 use crate::stash::StashCommand;
 use crate::stash::dialogs::{StashBranchDialog, StashDialog};
 use crate::stash::panel::{StashPanel, StashPanelEvent};
@@ -58,12 +57,11 @@ use crate::worktrees::dialog::{NewWorktreeDialog, WorktreeChosen};
 use crate::worktrees::view::{WorktreesEvent, WorktreesView};
 
 pub const TITLE_BAR_HEIGHT: gpui::Pixels = px(40.);
-pub const COMMIT_PANEL_WIDTH: Pixels = px(320.);
 
 actions!(
     workspace,
     [
-        ToggleCommitPanel,
+        ShowLocalChanges,
         FocusCommitMessage,
         Refresh,
         ShowBranches,
@@ -88,7 +86,7 @@ actions!(
 pub fn bind_keys(cx: &mut App) {
     let context = Some("Workspace");
     cx.bind_keys([
-        KeyBinding::new("cmd-0", ToggleCommitPanel, context),
+        KeyBinding::new("cmd-0", ShowLocalChanges, context),
         KeyBinding::new("cmd-k", FocusCommitMessage, context),
         KeyBinding::new("cmd-r", Refresh, context),
         KeyBinding::new("ctrl-shift-`", ShowBranches, context),
@@ -104,11 +102,40 @@ pub fn bind_keys(cx: &mut App) {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tab {
+    /// The local changes, to commit from.
+    Changes,
+    Stash,
     Log,
     Console,
     Worktrees,
     /// Page number `n` of the open ones.
     Page(usize),
+}
+
+impl Tab {
+    /// The tab as kept between runs; pages close with the window.
+    fn saved(self) -> Option<SavedTab> {
+        match self {
+            Tab::Changes => Some(SavedTab::Changes),
+            Tab::Stash => Some(SavedTab::Stash),
+            Tab::Log => Some(SavedTab::Log),
+            Tab::Console => Some(SavedTab::Console),
+            Tab::Worktrees => Some(SavedTab::Worktrees),
+            Tab::Page(_) => None,
+        }
+    }
+}
+
+impl From<SavedTab> for Tab {
+    fn from(saved: SavedTab) -> Self {
+        match saved {
+            SavedTab::Changes => Tab::Changes,
+            SavedTab::Stash => Tab::Stash,
+            SavedTab::Log => Tab::Log,
+            SavedTab::Console => Tab::Console,
+            SavedTab::Worktrees => Tab::Worktrees,
+        }
+    }
 }
 
 /// What an extra tab shows.
@@ -167,16 +194,13 @@ pub struct Workspace {
     commit_panel: Entity<CommitPanel>,
     stash_panel: Entity<StashPanel>,
     worktrees: Entity<WorktreesView>,
-    /// What the left column shows: the changes to commit or the stashes.
-    left_tab: LeftTab,
-    commit_panel_open: bool,
-    commit_panel_width: Pixels,
-    resize_from: Pixels,
     pages: Vec<Page>,
     toasts: Entity<Toasts>,
     modal: Option<Modal>,
     popup: Option<Popup>,
     active_tab: Tab,
+    /// The tab other than a page shown last, which closing the last page goes back to.
+    fixed_tab: Tab,
     /// A push asked for while the history was being read again, to open once it is read.
     pending_push: Option<RemoteCommand>,
     focus_handle: FocusHandle,
@@ -243,9 +267,11 @@ impl Workspace {
                     CommitPanelEvent::Command(command) => {
                         this.run_command(command.clone(), window, cx)
                     }
-                    CommitPanelEvent::SelectTab(tab) => this.select_left_tab(*tab, window, cx),
                     CommitPanelEvent::Changelist(request) => {
                         this.ask_about_changelist(request.clone(), window, cx)
+                    }
+                    CommitPanelEvent::Failed { title, error } => {
+                        this.report(title, &Err(error.clone()), window, cx)
                     }
                 },
             ),
@@ -268,7 +294,6 @@ impl Workspace {
                     StashPanelEvent::Command(command) => {
                         this.run_command(command.clone(), window, cx)
                     }
-                    StashPanelEvent::SelectTab(tab) => this.select_left_tab(*tab, window, cx),
                 },
             ),
         ];
@@ -284,6 +309,7 @@ impl Workspace {
                 }
             }
         });
+        let tab = Tab::from(layout.tab);
         let workspace = Self {
             project,
             log,
@@ -291,22 +317,19 @@ impl Workspace {
             commit_panel,
             stash_panel,
             worktrees,
-            left_tab: layout.left_tab,
-            commit_panel_open: layout.commit_panel_open,
-            commit_panel_width: px(layout.commit_panel_width),
-            resize_from: px(layout.commit_panel_width),
             pages: Vec::new(),
             toasts,
             modal: None,
             popup: None,
-            active_tab: Tab::Log,
+            active_tab: tab,
+            fixed_tab: tab,
             pending_push: None,
             focus_handle: cx.focus_handle(),
             _subscriptions: subscriptions,
             _credentials: credentials,
         };
         settings::apply_theme(window, cx);
-        window.focus(&workspace.log.focus_handle(cx), cx);
+        window.focus(&workspace.focus_of(tab, cx), cx);
         workspace
     }
 
@@ -425,22 +448,6 @@ impl Workspace {
         }
     }
 
-    pub fn left_tab(&self) -> LeftTab {
-        self.left_tab
-    }
-
-    /// Shows the changes to commit or the stashes in the left column, opening it if closed.
-    pub fn select_left_tab(&mut self, tab: LeftTab, window: &mut Window, cx: &mut Context<Self>) {
-        self.left_tab = tab;
-        self.commit_panel_open = true;
-        self.save_layout(false, cx);
-        match tab {
-            LeftTab::Commit => window.focus(&self.commit_panel.focus_handle(cx), cx),
-            LeftTab::Stash => window.focus(&self.stash_panel.focus_handle(cx), cx),
-        }
-        cx.notify();
-    }
-
     /// Does what a command about stashes asks: opens the dialog that asks for more, asks
     /// before deleting, or runs it.
     pub fn run_stash_command(
@@ -537,50 +544,15 @@ impl Workspace {
         }
     }
 
-    pub fn is_commit_panel_open(&self) -> bool {
-        self.commit_panel_open
-    }
-
     pub fn has_modal(&self) -> bool {
         self.modal.is_some()
     }
 
-    pub fn toggle_commit_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.commit_panel_open = !self.commit_panel_open;
-        if !self.commit_panel_open {
-            self.activate(self.active_tab, window, cx);
-        }
-        self.save_layout(false, cx);
-        cx.notify();
-    }
-
-    /// Opens the commit panel with the cursor in the message, ready to write it.
+    /// Shows the local changes with the cursor in the commit message, ready to write it.
     pub fn focus_commit_message(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.commit_panel_open = true;
-        self.left_tab = LeftTab::Commit;
-        self.save_layout(false, cx);
+        self.activate(Tab::Changes, window, cx);
         let message = self.commit_panel.read(cx).message().clone();
         window.focus(&message.focus_handle(cx), cx);
-        cx.notify();
-    }
-
-    /// Keeps whether the left column shows, what it shows and how wide it is for the next
-    /// time the project opens, at once or, while it is being dragged wider, once it rests.
-    fn save_layout(&self, resizing: bool, cx: &mut Context<Self>) {
-        let root = self.project.read(cx).root().to_path_buf();
-        let open = self.commit_panel_open;
-        let width = self.commit_panel_width;
-        let tab = self.left_tab;
-        let change = move |state: &mut ProjectState| {
-            state.layout.commit_panel_open = open;
-            state.layout.commit_panel_width = width.into();
-            state.layout.left_tab = tab;
-        };
-        if resizing {
-            settings::update_project_soon(cx, &root, change);
-        } else {
-            settings::update_project(cx, &root, change);
-        }
     }
 
     /// Opens the settings of the app and of this project, offering to restart when the
@@ -1228,24 +1200,23 @@ impl Workspace {
     fn active_page_index(&self) -> Option<usize> {
         match self.active_tab {
             Tab::Page(index) if index < self.pages.len() => Some(index),
-            Tab::Page(_) | Tab::Log | Tab::Console | Tab::Worktrees => None,
+            _ => None,
         }
     }
 
     /// Shows the log with the cursor in its text filter, its text selected to be typed over.
     pub fn find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.active_tab = Tab::Log;
+        self.activate(Tab::Log, window, cx);
         let filter = self.log.read(cx).text_filter().clone();
         window.focus(&filter.focus_handle(cx), cx);
         filter.update(cx, |filter, cx| filter.select_all_text(cx));
-        cx.notify();
     }
 
     /// What the active tab shows, when it is one of the extra tabs.
     fn active_page(&self) -> Option<&PageView> {
         match self.active_tab {
             Tab::Page(index) => Some(&self.pages.get(index)?.view),
-            Tab::Log | Tab::Console | Tab::Worktrees => None,
+            _ => None,
         }
     }
 
@@ -1747,18 +1718,30 @@ impl Workspace {
         );
     }
 
+    /// Where the keyboard goes when `tab` shows.
+    fn focus_of(&self, tab: Tab, cx: &App) -> FocusHandle {
+        match tab {
+            Tab::Changes => self.commit_panel.read(cx).tree_focus_handle(),
+            Tab::Stash => self.stash_panel.focus_handle(cx),
+            Tab::Log => self.log.focus_handle(cx),
+            Tab::Console => self.console.focus_handle(cx),
+            Tab::Worktrees => self.worktrees.focus_handle(cx),
+            Tab::Page(index) => match self.pages.get(index) {
+                Some(page) => page.view.focus_handle(cx),
+                None => self.log.focus_handle(cx),
+            },
+        }
+    }
+
+    /// Shows `tab`, keeping it for the next time the project opens unless it is a page.
     pub fn activate(&mut self, tab: Tab, window: &mut Window, cx: &mut Context<Self>) {
         self.active_tab = tab;
-        match tab {
-            Tab::Log => window.focus(&self.log.focus_handle(cx), cx),
-            Tab::Console => window.focus(&self.console.focus_handle(cx), cx),
-            Tab::Worktrees => window.focus(&self.worktrees.focus_handle(cx), cx),
-            Tab::Page(index) => {
-                if let Some(page) = self.pages.get(index) {
-                    window.focus(&page.view.focus_handle(cx), cx);
-                }
-            }
+        if let Some(saved) = tab.saved() {
+            self.fixed_tab = tab;
+            let root = self.project.read(cx).root().to_path_buf();
+            settings::update_project(cx, &root, move |state| state.layout.tab = saved);
         }
+        window.focus(&self.focus_of(tab, cx), cx);
         cx.notify();
     }
 
@@ -1770,7 +1753,7 @@ impl Workspace {
         let next = match self.active_tab {
             Tab::Page(active) if active == index => {
                 if self.pages.is_empty() {
-                    Tab::Log
+                    self.fixed_tab
                 } else {
                     Tab::Page(index.min(self.pages.len() - 1))
                 }
@@ -1801,7 +1784,6 @@ impl Workspace {
         let running = project.running().cloned();
         let waiting = project.waiting();
         let project_for_refresh = self.project.clone();
-        let panel_open = self.commit_panel_open;
         div()
             .id("title-bar")
             .flex()
@@ -1811,18 +1793,6 @@ impl Workspace {
             .pr(px(10.))
             .gap(px(10.))
             .child(ui::title_bar_space().flex_none().w(px(70.)).h_full())
-            .child(
-                Button::new("toggle-commit-panel")
-                    .ghost()
-                    .small()
-                    .icon(IconName::PanelLeft)
-                    .selected(panel_open)
-                    .tooltip(t().toggle_commit_panel)
-                    .shortcut("⌘0")
-                    .on_click(
-                        cx.listener(|this, _, window, cx| this.toggle_commit_panel(window, cx)),
-                    ),
-            )
             .child(
                 ui::title_bar_space()
                     .flex()
@@ -1972,7 +1942,35 @@ impl Workspace {
 
     fn render_tabs(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let theme = cx.theme().clone();
+        let stashes: usize = self
+            .project
+            .read(cx)
+            .repos()
+            .iter()
+            .map(|state| state.refs.stashes.len())
+            .sum();
+        let stash_label = if stashes > 0 {
+            format!("{} {stashes}", t().stash)
+        } else {
+            t().stash.to_owned()
+        };
         let mut tabs: Vec<AnyElement> = vec![
+            Button::new("tab-changes")
+                .ghost()
+                .small()
+                .label(t().tab_changes)
+                .selected(self.active_tab == Tab::Changes)
+                .on_click(
+                    cx.listener(|this, _, window, cx| this.activate(Tab::Changes, window, cx)),
+                )
+                .into_any_element(),
+            Button::new("tab-stash")
+                .ghost()
+                .small()
+                .label(stash_label)
+                .selected(self.active_tab == Tab::Stash)
+                .on_click(cx.listener(|this, _, window, cx| this.activate(Tab::Stash, window, cx)))
+                .into_any_element(),
             Button::new("tab-log")
                 .ghost()
                 .small()
@@ -2058,11 +2056,13 @@ impl Workspace {
 }
 
 impl Render for Workspace {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
         let title_bar = self.render_title_bar(cx);
         let tabs = self.render_tabs(cx);
         let content: AnyElement = match self.active_tab {
+            Tab::Changes => self.commit_panel.clone().into_any_element(),
+            Tab::Stash => self.stash_panel.clone().into_any_element(),
             Tab::Log => self.log.clone().into_any_element(),
             Tab::Console => self.console.clone().into_any_element(),
             Tab::Worktrees => self.worktrees.clone().into_any_element(),
@@ -2073,33 +2073,12 @@ impl Render for Workspace {
         };
         let mut context = KeyContext::default();
         context.add("Workspace");
-        let entity = cx.entity();
-        let splitter = ui::splitter(
-            "commit-panel-splitter",
-            Axis::Horizontal,
-            window,
-            cx,
-            {
-                let entity = entity.clone();
-                move |_, cx| {
-                    entity.update(cx, |this, _| this.resize_from = this.commit_panel_width);
-                }
-            },
-            move |delta, window, cx| {
-                let limit = window.viewport_size().width * 0.6;
-                entity.update(cx, |this, cx| {
-                    this.commit_panel_width = (this.resize_from + delta).clamp(px(240.), limit);
-                    this.save_layout(true, cx);
-                    cx.notify();
-                });
-            },
-        );
         div()
             .id("workspace")
             .key_context(context)
             .track_focus(&self.focus_handle)
-            .on_action(cx.listener(|this, _: &ToggleCommitPanel, window, cx| {
-                this.toggle_commit_panel(window, cx)
+            .on_action(cx.listener(|this, _: &ShowLocalChanges, window, cx| {
+                this.activate(Tab::Changes, window, cx)
             }))
             .on_action(cx.listener(|this, _: &FocusCommitMessage, window, cx| {
                 this.focus_commit_message(window, cx)
@@ -2189,7 +2168,7 @@ impl Render for Workspace {
                 )
             }))
             .on_action(cx.listener(|this, _: &ShowStashes, window, cx| {
-                this.select_left_tab(LeftTab::Stash, window, cx)
+                this.activate(Tab::Stash, window, cx)
             }))
             .on_action(
                 cx.listener(|this, _: &ShowLog, window, cx| this.activate(Tab::Log, window, cx)),
@@ -2216,47 +2195,19 @@ impl Render for Workspace {
             .text_size(px(13.))
             .child(title_bar)
             .child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .flex()
-                    .when(self.commit_panel_open, |this| {
-                        this.child(
-                            div()
-                                .relative()
-                                .flex_none()
-                                .w(self.commit_panel_width)
-                                .h_full()
-                                .pb(px(8.))
-                                .map(|this| match self.left_tab {
-                                    LeftTab::Commit => this.child(self.commit_panel.clone()),
-                                    LeftTab::Stash => this.child(self.stash_panel.clone()),
-                                }),
-                        )
-                        .child(div().relative().w(px(0.)).h_full().child(splitter))
-                    })
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .h_full()
-                            .pr(px(8.))
-                            .pb(px(8.))
-                            .when(!self.commit_panel_open, |this| this.pl(px(8.)))
-                            .child(
-                                div()
-                                    .size_full()
-                                    .flex()
-                                    .flex_col()
-                                    .rounded(theme.radius_large)
-                                    .bg(theme.panel)
-                                    .border_1()
-                                    .border_color(theme.border)
-                                    .overflow_hidden()
-                                    .child(tabs)
-                                    .child(div().flex_1().min_h_0().child(content)),
-                            ),
-                    ),
+                div().flex_1().min_h_0().px(px(8.)).pb(px(8.)).child(
+                    div()
+                        .size_full()
+                        .flex()
+                        .flex_col()
+                        .rounded(theme.radius_large)
+                        .bg(theme.panel)
+                        .border_1()
+                        .border_color(theme.border)
+                        .overflow_hidden()
+                        .child(tabs)
+                        .child(div().flex_1().min_h_0().child(content)),
+                ),
             )
             .child(self.toasts.clone())
             .children(self.popup.as_ref().map(|popup| popup.render()))

@@ -139,6 +139,18 @@ impl DiffView {
         self.load(cx);
     }
 
+    /// Shows file `index` of `requests` like [`Self::show`], keeping what is shown when it is
+    /// the same comparison, as when the files around it changed.
+    pub fn retarget(&mut self, requests: Vec<DiffRequest>, index: usize, cx: &mut Context<Self>) {
+        if requests.get(index).is_some() && self.request() == requests.get(index) {
+            self.requests = requests;
+            self.index = index;
+            cx.notify();
+            return;
+        }
+        self.show(requests, index, cx);
+    }
+
     pub fn clear(&mut self, cx: &mut Context<Self>) {
         self.requests.clear();
         self.state = State::Empty;

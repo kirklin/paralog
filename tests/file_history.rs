@@ -8,7 +8,7 @@ use paralog::diff::Source;
 use paralog::file_history::FileCommand;
 use paralog::file_history::view::FileHistoryView;
 use paralog::workspace::{Tab, Workspace};
-use support::{Fixture, open_workspace, settle, toast_titles, wait};
+use support::{Fixture, click, open_changes, open_workspace, settle, toast_titles, wait};
 use ui::Menu;
 use vcs::ObjectId;
 use vcs::changes::ChangeKind;
@@ -316,7 +316,7 @@ fn the_changes_and_the_commit_details_lead_to_the_past_of_a_file(cx: &mut TestAp
         "docs/roadmap.md",
         "# Roadmap\n\n- first\n- second\n- third\n",
     );
-    let (workspace, cx) = open_workspace(&sample.fixture, cx);
+    let (workspace, cx) = open_changes(&sample.fixture, cx);
 
     let panel = workspace.read_with(cx, |workspace, _| workspace.commit_panel().clone());
     let row = panel.read_with(cx, |panel, _| {
@@ -338,6 +338,7 @@ fn the_changes_and_the_commit_details_lead_to_the_past_of_a_file(cx: &mut TestAp
     let blamed = annotated(&workspace, cx);
     assert_eq!(blamed.read_with(cx, |view, _| view.revision()), None);
 
+    click("button-tab-log", cx);
     let details = workspace.read_with(cx, |workspace, cx| {
         workspace.log().read(cx).details().clone()
     });

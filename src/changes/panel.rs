@@ -1,5 +1,4 @@
 use std::ops::Range;
-use std::rc::Rc;
 
 use gpui::{
     AnyElement, App, AppContext as _, Axis, ClickEvent, ClipboardItem, Context, DismissEvent,
@@ -18,8 +17,8 @@ use vcs::status::{LocalChange, StatusKind};
 use super::commit::{self, CommitPlan, PlanError};
 use super::lists;
 use super::model::{FileKey, Inclusion, LocalChanges, LocalChangesEvent};
-use super::{LeftTab, TabHandler, left_tabs};
 use crate::commands::Command;
+use crate::diff::view::{DiffView, DiffViewEvent};
 use crate::diff::{DiffRequest, Source};
 use crate::file_history::FileCommand;
 use crate::file_icon::icon_for;
@@ -28,7 +27,8 @@ use crate::i18n::{fill, t};
 use crate::path_tree::{self, PathRow};
 use crate::project::{Project, ProjectEvent};
 use crate::remote::RemoteCommand;
-use crate::settings::RECENT_MESSAGES;
+use crate::settings::{ProjectState, RECENT_MESSAGES};
+use crate::stash::StashCommand;
 
 actions!(
     commit_panel,
@@ -78,6 +78,9 @@ pub enum ChangelistRequest {
 
 const ROW_HEIGHT: Pixels = px(24.);
 const INDENT: Pixels = px(14.);
+/// How wide the list of changes is beside the difference of the chosen file, until the user
+/// drags it wider or narrower.
+pub const CHANGES_WIDTH: Pixels = px(420.);
 
 /// The parts of the list of changes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -146,9 +149,12 @@ pub enum CommitPanelEvent {
     Rollback(Vec<(usize, LocalChange)>),
     /// Something to run next, such as pushing what was just committed.
     Command(Command),
-    /// The user picked a tab of the left column.
-    SelectTab(LeftTab),
     Changelist(ChangelistRequest),
+    /// Something the user asked of the difference beside the list failed.
+    Failed {
+        title: SharedString,
+        error: String,
+    },
 }
 
 /// A commit that is running and what to do once it is made.
@@ -159,8 +165,9 @@ struct PendingCommit {
     push: Option<Vec<usize>>,
 }
 
-/// The changes of the working trees as a tree with boxes to choose what to commit, the commit
-/// message and the commit button.
+/// The local changes tab: the changes of the working trees as a tree with boxes to choose what
+/// to commit, the commit message and the commit button, and the difference of the chosen file
+/// beside them.
 pub struct CommitPanel {
     project: Entity<Project>,
     changes: Entity<LocalChanges>,
@@ -190,6 +197,12 @@ pub struct CommitPanel {
     error: Option<SharedString>,
     /// The commit running now and its message.
     pending: Option<PendingCommit>,
+    /// The difference of the chosen file, beside the list.
+    preview: Entity<DiffView>,
+    preview_open: bool,
+    /// How wide the list is while the difference shows beside it.
+    width: Pixels,
+    width_from: Pixels,
     popup: Option<Popup>,
     focus_handle: FocusHandle,
     _subscriptions: Vec<Subscription>,
@@ -220,7 +233,15 @@ impl CommitPanel {
         if let Some(kept) = lists::from_saved(&saved.changelists, &folders) {
             changes.update(cx, |changes, cx| changes.restore_changelists(kept, cx));
         }
+        let preview = cx.new(|cx| DiffView::new(project.clone(), cx));
         let subscriptions = vec![
+            cx.subscribe(&preview, |this, _, event: &DiffViewEvent, cx| match event {
+                DiffViewEvent::FileChanged(index) => this.follow_preview(*index, cx),
+                DiffViewEvent::Failed { title, error } => cx.emit(CommitPanelEvent::Failed {
+                    title: title.clone(),
+                    error: error.clone(),
+                }),
+            }),
             cx.subscribe(
                 &changes,
                 |this, _, event: &LocalChangesEvent, cx| match event {
@@ -276,12 +297,148 @@ impl CommitPanel {
             draft: saved.draft,
             error: None,
             pending: None,
+            preview,
+            preview_open: saved.layout.diff_preview,
+            width: px(saved.layout.changes_width),
+            width_from: px(saved.layout.changes_width),
             popup: None,
             focus_handle: cx.focus_handle(),
             _subscriptions: subscriptions,
         };
         panel.rebuild(cx);
         panel
+    }
+
+    /// The difference shown beside the list.
+    pub fn preview(&self) -> &Entity<DiffView> {
+        &self.preview
+    }
+
+    pub fn is_preview_open(&self) -> bool {
+        self.preview_open
+    }
+
+    /// Where the keyboard goes when the tab shows: the list of changes.
+    pub fn tree_focus_handle(&self) -> FocusHandle {
+        self.tree_focus.clone()
+    }
+
+    /// The tracked changes and untracked files, which can be compared; ignored paths can't.
+    fn comparable(&self) -> Vec<usize> {
+        (0..self.entries.len())
+            .filter(|index| self.entries[*index].group != Group::Ignored)
+            .collect()
+    }
+
+    /// The entry the difference beside the list is for: the first of the row with the cursor,
+    /// or of the chosen rows.
+    fn previewed_entry(&self) -> Option<usize> {
+        self.cursor
+            .as_ref()
+            .and_then(|id| self.row_index(id))
+            .and_then(|row| self.rows[row].entries.first().copied())
+            .or_else(|| self.selected_entries().first().copied())
+    }
+
+    /// Shows the chosen file beside the list, the other changes a step away, keeping what
+    /// shows when it is still the same comparison.
+    fn update_preview(&mut self, cx: &mut Context<Self>) {
+        if !self.preview_open {
+            return;
+        }
+        let comparable = self.comparable();
+        let shown = self
+            .previewed_entry()
+            .and_then(|entry| comparable.iter().position(|candidate| *candidate == entry));
+        let Some(index) = shown else {
+            self.preview.update(cx, |preview, cx| preview.clear(cx));
+            return;
+        };
+        let requests = comparable
+            .iter()
+            .map(|entry| self.request_for(&self.entries[*entry]))
+            .collect();
+        self.preview
+            .update(cx, |preview, cx| preview.retarget(requests, index, cx));
+    }
+
+    /// Chooses the file the difference beside the list moved to.
+    fn follow_preview(&mut self, index: usize, cx: &mut Context<Self>) {
+        if let Some(entry) = self.comparable().get(index).copied() {
+            self.choose_entry(entry, cx);
+        }
+    }
+
+    /// Chooses the row of entry `entry`, opening the folders it is in.
+    pub fn choose_entry(&mut self, entry: usize, cx: &mut Context<Self>) {
+        let Some(entry) = self.entries.get(entry) else {
+            return;
+        };
+        let id = RowId::File(entry.group, entry.key.clone());
+        let repo = entry.key.repo;
+        let path = entry.path().to_owned();
+        // Folders of a list without repository rows start at the project's folder.
+        let prefix = repo_folders(self.project.read(cx))
+            .get(repo)
+            .cloned()
+            .unwrap_or_default();
+        let from_project = if prefix.is_empty() {
+            path.clone()
+        } else {
+            format!("{prefix}/{path}")
+        };
+        self.collapsed.retain(|collapsed| match collapsed {
+            RowId::Group(group) | RowId::Repo(group, _) if *group == entry.group => false,
+            RowId::Folder {
+                group,
+                repo: folder_repo,
+                path: folder,
+            } if *group == entry.group => {
+                let file = match folder_repo {
+                    Some(folder_repo) if *folder_repo == repo => Some(path.as_str()),
+                    Some(_) => None,
+                    None => Some(from_project.as_str()),
+                };
+                !file.is_some_and(|file| {
+                    file.strip_prefix(folder.as_str())
+                        .is_some_and(|rest| rest.starts_with('/'))
+                })
+            }
+            _ => true,
+        });
+        self.rebuild_rows(cx);
+        if let Some(row) = self.row_index(&id) {
+            self.select(row, false, false, cx);
+        }
+    }
+
+    /// Shows or hides the difference beside the list.
+    pub fn toggle_preview(&mut self, cx: &mut Context<Self>) {
+        self.preview_open = !self.preview_open;
+        if self.preview_open {
+            self.update_preview(cx);
+        } else {
+            self.preview.update(cx, |preview, cx| preview.clear(cx));
+        }
+        self.save_layout(false, cx);
+        cx.notify();
+    }
+
+    /// Keeps whether the difference shows beside the list and how wide the list is for the
+    /// next time the project opens, at once or, while the list is being dragged, once it rests.
+    fn save_layout(&self, resizing: bool, cx: &mut Context<Self>) {
+        let root = self.project.read(cx).root().to_path_buf();
+        let open = self.preview_open;
+        let width = self.width;
+        let change = move |state: &mut ProjectState| {
+            state.layout.diff_preview = open;
+            state.layout.changes_width = width.into();
+        };
+        if resizing {
+            crate::settings::update_project_soon(cx, &root, change);
+        } else {
+            crate::settings::update_project(cx, &root, change);
+        }
     }
 
     pub fn entries(&self) -> &[Entry] {
@@ -294,6 +451,11 @@ impl CommitPanel {
 
     pub fn row_count(&self) -> usize {
         self.rows.len()
+    }
+
+    /// The row the cursor is on.
+    pub fn cursor_row(&self) -> Option<usize> {
+        self.cursor.as_ref().and_then(|id| self.row_index(id))
     }
 
     /// The label of each row and how deep it sits, top to bottom.
@@ -560,6 +722,7 @@ impl CommitPanel {
         if self.anchor.as_ref().is_some_and(|id| !ids.contains(id)) {
             self.anchor = None;
         }
+        self.update_preview(cx);
         cx.notify();
     }
 
@@ -678,6 +841,7 @@ impl CommitPanel {
         }
         self.cursor = Some(id);
         self.scroll.scroll_to_item(row, ScrollStrategy::Nearest);
+        self.update_preview(cx);
         cx.notify();
     }
 
@@ -814,9 +978,7 @@ impl CommitPanel {
             ));
             return;
         }
-        let comparable: Vec<usize> = (0..self.entries.len())
-            .filter(|index| self.entries[*index].group != Group::Ignored)
-            .collect();
+        let comparable = self.comparable();
         let Some(index) = comparable.iter().position(|candidate| *candidate == entry) else {
             return;
         };
@@ -828,13 +990,7 @@ impl CommitPanel {
     }
 
     fn show_diff(&mut self, cx: &mut Context<Self>) {
-        let entry = self
-            .cursor
-            .as_ref()
-            .and_then(|id| self.row_index(id))
-            .and_then(|row| self.rows[row].entries.first().copied())
-            .or_else(|| self.selected_entries().first().copied());
-        if let Some(entry) = entry {
+        if let Some(entry) = self.previewed_entry() {
             self.open_diff(entry, cx);
         }
     }
@@ -1613,28 +1769,21 @@ impl CommitPanel {
         let can_rollback = rollback_entries
             .iter()
             .any(|index| self.entries[*index].change.is_some());
-        let stashes = self
-            .project
-            .read(cx)
-            .repos()
+        let can_stash = self
+            .entries
             .iter()
-            .map(|state| state.refs.stashes.len())
-            .sum();
-        let panel = cx.entity().downgrade();
-        let on_select: TabHandler = Rc::new(move |tab, _, cx| {
-            panel
-                .update(cx, |_, cx| cx.emit(CommitPanelEvent::SelectTab(tab)))
-                .ok();
-        });
+            .any(|entry| matches!(entry.group, Group::Changes(_)));
+        let repos: Vec<usize> = (0..self.project.read(cx).repos().len()).collect();
+        let border = cx.theme().border;
+        let separator = move || div().w(px(16.)).h(px(1.)).my(px(4.)).bg(border);
         div()
             .flex()
+            .flex_col()
             .flex_none()
             .items_center()
-            .h(px(36.))
-            .pl(px(14.))
-            .pr(px(6.))
+            .w(px(36.))
+            .pt(px(6.))
             .gap(px(2.))
-            .child(left_tabs(LeftTab::Commit, stashes, on_select, cx))
             .child(
                 Button::new("changes-refresh")
                     .ghost()
@@ -1660,12 +1809,50 @@ impl CommitPanel {
                 Button::new("changes-diff")
                     .ghost()
                     .small()
-                    .icon(IconName::FileDiff)
+                    .icon(IconName::ArrowLeftRight)
                     .tooltip(t().show_diff)
                     .shortcut("⌘D")
                     .disabled(!has_rows)
                     .on_click(cx.listener(|this, _, _, cx| this.show_diff(cx))),
             )
+            .child(
+                Button::new("changes-stash")
+                    .ghost()
+                    .small()
+                    .icon(IconName::Archive)
+                    .tooltip(t().stash_changes_action)
+                    .disabled(!can_stash)
+                    .on_click(cx.listener(move |_, _, _, cx| {
+                        cx.emit(CommitPanelEvent::Command(
+                            StashCommand::Save {
+                                repos: repos.clone(),
+                                spec: None,
+                            }
+                            .into(),
+                        ))
+                    })),
+            )
+            .child(
+                Button::new("changes-view")
+                    .ghost()
+                    .small()
+                    .icon(IconName::Eye)
+                    .tooltip(t().view_options)
+                    .on_click(cx.listener(|this, event: &ClickEvent, window, cx| {
+                        this.open_view_menu(event.position(), window, cx)
+                    })),
+            )
+            .child(separator())
+            .child(
+                Button::new("changes-preview")
+                    .ghost()
+                    .small()
+                    .icon(IconName::PanelRight)
+                    .selected(self.preview_open)
+                    .tooltip(t().show_diff_preview)
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_preview(cx))),
+            )
+            .child(separator())
             .child(
                 Button::new("changes-expand")
                     .ghost()
@@ -1683,16 +1870,6 @@ impl CommitPanel {
                     .tooltip(t().collapse_all)
                     .disabled(!has_rows)
                     .on_click(cx.listener(|this, _, _, cx| this.set_all_expanded(false, cx))),
-            )
-            .child(
-                Button::new("changes-view")
-                    .ghost()
-                    .small()
-                    .icon(IconName::ListFilter)
-                    .tooltip(t().view_options)
-                    .on_click(cx.listener(|this, event: &ClickEvent, window, cx| {
-                        this.open_view_menu(event.position(), window, cx)
-                    })),
             )
     }
 
@@ -1846,32 +2023,6 @@ impl CommitPanel {
             .child(splitter)
             .child(
                 div()
-                    .relative()
-                    .child(InputField::new(&self.message).height(self.message_height))
-                    .child(
-                        div().absolute().top(px(4.)).right(px(4.)).child(
-                            Button::new("commit-history")
-                                .ghost()
-                                .small()
-                                .icon(IconName::History)
-                                .tooltip(t().recent_messages)
-                                .on_click(cx.listener(|this, event: &ClickEvent, window, cx| {
-                                    this.open_history(event.position(), window, cx)
-                                })),
-                        ),
-                    ),
-            )
-            .when_some(self.error.clone(), |this, error| {
-                this.child(
-                    div()
-                        .debug_selector(|| "commit-error".to_owned())
-                        .text_size(px(12.))
-                        .text_color(theme.danger_text)
-                        .child(error),
-                )
-            })
-            .child(
-                div()
                     .flex()
                     .items_center()
                     .gap(px(6.))
@@ -1885,6 +2036,16 @@ impl CommitPanel {
                                 })),
                         ),
                     )
+                    .child(
+                        Button::new("commit-history")
+                            .ghost()
+                            .small()
+                            .icon(IconName::History)
+                            .tooltip(t().recent_messages)
+                            .on_click(cx.listener(|this, event: &ClickEvent, window, cx| {
+                                this.open_history(event.position(), window, cx)
+                            })),
+                    )
                     .child(div().flex_1())
                     .child(
                         Button::new("commit-options")
@@ -1897,6 +2058,16 @@ impl CommitPanel {
                             })),
                     ),
             )
+            .child(InputField::new(&self.message).height(self.message_height))
+            .when_some(self.error.clone(), |this, error| {
+                this.child(
+                    div()
+                        .debug_selector(|| "commit-error".to_owned())
+                        .text_size(px(12.))
+                        .text_color(theme.danger_text)
+                        .child(error),
+                )
+            })
             .child(
                 div()
                     .flex()
@@ -1926,6 +2097,49 @@ impl Render for CommitPanel {
         let toolbar = self.render_toolbar(cx);
         let tree = self.render_tree(window, cx);
         let message = self.render_message(window, cx);
+        let entity = cx.entity();
+        let splitter = ui::splitter(
+            "changes-splitter",
+            Axis::Horizontal,
+            window,
+            cx,
+            {
+                let entity = entity.clone();
+                move |_, cx| entity.update(cx, |this, _| this.width_from = this.width)
+            },
+            move |delta, window, cx| {
+                let limit = window.viewport_size().width * 0.7;
+                entity.update(cx, |this, cx| {
+                    this.width = (this.width_from + delta).clamp(px(260.), limit);
+                    this.save_layout(true, cx);
+                    cx.notify();
+                });
+            },
+        );
+        let list = div()
+            .h_full()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .map(|this| {
+                if self.preview_open {
+                    this.flex_none().w(self.width)
+                } else {
+                    this.flex_1()
+                }
+            })
+            .child(
+                div().flex_1().min_h_0().flex().child(toolbar).child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .pt(px(4.))
+                        .child(tree),
+                ),
+            )
+            .child(message);
         div()
             .key_context(context)
             .track_focus(&self.focus_handle)
@@ -1938,12 +2152,21 @@ impl Render for CommitPanel {
             .on_action(cx.listener(|this, _: &MoveToChangelist, _, cx| this.move_selected(cx)))
             .size_full()
             .flex()
-            .flex_col()
             .text_size(px(13.))
             .text_color(theme.text)
-            .child(toolbar)
-            .child(tree)
-            .child(message)
+            .child(list)
+            .when(self.preview_open, |this| {
+                this.child(div().relative().w(px(0.)).h_full().child(splitter))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .border_l_1()
+                            .border_color(theme.border)
+                            .child(self.preview.clone()),
+                    )
+            })
             .children(self.popup.as_ref().map(|popup| popup.render()))
     }
 }

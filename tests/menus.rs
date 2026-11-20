@@ -4,13 +4,14 @@ use std::path::{Path, PathBuf};
 
 use gpui::{Action, Focusable as _, OwnedMenu, OwnedMenuItem, TestAppContext, VisualTestContext};
 use paralog::about::GitVersion;
-use paralog::changes::LeftTab;
 use paralog::i18n::Locale;
 use paralog::menus::{About, CloneRepository, CloseWindow, Find, RECENT_IN_MENU};
 use paralog::settings::Settings;
 use paralog::stash::dialogs::StashDialog;
 use paralog::windows::{self, Windows};
-use paralog::workspace::{CloseTab, Push, ShowConsole, ShowStashes, StashChanges, Tab};
+use paralog::workspace::{
+    CloseTab, Push, ShowConsole, ShowLocalChanges, ShowStashes, StashChanges, Tab,
+};
 use support::{Fixture, click, hermetic_git, named_projects, open_workspace, settle, wait};
 
 /// Keeps Chinese as the language in the settings of `fixture`, for the menus the app builds
@@ -250,8 +251,13 @@ fn menu_commands_reach_the_project_in_front(cx: &mut TestAppContext) {
     );
     choose(ShowStashes, cx);
     assert_eq!(
-        workspace.read_with(cx, |workspace, _| workspace.left_tab()),
-        LeftTab::Stash
+        workspace.read_with(cx, |workspace, _| workspace.active_tab()),
+        Tab::Stash
+    );
+    choose(ShowLocalChanges, cx);
+    assert_eq!(
+        workspace.read_with(cx, |workspace, _| workspace.active_tab()),
+        Tab::Changes
     );
 
     choose(Find, cx);
