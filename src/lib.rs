@@ -18,6 +18,7 @@ pub mod merge;
 pub mod path_tree;
 pub mod project;
 pub mod remote;
+pub mod revision;
 pub mod settings;
 pub mod stash;
 pub mod text_selection;

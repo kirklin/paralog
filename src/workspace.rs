@@ -45,6 +45,7 @@ use crate::remote::dialogs::{
 };
 use crate::remote::push::{DefineRemote, PushDialog};
 use crate::remote::remotes::{RemoteRequested, RemotesDialog};
+use crate::revision::{RevisionEvent, RevisionView};
 use crate::settings::dialog::{SettingsApplied, SettingsDialog, restart_question};
 use crate::settings::{self, ProjectState, SavedWindow, SettingsStore, UpdateMethod};
 use crate::stash::StashCommand;
@@ -122,6 +123,8 @@ pub enum PageView {
     FileHistory(Entity<FileHistoryView>),
     /// A file with who last changed each line.
     Annotate(Entity<AnnotateView>),
+    /// The files of a repository as a commit has them.
+    Revision(Entity<RevisionView>),
 }
 
 impl PageView {
@@ -132,6 +135,7 @@ impl PageView {
             PageView::Merge(view) => view.focus_handle(cx),
             PageView::FileHistory(view) => view.focus_handle(cx),
             PageView::Annotate(view) => view.focus_handle(cx),
+            PageView::Revision(view) => view.focus_handle(cx),
         }
     }
 
@@ -142,6 +146,7 @@ impl PageView {
             PageView::Merge(view) => view.clone().into_any_element(),
             PageView::FileHistory(view) => view.clone().into_any_element(),
             PageView::Annotate(view) => view.clone().into_any_element(),
+            PageView::Revision(view) => view.clone().into_any_element(),
         }
     }
 }
@@ -1257,6 +1262,9 @@ impl Workspace {
                     .update(cx, |log, cx| log.go_to(CommitKey { repo, id: commit }, cx));
                 self.activate(Tab::Log, window, cx);
             }
+            FileCommand::ShowRepository { repo, commit } => {
+                self.open_revision(repo, commit, window, cx)
+            }
             FileCommand::Restore {
                 repo,
                 commit,
@@ -1280,6 +1288,60 @@ impl Workspace {
                     );
                 });
             }
+        }
+    }
+
+    /// Shows the files of repository `repo` as commit `commit` has them in a tab, reusing the
+    /// tab that shows them already.
+    pub fn open_revision(
+        &mut self,
+        repo: usize,
+        commit: vcs::ObjectId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let existing = self.pages.iter().position(|page| match &page.view {
+            PageView::Revision(view) => {
+                let view = view.read(cx);
+                view.repo() == repo && view.commit() == commit
+            }
+            _ => false,
+        });
+        if let Some(position) = existing {
+            self.activate(Tab::Page(position), window, cx);
+            return;
+        }
+        let project = self.project.clone();
+        let view = cx.new(|cx| RevisionView::new(project, repo, commit, cx));
+        let subscription = cx.subscribe_in(
+            &view,
+            window,
+            |this, _, event: &RevisionEvent, window, cx| match event {
+                RevisionEvent::OpenDiff { requests, index } => {
+                    this.open_diff(requests.clone(), *index, window, cx)
+                }
+                RevisionEvent::Command(command) => this.run_command(command.clone(), window, cx),
+                RevisionEvent::Failed { title, error } => {
+                    this.report(title, &Err(error.clone()), window, cx)
+                }
+            },
+        );
+        let hash = crate::format::short_hash(&commit, 8);
+        self.open_page(
+            PageView::Revision(view),
+            fill(t().repository_tab, &[("hash", &hash)]).into(),
+            IconName::FolderTree,
+            subscription,
+            window,
+            cx,
+        );
+    }
+
+    /// The files of a commit shown in the active tab.
+    pub fn active_revision(&self) -> Option<&Entity<RevisionView>> {
+        match self.active_page()? {
+            PageView::Revision(view) => Some(view),
+            _ => None,
         }
     }
 

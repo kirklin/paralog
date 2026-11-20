@@ -952,6 +952,49 @@ fn main() {
         }
     }
 
+    if wanted("revision") {
+        for variant in &VARIANTS[..2] {
+            let window = harness.open(fixture.path(), variant);
+            let head = harness.cx.update(|cx| {
+                let workspace = window.read(cx).unwrap();
+                workspace.log().read(cx).snapshot().unwrap().commit(0).1.id
+            });
+            harness
+                .cx
+                .update(|cx| {
+                    window.update(cx, |workspace, window, cx| {
+                        workspace.open_revision(0, head, window, cx)
+                    })
+                })
+                .unwrap();
+            let loaded = |cx: &gpui::App| {
+                let workspace = window.read(cx).unwrap();
+                workspace
+                    .active_revision()
+                    .is_some_and(|view| !view.read(cx).is_loading())
+            };
+            harness.settle(Duration::from_secs(10), loaded);
+            harness
+                .cx
+                .update(|cx| {
+                    window.update(cx, |workspace, window, cx| {
+                        let view = workspace.active_revision().unwrap().clone();
+                        view.update(cx, |view, cx| {
+                            let folder = view.row_of("services/testenv").unwrap();
+                            view.activate(folder, window, cx);
+                            let file = view.row_of(support::GO_SERVICE_PATH).unwrap();
+                            view.activate(file, window, cx);
+                        });
+                    })
+                })
+                .unwrap();
+            harness.settle(Duration::from_secs(10), loaded);
+            harness.capture(window, "scratch");
+            harness.capture(window, &format!("revision-{}", variant.suffix));
+            harness.close(window);
+        }
+    }
+
     if wanted("about") {
         for variant in &VARIANTS {
             set_locale(variant.locale);

@@ -23,6 +23,8 @@ pub enum FileCommand {
     },
     /// Selects commit `commit` of repository `repo` in the log.
     ShowInLog { repo: usize, commit: ObjectId },
+    /// Shows the files of repository `repo` as commit `commit` has them.
+    ShowRepository { repo: usize, commit: ObjectId },
     /// Puts the file commit `commit` has at `path_then` into the working tree at `path`.
     Restore {
         repo: usize,
@@ -38,6 +40,7 @@ impl FileCommand {
             FileCommand::ShowHistory { .. } => t().show_history.into(),
             FileCommand::Annotate { .. } => t().annotate.into(),
             FileCommand::ShowInLog { .. } => t().show_in_log.into(),
+            FileCommand::ShowRepository { .. } => t().show_repository_action.into(),
             FileCommand::Restore { .. } => t().restore_revision.into(),
         }
     }

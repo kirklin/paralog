@@ -141,6 +141,7 @@ fn the_menu_offers_what_the_chosen_commits_allow(cx: &mut TestAppContext) {
             "创建补丁...",
             "签出修订",
             "与本地比较",
+            "显示此修订时的仓库",
             "将当前分支重置到此处...",
             "还原提交",
             "撤销提交",

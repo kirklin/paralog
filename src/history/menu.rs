@@ -8,6 +8,7 @@ use super::HistoryCommand;
 use crate::branches::menu::CommandHandler;
 use crate::branches::{BranchCommand, Mode, RefTarget};
 use crate::commands::Command;
+use crate::file_history::FileCommand;
 use crate::i18n::t;
 use crate::log::model::{LogData, RefKind};
 use crate::log::view::CommitKey;
@@ -235,6 +236,13 @@ pub fn commit_menu(
                 vec![repo],
             ))
             .into()),
+        )
+        .entry_with(
+            t().show_repository_action,
+            Some(IconName::FolderTree),
+            None,
+            single.is_none(),
+            run(FileCommand::ShowRepository { repo, commit }.into()),
         )
         .separator();
 

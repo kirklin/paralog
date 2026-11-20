@@ -640,6 +640,12 @@ pub struct Strings {
     pub menu_minimize: &'static str,
     pub menu_zoom: &'static str,
 
+    pub show_repository_action: &'static str,
+    pub repository_tab: &'static str,
+    pub pick_file_to_read: &'static str,
+    pub binary_content: &'static str,
+    pub submodule_content: &'static str,
+
     pub just_now: &'static str,
     pub minutes_ago: &'static str,
     pub hours_ago: &'static str,
@@ -1231,6 +1237,12 @@ pub static ZH_CN: Strings = Strings {
     menu_minimize: "最小化",
     menu_zoom: "缩放",
 
+    show_repository_action: "显示此修订时的仓库",
+    repository_tab: "仓库：{hash}",
+    pick_file_to_read: "选择一个文件查看内容",
+    binary_content: "二进制文件，大小为 {size} 字节",
+    submodule_content: "子模块没有可显示的内容",
+
     just_now: "刚刚",
     minutes_ago: "{count} 分钟前",
     hours_ago: "{count} 小时前",
@@ -1821,6 +1833,12 @@ pub static EN: Strings = Strings {
     menu_window: "Window",
     menu_minimize: "Minimize",
     menu_zoom: "Zoom",
+
+    show_repository_action: "Show Repository at Revision",
+    repository_tab: "Repository at {hash}",
+    pick_file_to_read: "Select a file to see its content",
+    binary_content: "Binary file, {size} bytes",
+    submodule_content: "A submodule has no content to show",
 
     just_now: "Just now",
     minutes_ago: "{count} min ago",
