@@ -40,12 +40,18 @@ pub use title_bar::*;
 pub use toast::*;
 pub use tooltip::*;
 
-/// Loads the icon font, installs the light palette and binds the keys the components
-/// listen to. Call once before opening the first window.
+/// Loads the icon font and the code font, installs the light palette and binds the keys the
+/// components listen to. Call once before opening the first window.
 pub fn init(cx: &mut App) {
     cx.text_system()
-        .add_fonts(vec![Cow::Borrowed(lucide_icons::LUCIDE_FONT_BYTES)])
-        .expect("the icon font is valid");
+        .add_fonts(vec![
+            Cow::Borrowed(lucide_icons::LUCIDE_FONT_BYTES),
+            Cow::Borrowed(include_bytes!("../fonts/KirkMono-Regular.ttf")),
+            Cow::Borrowed(include_bytes!("../fonts/KirkMono-Italic.ttf")),
+            Cow::Borrowed(include_bytes!("../fonts/KirkMono-Medium.ttf")),
+            Cow::Borrowed(include_bytes!("../fonts/KirkMono-Bold.ttf")),
+        ])
+        .expect("the icon and code fonts are valid");
     cx.set_global(Theme::light());
     actions::bind_keys(cx);
 }

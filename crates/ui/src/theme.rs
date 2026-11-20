@@ -270,7 +270,7 @@ impl Theme {
             },
 
             font: ".SystemUIFont".into(),
-            mono_font: "Menlo".into(),
+            mono_font: "Kirk Mono".into(),
             radius: px(6.),
             radius_large: px(12.),
         }
@@ -386,7 +386,7 @@ impl Theme {
             },
 
             font: ".SystemUIFont".into(),
-            mono_font: "Menlo".into(),
+            mono_font: "Kirk Mono".into(),
             radius: px(6.),
             radius_large: px(12.),
         }
