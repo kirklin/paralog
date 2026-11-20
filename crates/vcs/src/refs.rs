@@ -148,6 +148,50 @@ impl Refs {
     }
 }
 
+/// Whether `name` can name a branch, as `git check-ref-format --branch` decides.
+pub fn is_valid_branch_name(name: &str) -> bool {
+    !name.is_empty()
+        && name != "HEAD"
+        && !name.starts_with('-')
+        && gix::validate::reference::name_partial(name.as_bytes().as_bstr()).is_ok()
+}
+
+/// The local branches `HEAD` moved to or from most recently, newest first, read from the
+/// log of `HEAD`; branches that no longer exist are left out.
+pub fn recent_branches(repo: &gix::Repository, limit: usize) -> Result<Vec<String>> {
+    let head = repo.head().context("HEAD can be read")?;
+    let mut platform = head.log_iter();
+    let Some(lines) = platform.rev().context("the log of HEAD can be read")? else {
+        return Ok(Vec::new());
+    };
+    let mut names: Vec<String> = Vec::new();
+    for line in lines {
+        let line = line.context("the log of HEAD can be read")?;
+        let message = line.message.to_str_lossy();
+        let Some((from, to)) = message
+            .strip_prefix("checkout: moving from ")
+            .and_then(|rest| rest.split_once(" to "))
+        else {
+            continue;
+        };
+        for name in [to, from] {
+            let exists = repo
+                .try_find_reference(format!("refs/heads/{name}").as_str())
+                .ok()
+                .flatten()
+                .is_some();
+            if exists && !names.iter().any(|known| known == name) {
+                names.push(name.to_owned());
+            }
+        }
+        if names.len() >= limit {
+            break;
+        }
+    }
+    names.truncate(limit);
+    Ok(names)
+}
+
 pub fn read(repo: &gix::Repository) -> Result<Refs> {
     let head = read_head(repo)?;
     let remotes = read_remotes(repo)?;

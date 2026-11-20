@@ -75,6 +75,34 @@ fn reads_branches_tags_remotes_and_head() {
 }
 
 #[test]
+fn recent_branches_come_from_the_log_of_head() {
+    let (repo, _) = sample();
+    repo.git(&["switch", "-q", "-c", "topic"]);
+    repo.git(&["switch", "-q", "feature"]);
+    repo.git(&["switch", "-q", "--detach", "HEAD~1"]);
+    repo.git(&["switch", "-q", "main"]);
+    repo.git(&["branch", "-D", "topic"]);
+    let opened = Repo::open(repo.path()).unwrap();
+    assert_eq!(
+        refs::recent_branches(&opened.gix(), 5).unwrap(),
+        ["main", "feature"]
+    );
+    assert_eq!(refs::recent_branches(&opened.gix(), 1).unwrap(), ["main"]);
+}
+
+#[test]
+fn branch_names_follow_the_rules_of_git() {
+    for name in ["feat/login", "fix-42", "release/2026.11", "用户/登录"] {
+        assert!(refs::is_valid_branch_name(name), "{name} is valid");
+    }
+    for name in [
+        "", "HEAD", "-x", "a..b", "a b", "a~1", "a^", "a:b", "end/", "a.lock", "a//b", "@{x",
+    ] {
+        assert!(!refs::is_valid_branch_name(name), "{name:?} is not valid");
+    }
+}
+
+#[test]
 fn reads_stashes_newest_first() {
     let (repo, _) = sample();
     repo.write("readme.md", "changed\n");
