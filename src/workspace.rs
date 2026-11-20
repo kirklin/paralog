@@ -17,7 +17,8 @@ use crate::branches::dialogs::{
 use crate::branches::popup::{BranchPopup, BranchPopupEvent, Stopped};
 use crate::branches::{BranchCommand, Mode, operations};
 use crate::changes::LeftTab;
-use crate::changes::panel::{CommitPanel, CommitPanelEvent};
+use crate::changes::changelist_dialogs::{ChangelistDialog, MoveToChangelistDialog};
+use crate::changes::panel::{ChangelistRequest, CommitPanel, CommitPanelEvent};
 use crate::changes::rollback::RollbackDialog;
 use crate::commands::Command;
 use crate::console::ConsoleView;
@@ -243,6 +244,9 @@ impl Workspace {
                         this.run_command(command.clone(), window, cx)
                     }
                     CommitPanelEvent::SelectTab(tab) => this.select_left_tab(*tab, window, cx),
+                    CommitPanelEvent::Changelist(request) => {
+                        this.ask_about_changelist(request.clone(), window, cx)
+                    }
                 },
             ),
             cx.subscribe_in(
@@ -609,6 +613,52 @@ impl Workspace {
         let root = self.project.read(cx).root().to_path_buf();
         let saved = SavedWindow::new(window.window_bounds());
         settings::update_project_soon(cx, &root, move |state| state.window = Some(saved));
+    }
+
+    /// Opens the dialog a request about the changelists needs.
+    pub fn ask_about_changelist(
+        &mut self,
+        request: ChangelistRequest,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let changes = self.project.read(cx).changes().clone();
+        match request {
+            ChangelistRequest::New { files } => {
+                let dialog = cx.new(|cx| ChangelistDialog::new(changes, None, files, window, cx));
+                self.open_modal(dialog, window, cx);
+            }
+            ChangelistRequest::Rename(id) => {
+                let dialog =
+                    cx.new(|cx| ChangelistDialog::new(changes, Some(id), Vec::new(), window, cx));
+                self.open_modal(dialog, window, cx);
+            }
+            ChangelistRequest::Move(files) => {
+                let dialog = cx.new(|cx| MoveToChangelistDialog::new(changes, files, window, cx));
+                self.open_modal(dialog, window, cx);
+            }
+            ChangelistRequest::Remove(id) => {
+                let lists = changes.read(cx).changelists();
+                let name = lists.get(id).expect("the list exists").name.clone();
+                let active = lists
+                    .get(lists.active())
+                    .expect("the active list exists")
+                    .name
+                    .clone();
+                let dialog = cx.new(|cx| {
+                    ConfirmDialog::new(
+                        fill(t().remove_changelist_title, &[("name", &name)]),
+                        fill(t().remove_changelist_detail, &[("active", &active)]),
+                        t().delete,
+                        move |_, cx| {
+                            changes.update(cx, |changes, cx| changes.remove_changelist(id, cx))
+                        },
+                        cx,
+                    )
+                });
+                self.open_modal(dialog, window, cx);
+            }
+        }
     }
 
     fn confirm_rollback(

@@ -16,6 +16,7 @@ use vcs::commit::CommitOptions;
 use vcs::status::{LocalChange, StatusKind};
 
 use super::commit::{self, CommitPlan, PlanError};
+use super::lists;
 use super::model::{FileKey, Inclusion, LocalChanges, LocalChangesEvent};
 use super::{LeftTab, TabHandler, left_tabs};
 use crate::commands::Command;
@@ -29,14 +30,50 @@ use crate::project::{Project, ProjectEvent};
 use crate::remote::RemoteCommand;
 use crate::settings::RECENT_MESSAGES;
 
-actions!(commit_panel, [CommitChanges, ShowDiff, RollbackChanges]);
+actions!(
+    commit_panel,
+    [CommitChanges, ShowDiff, RollbackChanges, MoveToChangelist]
+);
 
 pub fn bind_keys(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("cmd-enter", CommitChanges, Some("CommitPanel")),
         KeyBinding::new("cmd-d", ShowDiff, Some("CommitPanel")),
         KeyBinding::new("alt-cmd-z", RollbackChanges, Some("CommitPanel")),
+        KeyBinding::new("f6", MoveToChangelist, Some("CommitPanel")),
     ]);
+}
+
+/// The folders of the repositories of `project` from its folder, by repository; empty for a
+/// repository at the project's folder or around it, as when a folder inside a repository is
+/// opened.
+pub fn repo_folders(project: &Project) -> Vec<String> {
+    project
+        .repos()
+        .iter()
+        .map(|state| {
+            state
+                .repo
+                .root()
+                .strip_prefix(project.root())
+                .map(|relative| relative.to_string_lossy().replace('\\', "/"))
+                .unwrap_or_default()
+        })
+        .collect()
+}
+
+/// What the user asked of the changelists that needs a dialog.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ChangelistRequest {
+    /// Asks for the name of a new list, then moves `files` into it.
+    New {
+        files: Vec<FileKey>,
+    },
+    Rename(u32),
+    /// Asks before deleting the list.
+    Remove(u32),
+    /// Asks which list to move the files to.
+    Move(Vec<FileKey>),
 }
 
 const ROW_HEIGHT: Pixels = px(24.);
@@ -45,7 +82,8 @@ const INDENT: Pixels = px(14.);
 /// The parts of the list of changes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Group {
-    Changes,
+    /// The tracked changes of a changelist, by its id.
+    Changes(u32),
     Unversioned,
     Ignored,
 }
@@ -110,6 +148,7 @@ pub enum CommitPanelEvent {
     Command(Command),
     /// The user picked a tab of the left column.
     SelectTab(LeftTab),
+    Changelist(ChangelistRequest),
 }
 
 /// A commit that is running and what to do once it is made.
@@ -177,6 +216,10 @@ impl CommitPanel {
         });
         let author =
             cx.new(|cx| TextInput::new(window, cx).with_placeholder(t().author_placeholder));
+        let folders = repo_folders(project.read(cx));
+        if let Some(kept) = lists::from_saved(&saved.changelists, &folders) {
+            changes.update(cx, |changes, cx| changes.restore_changelists(kept, cx));
+        }
         let subscriptions = vec![
             cx.subscribe(
                 &changes,
@@ -185,6 +228,10 @@ impl CommitPanel {
                     LocalChangesEvent::InclusionChanged => {
                         this.error = None;
                         cx.notify()
+                    }
+                    LocalChangesEvent::ChangelistsChanged => {
+                        this.keep_changelists(cx);
+                        this.rebuild(cx);
                     }
                 },
             ),
@@ -285,14 +332,24 @@ impl CommitPanel {
         crate::settings::update_project_soon(cx, &root, move |state| state.draft = text);
     }
 
+    /// Keeps the changelists for the next time the project opens, once they rest.
+    fn keep_changelists(&mut self, cx: &mut Context<Self>) {
+        let project = self.project.read(cx);
+        let root = project.root().to_path_buf();
+        let saved = lists::to_saved(self.changes.read(cx).changelists(), &repo_folders(project));
+        crate::settings::update_project_soon(cx, &root, move |state| state.changelists = saved);
+    }
+
     fn rebuild(&mut self, cx: &mut Context<Self>) {
         let changes = self.changes.read(cx);
+        let lists = changes.changelists();
         let mut entries = Vec::new();
         for (repo, status) in changes.statuses().iter().enumerate() {
             for change in &status.changes {
+                let key = FileKey::new(repo, change.path.clone());
                 entries.push(Entry {
-                    group: Group::Changes,
-                    key: FileKey::new(repo, change.path.clone()),
+                    group: Group::Changes(lists.list_of(&key)),
+                    key,
                     change: Some(change.clone()),
                 });
             }
@@ -338,25 +395,37 @@ impl CommitPanel {
             })
             .collect();
         let by_repository = self.by_repository && repos.len() > 1;
+        let changelists = self.changes.read(cx).changelists().clone();
+        // With more than one changelist, each shows, empty or not, for files to move into.
+        let sorting = changelists.lists().len() > 1;
+        let groups = changelists
+            .lists()
+            .iter()
+            .map(|list| {
+                (
+                    Group::Changes(list.id),
+                    SharedString::from(list.name.clone()),
+                )
+            })
+            .chain([
+                (Group::Unversioned, t().unversioned_group.into()),
+                (Group::Ignored, t().ignored_group.into()),
+            ]);
         let mut rows = Vec::new();
-        for group in [Group::Changes, Group::Unversioned, Group::Ignored] {
+        for (group, label) in groups {
             let members: Vec<usize> = (0..self.entries.len())
                 .filter(|index| self.entries[*index].group == group)
                 .collect();
-            if members.is_empty() {
+            let kept = sorting && matches!(group, Group::Changes(_));
+            if members.is_empty() && !kept {
                 continue;
             }
             let id = RowId::Group(group);
-            let label = match group {
-                Group::Changes => t().changes_group,
-                Group::Unversioned => t().unversioned_group,
-                Group::Ignored => t().ignored_group,
-            };
             rows.push(Row {
                 id: id.clone(),
                 kind: RowKind::Group,
                 depth: 0,
-                label: label.into(),
+                label,
                 hint: None,
                 entries: members.clone(),
             });
@@ -506,7 +575,7 @@ impl CommitPanel {
         for index in &row.entries {
             let entry = &self.entries[*index];
             match entry.group {
-                Group::Changes => {
+                Group::Changes(_) => {
                     total += 1;
                     match changes.inclusion(&entry.key) {
                         Inclusion::Whole => included += 1,
@@ -796,6 +865,24 @@ impl CommitPanel {
         }
     }
 
+    /// The tracked changes among `entries`, which changelists hold.
+    fn movable(&self, entries: &[usize]) -> Vec<FileKey> {
+        entries
+            .iter()
+            .map(|index| &self.entries[*index])
+            .filter(|entry| matches!(entry.group, Group::Changes(_)))
+            .map(|entry| entry.key.clone())
+            .collect()
+    }
+
+    /// Asks which changelist the chosen changes go to.
+    fn move_selected(&mut self, cx: &mut Context<Self>) {
+        let files = self.movable(&self.selected_entries());
+        if !files.is_empty() {
+            cx.emit(CommitPanelEvent::Changelist(ChangelistRequest::Move(files)));
+        }
+    }
+
     fn untracked(&self, entries: &[usize]) -> Vec<(usize, String)> {
         entries
             .iter()
@@ -975,9 +1062,16 @@ impl CommitPanel {
             self.select(row, false, false, cx);
         }
         let entries = self.selected_entries();
-        if entries.is_empty() {
+        let list = match self.rows.get(row).map(|row| &row.id) {
+            Some(RowId::Group(Group::Changes(id))) => Some(*id),
+            _ => None,
+        };
+        if entries.is_empty() && list.is_none() {
             return;
         }
+        let movable = self.movable(&entries);
+        let active_list = self.changes.read(cx).changelists().active();
+        let changes = self.changes.clone();
         let tracked = entries
             .iter()
             .any(|index| self.entries[*index].change.is_some());
@@ -999,11 +1093,55 @@ impl CommitPanel {
         // A tracked file alone has a past to show.
         let past = (entries.len() == 1)
             .then(|| &self.entries[entries[0]])
-            .filter(|entry| entry.group == Group::Changes)
+            .filter(|entry| matches!(entry.group, Group::Changes(_)))
             .map(|entry| (entry.key.repo, entry.key.path.clone()));
         let panel = cx.entity().downgrade();
         let project = self.project.clone();
         let menu = Menu::build(window, cx, |mut menu| {
+            if let Some(id) = list {
+                let active = id == active_list;
+                let request = |request: ChangelistRequest| {
+                    let panel = panel.clone();
+                    move |_: &mut Window, cx: &mut App| {
+                        let request = request.clone();
+                        panel
+                            .update(cx, |_, cx| cx.emit(CommitPanelEvent::Changelist(request)))
+                            .ok();
+                    }
+                };
+                menu = menu
+                    .entry_with(
+                        t().new_changelist_action,
+                        Some(IconName::Plus),
+                        None,
+                        false,
+                        request(ChangelistRequest::New { files: Vec::new() }),
+                    )
+                    .entry_with(
+                        t().rename_changelist_action,
+                        Some(IconName::Pencil),
+                        None,
+                        false,
+                        request(ChangelistRequest::Rename(id)),
+                    )
+                    .entry_with(
+                        t().set_active_changelist,
+                        Some(IconName::Check),
+                        None,
+                        active,
+                        move |_, cx| {
+                            changes.update(cx, |changes, cx| changes.set_active_changelist(id, cx))
+                        },
+                    )
+                    .entry_with(
+                        t().remove_changelist_action,
+                        Some(IconName::Trash2),
+                        None,
+                        active,
+                        request(ChangelistRequest::Remove(id)),
+                    )
+                    .separator();
+            }
             if comparable {
                 let panel = panel.clone();
                 menu = menu.entry_with(
@@ -1027,6 +1165,22 @@ impl CommitPanel {
                     move |_, cx| {
                         panel
                             .update(cx, |this, cx| this.rollback(&entries, cx))
+                            .ok();
+                    },
+                );
+            }
+            if !movable.is_empty() {
+                let panel = panel.clone();
+                let files = movable.clone();
+                menu = menu.entry_with(
+                    t().move_to_changelist_action,
+                    Some(IconName::FolderInput),
+                    Some("F6"),
+                    false,
+                    move |_, cx| {
+                        let request = ChangelistRequest::Move(files.clone());
+                        panel
+                            .update(cx, |_, cx| cx.emit(CommitPanelEvent::Changelist(request)))
                             .ok();
                     },
                 );
@@ -1278,7 +1432,7 @@ impl CommitPanel {
         let state = self.check_state(row, changes);
         let merging = row.entries.iter().any(|entry| {
             let entry = &self.entries[*entry];
-            entry.group == Group::Changes && changes.is_merging(entry.key.repo)
+            matches!(entry.group, Group::Changes(_)) && changes.is_merging(entry.key.repo)
         });
         let expandable = row.kind != RowKind::File;
         let expanded = expandable && !self.collapsed.contains(&row.id);
@@ -1290,11 +1444,21 @@ impl CommitPanel {
         match row.kind {
             RowKind::Group => {
                 icon = match row.id {
-                    RowId::Group(Group::Changes) => IconName::FilePen,
+                    RowId::Group(Group::Changes(_)) => IconName::FilePen,
                     RowId::Group(Group::Unversioned) => IconName::FileQuestionMark,
                     _ => IconName::EyeOff,
                 };
-                detail = Some(fill(t().files_changed, &[("count", &row.entries.len())]).into());
+                let files = fill(t().files_changed, &[("count", &row.entries.len())]);
+                let lists = changes.changelists();
+                let active = matches!(
+                    row.id,
+                    RowId::Group(Group::Changes(id)) if id == lists.active() && lists.lists().len() > 1
+                );
+                detail = Some(if active {
+                    format!("{} · {files}", t().active_changelist).into()
+                } else {
+                    files.into()
+                });
             }
             RowKind::Repo => {
                 icon = IconName::GitBranch;
@@ -1771,6 +1935,7 @@ impl Render for CommitPanel {
                 let entries = this.selected_entries();
                 this.rollback(&entries, cx)
             }))
+            .on_action(cx.listener(|this, _: &MoveToChangelist, _, cx| this.move_selected(cx)))
             .size_full()
             .flex()
             .flex_col()

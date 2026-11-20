@@ -7,6 +7,7 @@ use vcs::partial::HunkKey;
 use vcs::refs::Operation;
 use vcs::status::{LocalChange, Status};
 
+use super::lists::Changelists;
 use crate::project::RepoState;
 
 /// A file in one of the project's repositories.
@@ -40,6 +41,8 @@ pub enum LocalChangesEvent {
     StatusChanged,
     /// What goes into the next commit changed.
     InclusionChanged,
+    /// The changelists, or which list a file is in, changed.
+    ChangelistsChanged,
 }
 
 /// The changes in the working trees of the project and which of them the next commit takes.
@@ -54,6 +57,9 @@ pub struct LocalChanges {
     excluded: FxHashSet<FileKey>,
     added: FxHashSet<FileKey>,
     left_out: FxHashMap<FileKey, Vec<HunkKey>>,
+    lists: Changelists,
+    /// The tracked changes as last read, to tell which are new.
+    seen: FxHashSet<FileKey>,
     cancel: Arc<AtomicBool>,
     refreshing: bool,
     _refresh: Option<Task<()>>,
@@ -78,6 +84,8 @@ impl LocalChanges {
             excluded: FxHashSet::default(),
             added: FxHashSet::default(),
             left_out: FxHashMap::default(),
+            lists: Changelists::new(crate::i18n::t().changes_group),
+            seen: FxHashSet::default(),
             cancel: Arc::new(AtomicBool::new(false)),
             refreshing: false,
             _refresh: None,
@@ -164,6 +172,7 @@ impl LocalChanges {
                         this.statuses = statuses;
                         this.merging = merging;
                         this.prune();
+                        this.sort_into_lists(cx);
                     }
                     Err(error) => this.error = Some(format!("{error:#}")),
                 }
@@ -293,6 +302,109 @@ impl LocalChanges {
         }
         cx.emit(LocalChangesEvent::InclusionChanged);
         cx.notify();
+    }
+
+    pub fn changelists(&self) -> &Changelists {
+        &self.lists
+    }
+
+    /// The tracked changes as last read.
+    fn tracked(&self) -> FxHashSet<FileKey> {
+        self.statuses
+            .iter()
+            .enumerate()
+            .flat_map(|(repo, status)| {
+                status
+                    .changes
+                    .iter()
+                    .map(move |change| FileKey::new(repo, change.path.clone()))
+            })
+            .collect()
+    }
+
+    /// Puts new changes into the active list and forgets the files without changes; a new
+    /// change a kept list holds, other than the active one, stays out of the next commit.
+    fn sort_into_lists(&mut self, cx: &mut Context<Self>) {
+        let tracked = self.tracked();
+        let active = self.lists.active();
+        for key in tracked.difference(&self.seen) {
+            if self.lists.list_of(key) != active {
+                self.excluded.insert(key.clone());
+            }
+        }
+        if self.lists.sync(&tracked) {
+            cx.emit(LocalChangesEvent::ChangelistsChanged);
+        }
+        self.seen = tracked;
+    }
+
+    /// Takes the changelists as they were kept; the files they hold outside the active list
+    /// stay out of the next commit. Before the working trees are read, the lists wait for
+    /// them as they are.
+    pub fn restore_changelists(&mut self, lists: Changelists, cx: &mut Context<Self>) {
+        self.lists = lists;
+        if self.loaded {
+            let active = self.lists.active();
+            let elsewhere: Vec<FileKey> = self
+                .seen
+                .iter()
+                .filter(|key| self.lists.list_of(key) != active)
+                .cloned()
+                .collect();
+            self.excluded.extend(elsewhere);
+            let seen = self.seen.clone();
+            self.lists.sync(&seen);
+        }
+        cx.emit(LocalChangesEvent::ChangelistsChanged);
+        cx.emit(LocalChangesEvent::InclusionChanged);
+        cx.notify();
+    }
+
+    /// Adds a changelist named `name`, making it the active one when `active`; gives its id.
+    pub fn create_changelist(&mut self, name: &str, active: bool, cx: &mut Context<Self>) -> u32 {
+        let id = self.lists.create(name);
+        if active {
+            self.set_active_changelist(id, cx);
+        }
+        cx.emit(LocalChangesEvent::ChangelistsChanged);
+        cx.notify();
+        id
+    }
+
+    pub fn rename_changelist(&mut self, id: u32, name: &str, cx: &mut Context<Self>) {
+        self.lists.rename(id, name);
+        cx.emit(LocalChangesEvent::ChangelistsChanged);
+        cx.notify();
+    }
+
+    /// Deletes changelist `id`; its files join the active list and the next commit.
+    pub fn remove_changelist(&mut self, id: u32, cx: &mut Context<Self>) {
+        let moved = self.lists.remove(id);
+        cx.emit(LocalChangesEvent::ChangelistsChanged);
+        self.set_included(&moved, true, cx);
+    }
+
+    /// Makes changelist `id` the one new changes join and the next commit takes, in place of
+    /// the files of the other lists.
+    pub fn set_active_changelist(&mut self, id: u32, cx: &mut Context<Self>) {
+        self.lists.set_active(id);
+        let (inside, outside): (Vec<FileKey>, Vec<FileKey>) = self
+            .seen
+            .iter()
+            .cloned()
+            .partition(|key| self.lists.list_of(key) == id);
+        cx.emit(LocalChangesEvent::ChangelistsChanged);
+        self.set_included(&outside, false, cx);
+        self.set_included(&inside, true, cx);
+    }
+
+    /// Moves files `keys` into changelist `id`; they go into the next commit when it is the
+    /// active list and stay out of it otherwise.
+    pub fn move_to_changelist(&mut self, keys: &[FileKey], id: u32, cx: &mut Context<Self>) {
+        self.lists.assign(keys, id);
+        cx.emit(LocalChangesEvent::ChangelistsChanged);
+        let active = self.lists.active();
+        self.set_included(keys, id == active, cx);
     }
 
     /// Every file the next commit takes something of, tracked ones first.

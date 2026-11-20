@@ -952,6 +952,48 @@ fn main() {
         }
     }
 
+    if wanted("changelists") {
+        let edited = Fixture::project();
+        edited.edit_working_tree();
+        for variant in &VARIANTS[..2] {
+            let window = harness.open(edited.path(), variant);
+            harness.settle(Duration::from_secs(20), |cx| {
+                window.read(cx).is_ok_and(|workspace| {
+                    workspace.project().read(cx).changes().read(cx).is_loaded()
+                })
+            });
+            harness
+                .cx
+                .update(|cx| {
+                    window.update(cx, |workspace, window, cx| {
+                        let changes = workspace.project().read(cx).changes().clone();
+                        changes.update(cx, |changes, cx| {
+                            let login = changes.create_changelist("登录改版", false, cx);
+                            changes.move_to_changelist(
+                                &[paralog::changes::model::FileKey::new(
+                                    0,
+                                    support::GO_SERVICE_PATH,
+                                )],
+                                login,
+                                cx,
+                            );
+                        });
+                        let files = vec![paralog::changes::model::FileKey::new(0, "README.md")];
+                        workspace.ask_about_changelist(
+                            paralog::changes::panel::ChangelistRequest::Move(files),
+                            window,
+                            cx,
+                        );
+                    })
+                })
+                .expect("the window is open");
+            harness.cx.run_until_parked();
+            harness.capture(window, "scratch");
+            harness.capture(window, &format!("changelists-{}", variant.suffix));
+            harness.close(window);
+        }
+    }
+
     if wanted("revision") {
         for variant in &VARIANTS[..2] {
             let window = harness.open(fixture.path(), variant);

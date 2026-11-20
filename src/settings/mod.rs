@@ -141,6 +141,28 @@ pub struct ProjectState {
     pub draft: String,
     /// How updating the project brings in remote commits; asked each time when unset.
     pub update: Option<UpdateMethod>,
+    /// The changelists in their order; one list of every change when there are none.
+    pub changelists: Vec<SavedChangelist>,
+}
+
+/// A changelist as kept between runs.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedChangelist {
+    pub id: u32,
+    pub name: String,
+    /// Whether new changes join this list.
+    pub active: bool,
+    pub files: Vec<SavedFile>,
+}
+
+/// A changed file of a changelist.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedFile {
+    /// The folder of the file's repository from the project's folder, empty for the
+    /// project's own repository.
+    pub repo: String,
+    /// The file's path in its repository.
+    pub path: String,
 }
 
 /// A branch or tag marked as a favorite.
