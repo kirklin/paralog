@@ -100,6 +100,7 @@ impl CompareView {
                 index: *index,
             }),
             DetailsEvent::Command(command) => cx.emit(CompareEvent::Command(command.clone())),
+            DetailsEvent::FileChosen => {}
         });
         let mut rows = Vec::new();
         for (index, (_, nodes)) in sections.iter().enumerate() {

@@ -1498,7 +1498,8 @@ impl Workspace {
         }
         let project = self.project.clone();
         let name = file_name(&path);
-        let view = cx.new(|cx| FileHistoryView::new(project, repo, path, cx));
+        let log = self.log.downgrade();
+        let view = cx.new(|cx| FileHistoryView::new(project, log, repo, path, cx));
         let subscription = cx.subscribe_in(
             &view,
             window,

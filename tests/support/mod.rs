@@ -298,6 +298,111 @@ impl Fixture {
     }
 }
 
+/// A GnuPG keyring of its own with one signing key for `signer@example.com`, made by the
+/// real `gpg`.
+pub struct Keyring {
+    home: TempDir,
+}
+
+impl Keyring {
+    pub fn new() -> Self {
+        // The agent's socket goes in this folder, whose path must stay short.
+        let home = tempfile::Builder::new()
+            .prefix("gpg")
+            .tempdir_in("/tmp")
+            .expect("a folder for the keyring can be made");
+        let keyring = Self { home };
+        keyring.gpg(&[
+            "--batch",
+            "--pinentry-mode",
+            "loopback",
+            "--passphrase",
+            "",
+            "--quick-gen-key",
+            "Signer <signer@example.com>",
+            "ed25519",
+            "sign",
+            "never",
+        ]);
+        keyring
+    }
+
+    pub fn path(&self) -> &Path {
+        self.home.path()
+    }
+
+    pub fn gpg(&self, args: &[&str]) -> String {
+        let output = Command::new("gpg")
+            .arg("--homedir")
+            .arg(self.path())
+            .args(args)
+            .output()
+            .expect("gpg can be started");
+        assert!(
+            output.status.success(),
+            "gpg {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap()
+    }
+
+    /// Lets the commands the app runs find this keyring.
+    pub fn use_for_app(&self) {
+        vcs::command::set_environment(vec![("GNUPGHOME".into(), self.path().into())]);
+    }
+}
+
+impl Drop for Keyring {
+    fn drop(&mut self) {
+        Command::new("gpgconf")
+            .arg("--homedir")
+            .arg(self.path())
+            .args(["--kill", "gpg-agent"])
+            .output()
+            .ok();
+    }
+}
+
+impl Fixture {
+    /// Commits everything in the working tree, signed with the key of `keyring`.
+    pub fn signed_commit(&self, keyring: &Keyring, message: &str) -> String {
+        self.advance(600);
+        self.git(&["add", "-A"]);
+        let (name, email) = AUTHORS[self.author.get()];
+        let date = format!("{} +0800", self.clock.get());
+        let output = Command::new("git")
+            .args([
+                "-c",
+                "user.signingkey=signer@example.com",
+                "-c",
+                "gpg.program=gpg",
+                "commit",
+                "-q",
+                "-S",
+                "-m",
+                message,
+            ])
+            .current_dir(self.dir.path())
+            .env("GIT_AUTHOR_NAME", name)
+            .env("GIT_AUTHOR_EMAIL", email)
+            .env("GIT_COMMITTER_NAME", name)
+            .env("GIT_COMMITTER_EMAIL", email)
+            .env("GIT_AUTHOR_DATE", &date)
+            .env("GIT_COMMITTER_DATE", &date)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("HOME", self.dir.path())
+            .env("GNUPGHOME", keyring.path())
+            .output()
+            .expect("git can be started");
+        assert!(
+            output.status.success(),
+            "the signed commit failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        self.git(&["rev-parse", "HEAD"])
+    }
+}
+
 /// A bare repository standing in for a server.
 pub struct Origin {
     pub dir: TempDir,

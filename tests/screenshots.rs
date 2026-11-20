@@ -780,6 +780,18 @@ fn main() {
             });
             harness.capture(window, "scratch");
             harness.capture(window, &format!("settings-git-{}", variant.suffix));
+            harness
+                .cx
+                .update(|cx| {
+                    window.update(cx, |workspace, _, cx| {
+                        let dialog = workspace.modal_view::<SettingsDialog>().unwrap();
+                        dialog.update(cx, |dialog, cx| dialog.select(Category::Log, cx));
+                    })
+                })
+                .expect("the window is open");
+            harness.cx.run_until_parked();
+            harness.capture(window, "scratch");
+            harness.capture(window, &format!("settings-log-{}", variant.suffix));
             harness.close(window);
         }
     }

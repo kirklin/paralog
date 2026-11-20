@@ -147,7 +147,8 @@ fn details_show_the_files_message_and_branches_of_the_selection(cx: &mut TestApp
         assert_eq!(files, ["src/wechat.rs"]);
     });
 
-    // A merge shows what it brought in compared with its first parent.
+    // A merge that took both sides as they were changed nothing of its own; the link lists
+    // its changes against each parent.
     let merge = workspace.read_with(cx, |workspace, cx| {
         let snapshot = workspace.log().read(cx).snapshot().unwrap().clone();
         (0..snapshot.len())
@@ -157,12 +158,8 @@ fn details_show_the_files_message_and_branches_of_the_selection(cx: &mut TestApp
     click_row(merge, Modifiers::none(), cx);
     settle(cx);
     details.read_with(cx, |details, _| {
-        let files: Vec<&str> = details
-            .files()
-            .iter()
-            .map(|file| file.path.as_str())
-            .collect();
-        assert_eq!(files, ["src/login.rs"]);
+        assert!(details.files().is_empty());
+        assert!(details.shows_no_merge_changes());
         let info = details.info().unwrap();
         let branches: Vec<&str> = info
             .branches
@@ -171,6 +168,27 @@ fn details_show_the_files_message_and_branches_of_the_selection(cx: &mut TestApp
             .collect();
         assert_eq!(branches, ["main", "feat/wechat", "origin/main"]);
     });
+    support::click("show-changes-to-parents", cx);
+    settle(cx);
+    details.read_with(cx, |details, _| {
+        let sections = details.sections();
+        assert_eq!(sections.len(), 3, "{sections:?}");
+        assert!(sections[1].heading.as_ref().unwrap().starts_with("与 "));
+        let files: Vec<&str> = details.files()[sections[1].files.clone()]
+            .iter()
+            .map(|file| file.path.as_str())
+            .collect();
+        assert_eq!(
+            files,
+            ["src/login.rs"],
+            "what the merge brought to the first parent"
+        );
+        assert!(!details.files()[sections[2].files.clone()].is_empty());
+    });
+    workspace.update(cx, |_, cx| {
+        paralog::settings::update(cx, |settings| settings.log.changes_from_parents = false)
+    });
+    settle(cx);
 
     // Several commits show every file any of them changed.
     click_row(merge + 1, Modifiers::shift(), cx);

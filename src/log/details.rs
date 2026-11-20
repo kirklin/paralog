@@ -1,3 +1,4 @@
+use std::ops::Range;
 use std::sync::Arc;
 
 use chrono::Local;
@@ -12,6 +13,7 @@ use ui::{ActiveTheme, Button, Icon, IconName, Menu, Pill, Popup, Theme};
 use vcs::ObjectId;
 use vcs::changes::{self, ChangeKind, FileChange};
 use vcs::history::{self, CommitDetails};
+use vcs::signature::Signature;
 
 use super::model::{LogData, RefKind, RefLabel};
 use super::view::CommitKey;
@@ -37,6 +39,43 @@ pub struct CommitInfo {
     pub details: CommitDetails,
     pub labels: Vec<RefLabel>,
     pub branches: Vec<RefLabel>,
+    /// How the commit is signed, read while the log shows signatures.
+    pub signature: Option<Signature>,
+}
+
+/// A part of the list of changed files: the changes of the chosen commits, or those of a
+/// merge commit against one of its parents.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Section {
+    /// Names the parent the changes are against.
+    pub heading: Option<SharedString>,
+    pub files: Range<usize>,
+}
+
+/// A row of the list of changed files.
+#[derive(Clone, Debug)]
+enum FileRow {
+    Heading(SharedString),
+    /// Says a merge commit changed nothing that its parents didn't, with a link that lists
+    /// its changes against each parent.
+    NoMergeChanges {
+        with_link: bool,
+    },
+    /// A folder or a file of section `section`.
+    Path {
+        section: usize,
+        row: PathRow,
+    },
+}
+
+/// What reading the chosen commits found.
+struct Loaded {
+    state: State,
+    files: Vec<FileChange>,
+    origins: Vec<FileOrigin>,
+    sections: Vec<Section>,
+    /// A merge commit whose own changes are none.
+    no_merge_changes: bool,
 }
 
 enum State {
@@ -56,6 +95,8 @@ pub enum DetailsEvent {
     },
     /// The user picked a command for a file of the commit.
     Command(Command),
+    /// Another file of the list was chosen, or the list was read again.
+    FileChosen,
 }
 
 /// The commit a listed file changed in.
@@ -72,8 +113,15 @@ pub struct DetailsPanel {
     state: State,
     files: Vec<FileChange>,
     file_origins: Vec<FileOrigin>,
-    rows: Vec<PathRow>,
-    collapsed: FxHashSet<String>,
+    sections: Vec<Section>,
+    no_merge_changes: bool,
+    rows: Vec<FileRow>,
+    /// The folders folded, by section and path.
+    collapsed: FxHashSet<(usize, String)>,
+    /// The commits shown, to read again when the settings change how.
+    shown: Option<(Vec<CommitKey>, Arc<LogData>)>,
+    /// The settings the commits were read with.
+    read_with: (bool, bool),
     selected_row: Option<usize>,
     files_scroll: UniformListScrollHandle,
     message_scroll: ScrollHandle,
@@ -85,6 +133,7 @@ pub struct DetailsPanel {
     popup: Option<Popup>,
     focus_handle: FocusHandle,
     loading: Option<Task<()>>,
+    _settings: gpui::Subscription,
 }
 
 impl EventEmitter<DetailsEvent> for DetailsPanel {}
@@ -97,13 +146,24 @@ impl Focusable for DetailsPanel {
 
 impl DetailsPanel {
     pub fn new(project: Entity<Project>, cx: &mut Context<Self>) -> Self {
+        let settings = cx.observe_global::<crate::settings::SettingsStore>(|this, cx| {
+            if this.read_with != reading_settings(cx)
+                && let Some((keys, data)) = this.shown.clone()
+            {
+                this.show(keys, data, cx);
+            }
+        });
         Self {
             project,
             state: State::Empty,
             files: Vec::new(),
             file_origins: Vec::new(),
+            sections: Vec::new(),
+            no_merge_changes: false,
             rows: Vec::new(),
             collapsed: FxHashSet::default(),
+            shown: None,
+            read_with: reading_settings(cx),
             selected_row: None,
             files_scroll: UniformListScrollHandle::new(),
             message_scroll: ScrollHandle::new(),
@@ -113,7 +173,29 @@ impl DetailsPanel {
             popup: None,
             focus_handle: cx.focus_handle(),
             loading: None,
+            _settings: settings,
         }
+    }
+
+    /// The file of tree row `row`, when it shows one.
+    fn file_at(&self, row: usize) -> Option<usize> {
+        match self.rows.get(row)? {
+            FileRow::Path {
+                row: PathRow::File { index, .. },
+                ..
+            } => Some(*index),
+            _ => None,
+        }
+    }
+
+    /// The parts the list of files is in.
+    pub fn sections(&self) -> &[Section] {
+        &self.sections
+    }
+
+    /// Whether the list says a merge commit changed nothing of its own.
+    pub fn shows_no_merge_changes(&self) -> bool {
+        self.no_merge_changes
     }
 
     pub fn context_menu(&self) -> Option<Entity<Menu>> {
@@ -130,10 +212,9 @@ impl DetailsPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(PathRow::File { index: file, .. }) = self.rows.get(row) else {
+        let Some(file) = self.file_at(row) else {
             return;
         };
-        let file = *file;
         self.selected_row = Some(row);
         let change = self.files[file].clone();
         let origin = self.file_origins[file];
@@ -262,15 +343,21 @@ impl DetailsPanel {
 
     /// Shows the commits in `keys`, reading their details off the main thread.
     pub fn show(&mut self, keys: Vec<CommitKey>, data: Arc<LogData>, cx: &mut Context<Self>) {
+        self.read_with = reading_settings(cx);
         if keys.is_empty() {
             self.state = State::Empty;
             self.files.clear();
             self.file_origins.clear();
+            self.sections.clear();
+            self.no_merge_changes = false;
+            self.shown = None;
             self.rebuild_rows();
             self.loading = None;
+            cx.emit(DetailsEvent::FileChosen);
             cx.notify();
             return;
         }
+        self.shown = Some((keys.clone(), data.clone()));
         self.state = State::Loading;
         let repos: Vec<Arc<vcs::Repo>> = self
             .project
@@ -279,24 +366,31 @@ impl DetailsPanel {
             .iter()
             .map(|state| state.repo.clone())
             .collect();
-        let load = cx.background_spawn(async move { load(&keys, &repos, &data) });
+        let (by_parent, signature) = self.read_with;
+        let load =
+            cx.background_spawn(async move { load(&keys, &repos, &data, by_parent, signature) });
         self.loading = Some(cx.spawn(async move |this, cx| {
             let result = load.await;
             this.update(cx, |this, cx| {
                 match result {
-                    Ok((state, files, file_origins)) => {
-                        this.state = state;
-                        this.files = files;
-                        this.file_origins = file_origins;
+                    Ok(loaded) => {
+                        this.state = loaded.state;
+                        this.files = loaded.files;
+                        this.file_origins = loaded.origins;
+                        this.sections = loaded.sections;
+                        this.no_merge_changes = loaded.no_merge_changes;
                     }
                     Err(error) => {
                         this.state = State::Failed(format!("{error:#}"));
                         this.files.clear();
                         this.file_origins.clear();
+                        this.sections.clear();
+                        this.no_merge_changes = false;
                     }
                 }
                 this.selected_row = None;
                 this.rebuild_rows();
+                cx.emit(DetailsEvent::FileChosen);
                 cx.notify();
             })
             .ok();
@@ -305,15 +399,64 @@ impl DetailsPanel {
     }
 
     fn rebuild_rows(&mut self) {
-        self.rows = path_tree::build(
-            self.files.iter().map(|file| file.path.as_str()),
-            &self.collapsed,
-        );
+        let mut rows = Vec::new();
+        if self.no_merge_changes {
+            rows.push(FileRow::NoMergeChanges {
+                with_link: self.sections.len() <= 1,
+            });
+        }
+        for (section_index, section) in self.sections.iter().enumerate() {
+            if let Some(heading) = &section.heading {
+                rows.push(FileRow::Heading(heading.clone()));
+            }
+            let collapsed: FxHashSet<String> = self
+                .collapsed
+                .iter()
+                .filter(|(section, _)| *section == section_index)
+                .map(|(_, path)| path.clone())
+                .collect();
+            let files = &self.files[section.files.clone()];
+            for row in path_tree::build(files.iter().map(|file| file.path.as_str()), &collapsed) {
+                let row = match row {
+                    PathRow::File {
+                        index,
+                        label,
+                        depth,
+                    } => PathRow::File {
+                        index: section.files.start + index,
+                        label,
+                        depth,
+                    },
+                    PathRow::Folder {
+                        path,
+                        label,
+                        depth,
+                        expanded,
+                        files,
+                    } => PathRow::Folder {
+                        path,
+                        label,
+                        depth,
+                        expanded,
+                        files: files
+                            .into_iter()
+                            .map(|file| section.files.start + file)
+                            .collect(),
+                    },
+                };
+                rows.push(FileRow::Path {
+                    section: section_index,
+                    row,
+                });
+            }
+        }
+        self.rows = rows;
     }
 
-    fn toggle_folder(&mut self, path: &str, cx: &mut Context<Self>) {
-        if !self.collapsed.remove(path) {
-            self.collapsed.insert(path.to_owned());
+    fn toggle_folder(&mut self, section: usize, path: &str, cx: &mut Context<Self>) {
+        let key = (section, path.to_owned());
+        if !self.collapsed.remove(&key) {
+            self.collapsed.insert(key);
         }
         self.rebuild_rows();
         cx.notify();
@@ -348,19 +491,27 @@ impl DetailsPanel {
 
     /// Asks to compare the file in tree row `index`.
     pub fn open_row(&mut self, index: usize, cx: &mut Context<Self>) {
-        if let Some(PathRow::File { index: file, .. }) = self.rows.get(index) {
+        if let Some(file) = self.file_at(index) {
             cx.emit(DetailsEvent::OpenDiff {
                 requests: self.diff_requests(),
-                index: *file,
+                index: file,
             });
         }
     }
 
     /// The tree row showing file `file`.
     pub fn row_of_file(&self, file: usize) -> Option<usize> {
-        self.rows
-            .iter()
-            .position(|row| matches!(row, PathRow::File { index, .. } if *index == file))
+        (0..self.rows.len()).find(|row| self.file_at(*row) == Some(file))
+    }
+
+    /// The file on the chosen row, which the difference preview shows.
+    pub fn selected_file(&self) -> Option<usize> {
+        self.selected_row.and_then(|row| self.file_at(row))
+    }
+
+    /// Lists the changes of the merge commit against each of its parents.
+    fn show_changes_to_parents(&mut self, cx: &mut Context<Self>) {
+        crate::settings::update(cx, |settings| settings.log.changes_from_parents = true);
     }
 
     fn move_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
@@ -374,10 +525,60 @@ impl DetailsPanel {
         self.selected_row = Some(next);
         self.files_scroll
             .scroll_to_item(next, gpui::ScrollStrategy::Nearest);
+        cx.emit(DetailsEvent::FileChosen);
         cx.notify();
     }
 
     fn render_file_row(&self, index: usize, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let (section, row) = match &self.rows[index] {
+            FileRow::Heading(text) => {
+                return div()
+                    .w_full()
+                    .h(FILE_ROW_HEIGHT)
+                    .px(px(10.))
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .text_size(px(12.))
+                    .text_color(theme.text_secondary)
+                    .font_weight(FontWeight::MEDIUM)
+                    .child(
+                        Icon::new(IconName::GitCommitVertical)
+                            .size(px(13.))
+                            .text_color(theme.text_muted),
+                    )
+                    .child(div().truncate().child(text.clone()))
+                    .into_any_element();
+            }
+            FileRow::NoMergeChanges { with_link } => {
+                return div()
+                    .w_full()
+                    .h(FILE_ROW_HEIGHT)
+                    .px(px(10.))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .text_size(px(12.))
+                    .text_color(theme.text_muted)
+                    .child(t().no_merge_changes)
+                    .when(*with_link, |this| {
+                        this.child(
+                            div()
+                                .id("show-changes-to-parents")
+                                .debug_selector(|| "show-changes-to-parents".to_owned())
+                                .cursor_pointer()
+                                .text_color(theme.accent_text)
+                                .hover(|style| style.underline())
+                                .child(t().show_changes_to_parents)
+                                .on_click(
+                                    cx.listener(|this, _, _, cx| this.show_changes_to_parents(cx)),
+                                ),
+                        )
+                    })
+                    .into_any_element();
+            }
+            FileRow::Path { section, row } => (*section, row),
+        };
         let selected = self.selected_row == Some(index);
         let base = div()
             .id(("file-row", index))
@@ -390,7 +591,7 @@ impl DetailsPanel {
             .gap(px(5.))
             .when(selected, |this| this.bg(theme.selected))
             .when(!selected, |this| this.hover(|style| style.bg(theme.hover)));
-        let content = match &self.rows[index] {
+        let content = match row {
             PathRow::Folder {
                 path,
                 label,
@@ -423,7 +624,7 @@ impl DetailsPanel {
                     .on_click(cx.listener(move |this, _, window, cx| {
                         window.focus(&this.focus_handle, cx);
                         this.selected_row = Some(index);
-                        this.toggle_folder(&path, cx);
+                        this.toggle_folder(section, &path, cx);
                     }))
                     .into_any_element()
             }
@@ -460,6 +661,7 @@ impl DetailsPanel {
                             if event.click_count() >= 2 {
                                 this.open_row(index, cx);
                             }
+                            cx.emit(DetailsEvent::FileChosen);
                             cx.notify();
                         }),
                     )
@@ -596,7 +798,28 @@ impl DetailsPanel {
                             )
                             .when(!info.repo_name.is_empty(), |this| {
                                 this.child(div().child(info.repo_name.clone()))
-                            }),
+                            })
+                            .when_some(
+                                info.signature.as_ref().and_then(|signature| {
+                                    super::signatures::presentation(signature, theme).map(|shown| {
+                                        (shown, super::signatures::description(signature, theme))
+                                    })
+                                }),
+                                |this, ((icon, color, summary), description)| {
+                                    this.child(
+                                        div()
+                                            .id("details-signature")
+                                            .debug_selector(|| "details-signature".to_owned())
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(4.))
+                                            .text_color(color)
+                                            .child(Icon::new(icon).size(px(13.)))
+                                            .child(summary)
+                                            .tooltip(ui::Tooltip::text(description)),
+                                    )
+                                },
+                            ),
                     )
                     .child(author)
                     .when_some(committer, |this, committer| this.child(committer))
@@ -606,15 +829,119 @@ impl DetailsPanel {
     }
 }
 
+/// The settings that change what reading the chosen commits finds: whether a merge commit
+/// lists its changes against each parent, and whether signatures are read.
+fn reading_settings(cx: &App) -> (bool, bool) {
+    let log = crate::settings::get(cx).log;
+    (log.changes_from_parents, log.columns.signature)
+}
+
+/// The changes of a merge commit of its own: the files that differ from every parent, as
+/// against the first. A file kept the same way against every parent keeps that kind; one
+/// deleted against some parent counts as deleted, any other as modified.
+pub fn combined_changes(against_parents: &[Vec<FileChange>]) -> Vec<FileChange> {
+    let Some((first, others)) = against_parents.split_first() else {
+        return Vec::new();
+    };
+    first
+        .iter()
+        .filter_map(|change| {
+            let mut kinds = vec![change.kind];
+            for other in others {
+                kinds.push(other.iter().find(|file| file.path == change.path)?.kind);
+            }
+            let kind = if kinds.iter().all(|kind| *kind == change.kind) {
+                change.kind
+            } else if kinds.contains(&ChangeKind::Deleted) {
+                ChangeKind::Deleted
+            } else {
+                ChangeKind::Modified
+            };
+            Some(FileChange {
+                kind,
+                ..change.clone()
+            })
+        })
+        .collect()
+}
+
 fn load(
     keys: &[CommitKey],
     repos: &[Arc<vcs::Repo>],
     data: &LogData,
-) -> anyhow::Result<(State, Vec<FileChange>, Vec<FileOrigin>)> {
+    by_parent: bool,
+    with_signature: bool,
+) -> anyhow::Result<Loaded> {
     if let [key] = keys {
         let gix = repos[key.repo].gix();
         let details = history::details(&gix, key.id)?;
-        let files = changes::of_commit(&gix, key.id, 0)?;
+        let origin = |parent: Option<ObjectId>| FileOrigin {
+            repo: key.repo,
+            commit: key.id,
+            parent,
+        };
+        let mut files = Vec::new();
+        let mut origins = Vec::new();
+        let mut sections = Vec::new();
+        let mut no_merge_changes = false;
+        if details.parents.len() > 1 {
+            let against: Vec<Vec<FileChange>> = (0..details.parents.len())
+                .map(|parent| changes::of_commit(&gix, key.id, parent))
+                .collect::<anyhow::Result<_>>()?;
+            let combined = combined_changes(&against);
+            no_merge_changes = combined.is_empty();
+            origins.extend(std::iter::repeat_n(
+                origin(details.parents.first().copied()),
+                combined.len(),
+            ));
+            sections.push(Section {
+                heading: None,
+                files: 0..combined.len(),
+            });
+            files.extend(combined);
+            if by_parent {
+                for (parent, changes) in details.parents.iter().zip(against) {
+                    if changes.is_empty() {
+                        continue;
+                    }
+                    let subject = history::details(&gix, *parent)
+                        .map(|parent| parent.subject().chars().take(50).collect::<String>())
+                        .unwrap_or_default();
+                    let start = files.len();
+                    origins.extend(std::iter::repeat_n(origin(Some(*parent)), changes.len()));
+                    files.extend(changes);
+                    sections.push(Section {
+                        heading: Some(
+                            fill(
+                                t().changes_to_parent,
+                                &[("hash", &short_hash(parent, 8)), ("subject", &subject)],
+                            )
+                            .into(),
+                        ),
+                        files: start..files.len(),
+                    });
+                }
+            }
+        } else {
+            files = changes::of_commit(&gix, key.id, 0)?;
+            origins = vec![origin(details.parents.first().copied()); files.len()];
+            sections.push(Section {
+                heading: None,
+                files: 0..files.len(),
+            });
+        }
+        let signature = if with_signature {
+            vcs::signature::read(
+                &repos[key.repo],
+                &[key.id],
+                &vcs::command::Console::default(),
+            )?
+            .into_iter()
+            .next()
+            .map(|(_, signature)| signature)
+        } else {
+            None
+        };
         let node = data.node_of(key.repo, &key.id);
         let labels = node
             .and_then(|node| data.labels.get(&node))
@@ -623,28 +950,25 @@ fn load(
         let branches = node
             .map(|node| data.containing_branches(node))
             .unwrap_or_default();
-        let origin = FileOrigin {
-            repo: key.repo,
-            commit: key.id,
-            parent: details.parents.first().copied(),
-        };
-        let file_repos = vec![origin; files.len()];
         let repo_name = if data.repos.len() > 1 {
             data.repos[key.repo].name.clone()
         } else {
             SharedString::default()
         };
-        return Ok((
-            State::Single(Box::new(CommitInfo {
+        return Ok(Loaded {
+            state: State::Single(Box::new(CommitInfo {
                 repo: key.repo,
                 repo_name,
                 details,
                 labels,
                 branches,
+                signature,
             })),
             files,
-            file_repos,
-        ));
+            origins,
+            sections,
+            no_merge_changes,
+        });
     }
     let mut merged: Vec<(FileOrigin, FileChange)> = Vec::new();
     for key in keys {
@@ -668,9 +992,18 @@ fn load(
         }
     }
     merged.sort_by(|a, b| (a.0.repo, &a.1.path).cmp(&(b.0.repo, &b.1.path)));
-    let origins = merged.iter().map(|(origin, _)| *origin).collect();
-    let files = merged.into_iter().map(|(_, file)| file).collect();
-    Ok((State::Multiple(keys.len()), files, origins))
+    let origins: Vec<FileOrigin> = merged.iter().map(|(origin, _)| *origin).collect();
+    let files: Vec<FileChange> = merged.into_iter().map(|(_, file)| file).collect();
+    Ok(Loaded {
+        state: State::Multiple(keys.len()),
+        sections: vec![Section {
+            heading: None,
+            files: 0..files.len(),
+        }],
+        files,
+        origins,
+        no_merge_changes: false,
+    })
 }
 
 impl Render for DetailsPanel {

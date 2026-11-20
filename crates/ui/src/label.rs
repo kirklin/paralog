@@ -1,12 +1,13 @@
 use gpui::{App, FontWeight, IntoElement, RenderOnce, SharedString, Window, div, prelude::*, px};
+use smallvec::SmallVec;
 
 use crate::{ActiveTheme, Icon, IconName, LabelColors};
 
-/// A small rounded name tag, such as a branch name on a commit.
+/// A small rounded name tag, such as a branch name on a commit. It may hold only marks.
 #[derive(IntoElement)]
 pub struct Pill {
     text: SharedString,
-    icon: Option<IconName>,
+    icons: SmallVec<[IconName; 3]>,
     colors: LabelColors,
     strong: bool,
 }
@@ -15,14 +16,15 @@ impl Pill {
     pub fn new(text: impl Into<SharedString>, colors: LabelColors) -> Self {
         Self {
             text: text.into(),
-            icon: None,
+            icons: SmallVec::new(),
             colors,
             strong: false,
         }
     }
 
+    /// Adds a mark before the text, after the marks added before.
     pub fn icon(mut self, icon: IconName) -> Self {
-        self.icon = Some(icon);
+        self.icons.push(icon);
         self
     }
 
@@ -51,10 +53,12 @@ impl RenderOnce for Pill {
                 FontWeight::MEDIUM
             })
             .whitespace_nowrap()
-            .when_some(self.icon, |this, icon| {
-                this.child(Icon::new(icon).size(px(11.)))
-            })
-            .child(self.text)
+            .children(
+                self.icons
+                    .into_iter()
+                    .map(|icon| Icon::new(icon).size(px(11.))),
+            )
+            .when(!self.text.is_empty(), |this| this.child(self.text))
     }
 }
 

@@ -51,6 +51,101 @@ pub struct Settings {
     pub clone_folder: Option<PathBuf>,
     /// How commits are made and what they warn about.
     pub commit: CommitSettings,
+    /// How the log shows commits.
+    pub log: LogSettings,
+    /// How the history of a file shows its commits.
+    pub file_history: FileHistorySettings,
+}
+
+/// Which columns a list of commits shows beside the subject.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Columns {
+    pub author: bool,
+    pub hash: bool,
+    pub date: bool,
+    /// Whether and how each commit is signed.
+    pub signature: bool,
+}
+
+impl Default for Columns {
+    fn default() -> Self {
+        Self {
+            author: true,
+            hash: false,
+            date: true,
+            signature: false,
+        }
+    }
+}
+
+/// Where the difference of the chosen file shows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PreviewPlace {
+    #[default]
+    Bottom,
+    Right,
+}
+
+/// How the log shows commits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LogSettings {
+    /// Shows one label for the references of a commit, named after the first.
+    pub compact_references: bool,
+    /// Writes the names of tags on their labels; a tag shows only its mark otherwise.
+    pub tag_names: bool,
+    /// Dates commits by when they were committed in place of when they were written.
+    pub commit_time: bool,
+    /// Puts the labels of references left of the subject.
+    pub references_left: bool,
+    /// Lists the changes of a merge commit against each of its parents too.
+    pub changes_from_parents: bool,
+    /// Shows the difference of the chosen file of the chosen commit.
+    pub diff_preview: bool,
+    pub diff_preview_place: PreviewPlace,
+    pub columns: Columns,
+}
+
+impl Default for LogSettings {
+    fn default() -> Self {
+        Self {
+            compact_references: true,
+            tag_names: false,
+            commit_time: false,
+            references_left: false,
+            changes_from_parents: false,
+            diff_preview: false,
+            diff_preview_place: PreviewPlace::Bottom,
+            columns: Columns::default(),
+        }
+    }
+}
+
+/// How the history of a file shows its commits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FileHistorySettings {
+    /// Shows the details of the chosen commit below the list.
+    pub details: bool,
+    /// Names the file of each commit, for a file that was renamed or moved.
+    pub file_names: bool,
+    pub diff_preview: bool,
+    pub diff_preview_place: PreviewPlace,
+    pub columns: Columns,
+}
+
+impl Default for FileHistorySettings {
+    fn default() -> Self {
+        Self {
+            details: false,
+            file_names: false,
+            diff_preview: true,
+            diff_preview_place: PreviewPlace::Right,
+            columns: Columns::default(),
+        }
+    }
 }
 
 /// How commits are made and what they warn about.
@@ -102,6 +197,8 @@ impl Default for Settings {
             projects: Vec::new(),
             clone_folder: None,
             commit: CommitSettings::default(),
+            log: LogSettings::default(),
+            file_history: FileHistorySettings::default(),
         }
     }
 }

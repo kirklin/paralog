@@ -22,13 +22,15 @@ use super::branches::{BranchesEvent, BranchesPanel};
 use super::details::{DetailsEvent, DetailsPanel};
 use super::filters::{LogFilters, matching_nodes};
 use super::graph::{NodeStyle, graph_width, paint_row};
-use super::model::{LogData, LogOptions, LogSnapshot, RefKind, RefLabel};
+use super::model::{LabelGroup, LogData, LogOptions, LogSnapshot, RefKind, group_labels};
+use super::signatures::{self, Signatures};
 use crate::branches::menu::CommandHandler;
-use crate::diff::DiffRequest;
-use crate::format::relative_time;
+use crate::diff::{DiffRequest, DiffView};
+use crate::format::{relative_time, short_hash};
 use crate::history::menu::{LogActions, Selection, commit_menu};
 use crate::i18n::{fill, t};
 use crate::project::{Project, ProjectEvent};
+use crate::settings::{Columns, LogSettings};
 
 actions!(log_view, [CopyRevisions]);
 
@@ -43,12 +45,15 @@ pub fn bind_keys(cx: &mut App) {
 pub const ROW_HEIGHT: Pixels = px(24.);
 pub const BRANCHES_WIDTH: Pixels = px(220.);
 pub const DETAILS_WIDTH: Pixels = px(340.);
-/// The narrowest the subject column gets before the author and date columns give way.
+/// The narrowest the subject column gets before the other columns give way.
 const MIN_SUBJECT_WIDTH: Pixels = px(180.);
 const MIN_PANEL_WIDTH: Pixels = px(160.);
-const AUTHOR_WIDTH: Pixels = px(132.);
-const DATE_WIDTH: Pixels = px(156.);
-const MAX_LABELS: usize = 2;
+pub const AUTHOR_WIDTH: Pixels = px(132.);
+pub const DATE_WIDTH: Pixels = px(156.);
+pub const HASH_WIDTH: Pixels = px(80.);
+pub const SIGNATURE_WIDTH: Pixels = px(26.);
+/// How many labels a commit shows before the rest are counted.
+const MAX_LABELS: usize = 3;
 
 /// A commit by repository and id, which stays valid when the history is read again.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -57,11 +62,74 @@ pub struct CommitKey {
     pub id: ObjectId,
 }
 
-/// Which columns fit beside the subject.
-#[derive(Clone, Copy, Debug)]
-struct Columns {
-    author: bool,
-    date: bool,
+/// Of the columns the settings ask for, those that fit beside the subject in `room`: the
+/// hash gives way first, then the date, then the author.
+pub fn fitting_columns(wanted: Columns, room: Pixels) -> Columns {
+    let mut columns = wanted;
+    let width = |columns: &Columns| {
+        let mut width = MIN_SUBJECT_WIDTH;
+        if columns.author {
+            width += AUTHOR_WIDTH;
+        }
+        if columns.date {
+            width += DATE_WIDTH;
+        }
+        if columns.hash {
+            width += HASH_WIDTH;
+        }
+        if columns.signature {
+            width += SIGNATURE_WIDTH;
+        }
+        width
+    };
+    // Before the first frame the width is unknown, and every column shows.
+    if room <= px(0.) {
+        return columns;
+    }
+    for drop in [
+        |columns: &mut Columns| columns.hash = false,
+        |columns: &mut Columns| columns.date = false,
+        |columns: &mut Columns| columns.author = false,
+    ] {
+        if width(&columns) <= room {
+            break;
+        }
+        drop(&mut columns);
+    }
+    columns
+}
+
+/// The name of the author of `commit`, marked with `*` when someone else committed it.
+pub fn author_text(commit: &vcs::history::CommitRow) -> SharedString {
+    let same = |a: &vcs::history::Person, b: &vcs::history::Person| {
+        a.email.eq_ignore_ascii_case(&b.email) || normalized(&a.name) == normalized(&b.name)
+    };
+    let name = if commit.author.name.is_empty() {
+        commit
+            .author
+            .email
+            .split('@')
+            .next()
+            .unwrap_or_default()
+            .to_owned()
+    } else {
+        commit.author.name.clone()
+    };
+    if same(commit.author, commit.committer) {
+        name.into()
+    } else {
+        format!("{name}*").into()
+    }
+}
+
+/// A name in lower case with its words joined by single spaces, so that `Kirk.Lin` and
+/// `kirk lin` count as one person.
+fn normalized(name: &str) -> String {
+    name.split(|character: char| character.is_whitespace() || character.is_ascii_punctuation())
+        .filter(|word| !word.is_empty())
+        .map(str::to_lowercase)
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// The history of the project as a list of commits with their graph.
@@ -94,6 +162,12 @@ pub struct LogView {
     popup: Option<Popup>,
     popup_subscription: Option<Subscription>,
     filter_bounds: Rc<RefCell<[Bounds<Pixels>; 4]>>,
+    /// How each commit is signed, read for the rows in view while the column shows.
+    signatures: Signatures,
+    /// The difference of the file chosen in the details, below or beside the log.
+    preview: Entity<DiffView>,
+    preview_size: Pixels,
+    preview_from: Pixels,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -122,6 +196,7 @@ impl LogView {
     pub fn new(project: Entity<Project>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let branches = cx.new(|cx| BranchesPanel::new(project.clone(), window, cx));
         let details = cx.new(|cx| DetailsPanel::new(project.clone(), cx));
+        let preview = cx.new(|cx| DiffView::new(project.clone(), cx));
         let text_filter =
             cx.new(|cx| TextInput::new(window, cx).with_placeholder(t().filter_text_placeholder));
         let subscriptions = vec![
@@ -158,12 +233,17 @@ impl LogView {
                     }
                 },
             ),
-            cx.subscribe(&details, |_, _, event: &DetailsEvent, cx| match event {
+            cx.subscribe(&details, |this, _, event: &DetailsEvent, cx| match event {
                 DetailsEvent::OpenDiff { requests, index } => cx.emit(LogViewEvent::OpenDiff {
                     requests: requests.clone(),
                     index: *index,
                 }),
                 DetailsEvent::Command(command) => cx.emit(LogViewEvent::Command(command.clone())),
+                DetailsEvent::FileChosen => this.update_preview(cx),
+            }),
+            cx.observe_global::<crate::settings::SettingsStore>(|this, cx| {
+                this.update_preview(cx);
+                cx.notify();
             }),
         ];
         let layout = crate::settings::project(cx, project.read(cx).root()).layout;
@@ -199,6 +279,10 @@ impl LogView {
             popup: None,
             popup_subscription: None,
             filter_bounds: Rc::new(RefCell::new([Bounds::default(); 4])),
+            signatures: Signatures::default(),
+            preview,
+            preview_size: px(320.),
+            preview_from: px(320.),
             _subscriptions: subscriptions,
         };
         if view.project.read(cx).loading().is_none() {
@@ -582,27 +666,77 @@ impl LogView {
             return Vec::new();
         };
         let theme = cx.theme().clone();
+        let settings = crate::settings::get(cx).log;
         let lanes = snapshot.layout.width(range.clone());
         let graph = graph_width(lanes);
-        // The width the list had last frame decides which columns fit beside the subject;
-        // before the first frame every column shows.
+        // The width the list had last frame decides which columns fit beside the subject.
         let width = self.scroll.0.borrow().base_handle.bounds().size.width;
-        let room = width - graph;
-        let columns = Columns {
-            author: width <= px(0.) || room >= MIN_SUBJECT_WIDTH + AUTHOR_WIDTH,
-            date: width <= px(0.) || room >= MIN_SUBJECT_WIDTH + AUTHOR_WIDTH + DATE_WIDTH,
+        let room = if width <= px(0.) {
+            width
+        } else {
+            width - graph
         };
+        let columns = fitting_columns(settings.columns, room);
+        if columns.signature {
+            let around = range.start.saturating_sub(signatures::AROUND)
+                ..(range.end + signatures::AROUND).min(snapshot.len());
+            let commits: Vec<(usize, ObjectId)> = around
+                .map(|row| {
+                    let (repo, commit) = snapshot.commit(row);
+                    (repo, commit.id)
+                })
+                .collect();
+            let repos: Vec<Arc<vcs::Repo>> = self
+                .project
+                .read(cx)
+                .repos()
+                .iter()
+                .map(|state| state.repo.clone())
+                .collect();
+            self.signatures
+                .want(commits, &repos, |this: &mut Self| &mut this.signatures, cx);
+        }
         range
-            .map(|row| self.render_row(row, &snapshot, graph, columns, &theme, cx))
+            .map(|row| self.render_row(row, &snapshot, graph, columns, settings, &theme, cx))
             .collect()
     }
 
+    /// The signatures read so far, for the column that shows them.
+    pub fn signatures(&self) -> &Signatures {
+        &self.signatures
+    }
+
+    /// The difference of the file chosen in the details.
+    pub fn preview(&self) -> &Entity<DiffView> {
+        &self.preview
+    }
+
+    /// Shows the file chosen in the details, or its first file, in the difference preview
+    /// while the settings ask for one.
+    fn update_preview(&mut self, cx: &mut Context<Self>) {
+        if !crate::settings::get(cx).log.diff_preview {
+            self.preview.update(cx, |preview, cx| preview.clear(cx));
+            return;
+        }
+        let details = self.details.read(cx);
+        let requests = details.diff_requests();
+        let chosen = details.selected_file().unwrap_or(0);
+        if requests.is_empty() {
+            self.preview.update(cx, |preview, cx| preview.clear(cx));
+        } else {
+            self.preview
+                .update(cx, |preview, cx| preview.retarget(requests, chosen, cx));
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn render_row(
         &self,
         row: usize,
         snapshot: &Arc<LogSnapshot>,
         graph: Pixels,
         columns: Columns,
+        settings: LogSettings,
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -610,10 +744,44 @@ impl LogView {
         let node = snapshot.node(row);
         let is_head = snapshot.data.heads.get(repo).copied().flatten() == Some(node);
         let selected = self.selected_rows.contains(&row);
-        let labels = snapshot.labels(row);
+        let labels = group_labels(
+            snapshot.labels(row),
+            settings.compact_references,
+            settings.tag_names,
+        );
         let subject: SharedString = commit.subject.to_owned().into();
-        let author: SharedString = commit.author.name.clone().into();
-        let date: SharedString = relative_time(commit.author_time, self.now).into();
+        let author = author_text(&commit);
+        let time = if settings.commit_time {
+            commit.commit_time
+        } else {
+            commit.author_time
+        };
+        let date: SharedString = relative_time(time, self.now).into();
+        let hash: SharedString = short_hash(&commit.id, 8).into();
+        let signature = columns
+            .signature
+            .then(|| self.signatures.get(repo, &commit.id).cloned());
+        let labels_element = (!labels.is_empty()).then(|| {
+            div()
+                .id(("log-labels", row))
+                .debug_selector(move || format!("log-labels-{row}"))
+                .flex()
+                .flex_shrink(1.)
+                .min_w_0()
+                .overflow_hidden()
+                .items_center()
+                .gap(px(6.))
+                .tooltip(ui::Tooltip::text(labels_tooltip(&labels)))
+                .children(render_labels(&labels, theme))
+        });
+        let subject_element = div()
+            .debug_selector(move || format!("log-subject-{row}"))
+            .flex_1()
+            .min_w(px(60.))
+            .truncate()
+            .text_color(theme.text)
+            .when(is_head, |this| this.font_weight(FontWeight::MEDIUM))
+            .child(subject);
 
         let graph_row = snapshot.layout.row(row);
         let snapshot_for_paint = snapshot.clone();
@@ -667,29 +835,18 @@ impl LogView {
                     .items_center()
                     .gap(px(6.))
                     .pr(px(12.))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(60.))
-                            .truncate()
-                            .text_color(theme.text)
-                            .when(is_head, |this| this.font_weight(FontWeight::MEDIUM))
-                            .child(subject),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_shrink(1.)
-                            .min_w_0()
-                            .overflow_hidden()
-                            .items_center()
-                            .gap(px(6.))
-                            .children(render_labels(labels, theme)),
-                    ),
+                    .map(|this| {
+                        if settings.references_left {
+                            this.children(labels_element).child(subject_element)
+                        } else {
+                            this.child(subject_element).children(labels_element)
+                        }
+                    }),
             )
             .when(columns.author, |this| {
                 this.child(
                     div()
+                        .debug_selector(move || format!("log-author-{row}"))
                         .flex_none()
                         .w(AUTHOR_WIDTH)
                         .pr(px(12.))
@@ -698,15 +855,44 @@ impl LogView {
                         .child(author),
                 )
             })
+            .when(columns.hash, |this| {
+                this.child(
+                    div()
+                        .debug_selector(move || format!("log-hash-{row}"))
+                        .flex_none()
+                        .w(HASH_WIDTH)
+                        .pr(px(12.))
+                        .truncate()
+                        .font_family(theme.mono_font.clone())
+                        .text_size(px(12.))
+                        .text_color(theme.text_muted)
+                        .child(hash),
+                )
+            })
             .when(columns.date, |this| {
                 this.child(
                     div()
+                        .debug_selector(move || format!("log-date-{row}"))
                         .flex_none()
                         .w(DATE_WIDTH)
                         .pr(px(12.))
                         .truncate()
                         .text_color(theme.text_muted)
                         .child(date),
+                )
+            })
+            .when_some(signature, |this, signature| {
+                this.child(
+                    div()
+                        .debug_selector(move || format!("log-signature-{row}"))
+                        .flex_none()
+                        .child(signatures::cell(
+                            ("log-signature", row),
+                            signature.as_ref(),
+                            SIGNATURE_WIDTH,
+                            theme,
+                            cx,
+                        )),
                 )
             })
             .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
@@ -766,22 +952,39 @@ impl LogView {
     }
 }
 
-fn render_labels(labels: &[RefLabel], theme: &Theme) -> Vec<AnyElement> {
+/// The mark of a reference of kind `kind`.
+fn ref_icon(kind: RefKind) -> IconName {
+    match kind {
+        RefKind::Head => IconName::Crosshair,
+        RefKind::Local => IconName::GitBranch,
+        RefKind::Remote => IconName::Cloud,
+        RefKind::Tag => IconName::Tag,
+    }
+}
+
+pub fn render_labels(labels: &[LabelGroup], theme: &Theme) -> Vec<AnyElement> {
     let mut elements: Vec<AnyElement> = labels
         .iter()
         .take(MAX_LABELS)
         .map(|label| {
-            let (colors, icon) = match label.kind {
-                RefKind::Head => (theme.label_head, IconName::Crosshair),
-                RefKind::Local if label.current => (theme.label_head, IconName::GitBranch),
-                RefKind::Local => (theme.label_branch, IconName::GitBranch),
-                RefKind::Remote => (theme.label_remote, IconName::Cloud),
-                RefKind::Tag => (theme.label_tag, IconName::Tag),
+            let colors = if label.detached || label.current {
+                theme.label_head
+            } else if label.kinds.contains(&RefKind::Local) {
+                theme.label_branch
+            } else if label.kinds.contains(&RefKind::Remote) {
+                theme.label_remote
+            } else {
+                theme.label_tag
             };
-            Pill::new(label.name.clone(), colors)
-                .icon(icon)
-                .strong(label.current)
-                .into_any_element()
+            let mut pill = Pill::new(label.text.clone(), colors).strong(label.current);
+            if label.detached {
+                pill = pill.icon(IconName::TriangleAlert);
+            } else {
+                for kind in &label.kinds {
+                    pill = pill.icon(ref_icon(*kind));
+                }
+            }
+            pill.into_any_element()
         })
         .collect();
     if labels.len() > MAX_LABELS {
@@ -794,6 +997,29 @@ fn render_labels(labels: &[RefLabel], theme: &Theme) -> Vec<AnyElement> {
         );
     }
     elements
+}
+
+/// What hovering the labels of a commit tells: a detached `HEAD` warns, the rest lists the
+/// references, ten at most.
+fn labels_tooltip(labels: &[LabelGroup]) -> String {
+    const LISTED: usize = 10;
+    let mut lines: Vec<String> = Vec::new();
+    if labels.iter().any(|label| label.detached) {
+        lines.push(t().detached_head_label.to_owned());
+    }
+    let names: Vec<&SharedString> = labels
+        .iter()
+        .filter(|label| !label.detached)
+        .flat_map(|label| label.names.iter())
+        .collect();
+    lines.extend(names.iter().take(LISTED).map(|name| name.to_string()));
+    if names.len() > LISTED {
+        lines.push(fill(
+            t().more_references,
+            &[("count", &(names.len() - LISTED))],
+        ));
+    }
+    lines.join("\n")
 }
 
 impl LogView {
@@ -951,14 +1177,82 @@ impl Render for LogView {
             .flex_col()
             .child(toolbar)
             .child(list);
+        let log = crate::settings::get(cx).log;
+        let frame = div()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .flex()
+            .child(table)
+            .child(details);
+        let content = if log.diff_preview {
+            let bottom = log.diff_preview_place == crate::settings::PreviewPlace::Bottom;
+            let axis = if bottom {
+                gpui::Axis::Vertical
+            } else {
+                gpui::Axis::Horizontal
+            };
+            let view = cx.entity();
+            let resize_view = view.clone();
+            let handle = ui::splitter(
+                "log-preview-splitter",
+                axis,
+                window,
+                cx,
+                move |_, cx| view.update(cx, |this, _| this.preview_from = this.preview_size),
+                move |delta, window, cx| {
+                    resize_view.update(cx, |this, cx| {
+                        let limit = if bottom {
+                            window.viewport_size().height - px(200.)
+                        } else {
+                            window.viewport_size().width - px(400.)
+                        };
+                        this.preview_size =
+                            (this.preview_from - delta).clamp(px(120.), limit.max(px(120.)));
+                        cx.notify();
+                    })
+                },
+            );
+            let preview = div()
+                .debug_selector(|| "log-diff-preview".to_owned())
+                .relative()
+                .flex_none()
+                .border_color(theme.border)
+                .map(|this| {
+                    if bottom {
+                        this.w_full().h(self.preview_size).border_t_1()
+                    } else {
+                        this.h_full().w(self.preview_size).border_l_1()
+                    }
+                })
+                .child(self.preview.clone())
+                .child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .map(|this| if bottom { this.w_full() } else { this.h_full() })
+                        .child(handle),
+                );
+            div()
+                .flex_1()
+                .min_w_0()
+                .min_h_0()
+                .flex()
+                .when(bottom, |this| this.flex_col())
+                .child(frame)
+                .child(preview)
+                .into_any_element()
+        } else {
+            frame.into_any_element()
+        };
         div()
             .size_full()
             .flex()
             .text_size(px(13.))
             .text_color(theme.text)
             .when(self.show_branches, |this| this.child(branches))
-            .child(table)
-            .child(details)
+            .child(content)
             .children(self.popup.as_ref().map(|popup| popup.render()))
     }
 }

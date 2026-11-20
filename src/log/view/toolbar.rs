@@ -453,10 +453,16 @@ impl LogView {
     ) {
         let view = cx.entity();
         let options = self.options;
+        let log = crate::settings::get(cx).log;
         let menu = Menu::build(window, cx, |menu| {
             let by_branch = view.clone();
             let by_date = view.clone();
             let long = view.clone();
+            let flip = |change: fn(&mut crate::settings::LogSettings)| {
+                move |_: &mut Window, cx: &mut gpui::App| {
+                    crate::settings::update(cx, |settings| change(&mut settings.log))
+                }
+            };
             menu.toggle(
                 t().sort_by_branch,
                 options.sort == SortMode::Standard,
@@ -469,6 +475,16 @@ impl LogView {
             )
             .separator()
             .toggle(
+                t().compact_references,
+                log.compact_references,
+                flip(|log| log.compact_references = !log.compact_references),
+            )
+            .toggle(
+                t().tag_names,
+                log.tag_names,
+                flip(|log| log.tag_names = !log.tag_names),
+            )
+            .toggle(
                 t().show_long_edges,
                 options.show_long_edges,
                 move |_, cx| {
@@ -478,6 +494,49 @@ impl LogView {
                         this.rebuild_snapshot(cx);
                     })
                 },
+            )
+            .toggle(
+                t().commit_time,
+                log.commit_time,
+                flip(|log| log.commit_time = !log.commit_time),
+            )
+            .toggle(
+                t().references_left,
+                log.references_left,
+                flip(|log| log.references_left = !log.references_left),
+            )
+            .submenu(t().visible_columns, |menu| {
+                menu.toggle(
+                    t().author,
+                    log.columns.author,
+                    flip(|log| log.columns.author = !log.columns.author),
+                )
+                .toggle(
+                    t().column_hash,
+                    log.columns.hash,
+                    flip(|log| log.columns.hash = !log.columns.hash),
+                )
+                .toggle(
+                    t().column_date,
+                    log.columns.date,
+                    flip(|log| log.columns.date = !log.columns.date),
+                )
+                .toggle(
+                    t().column_signature,
+                    log.columns.signature,
+                    flip(|log| log.columns.signature = !log.columns.signature),
+                )
+            })
+            .separator()
+            .toggle(
+                t().diff_preview_option,
+                log.diff_preview,
+                flip(|log| log.diff_preview = !log.diff_preview),
+            )
+            .toggle(
+                t().changes_from_parents,
+                log.changes_from_parents,
+                flip(|log| log.changes_from_parents = !log.changes_from_parents),
             )
         });
         self.popup_subscription = None;

@@ -1,4 +1,5 @@
 mod git_page;
+mod log_page;
 
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -13,7 +14,7 @@ use ui::{
     Look, Radio, TextInput, TextInputEvent, ThemeMode,
 };
 
-use super::{CommitSettings, UpdateMethod, appearance};
+use super::{CommitSettings, FileHistorySettings, LogSettings, UpdateMethod, appearance};
 use crate::branches::dialogs::ConfirmDialog;
 use crate::i18n::{Locale, fill, t};
 
@@ -23,6 +24,7 @@ pub enum Category {
     Appearance,
     Code,
     System,
+    Log,
     Git,
 }
 
@@ -30,13 +32,14 @@ impl Category {
     /// The settings of the app itself.
     const GENERAL: [Category; 3] = [Category::Appearance, Category::Code, Category::System];
     /// The settings of how the app works with Git, listed under a heading of their own.
-    const VERSION_CONTROL: [Category; 1] = [Category::Git];
+    const VERSION_CONTROL: [Category; 2] = [Category::Log, Category::Git];
 
     fn label(self) -> &'static str {
         match self {
             Category::Appearance => t().appearance,
             Category::Code => t().code_settings,
             Category::System => t().system_settings,
+            Category::Log => t().log_settings,
             Category::Git => t().git_settings,
         }
     }
@@ -46,6 +49,7 @@ impl Category {
             Category::Appearance => "appearance",
             Category::Code => "code",
             Category::System => "system",
+            Category::Log => "log",
             Category::Git => "git",
         }
     }
@@ -79,6 +83,8 @@ pub struct SettingsDialog {
     language: Option<Locale>,
     reopen_projects: bool,
     commit: CommitSettings,
+    log: LogSettings,
+    file_history: FileHistorySettings,
     /// The Git program: the project's own while `git_for_project`, every project's otherwise.
     git: Entity<TextInput>,
     git_for_project: bool,
@@ -174,6 +180,8 @@ impl SettingsDialog {
             language: settings.language,
             reopen_projects: settings.reopen_projects,
             commit: settings.commit,
+            log: settings.log,
+            file_history: settings.file_history,
             git,
             detected: None,
             large_file_limit,
@@ -237,6 +245,10 @@ impl SettingsDialog {
         change(self);
         self.problem = None;
         cx.notify();
+    }
+
+    pub fn log_settings(&self) -> LogSettings {
+        self.log
     }
 
     pub fn git_input(&self) -> &Entity<TextInput> {
@@ -308,6 +320,8 @@ impl SettingsDialog {
             || global != settings.git
             || commit != settings.commit
             || self.size_limit(cx).is_none()
+            || self.log != settings.log
+            || self.file_history != settings.file_history
             || project_changed
     }
 
@@ -341,6 +355,7 @@ impl SettingsDialog {
         let language = self.language;
         let reopen = self.reopen_projects;
         let commit = self.commit;
+        let (log, file_history) = (self.log, self.file_history);
         let program = global.clone();
         super::update(cx, move |settings| {
             settings.theme = theme;
@@ -351,6 +366,8 @@ impl SettingsDialog {
             settings.reopen_projects = reopen;
             settings.git = program;
             settings.commit = commit;
+            settings.log = log;
+            settings.file_history = file_history;
         });
         vcs::command::set_program(global.clone());
         self.global_git = global;
@@ -576,6 +593,11 @@ fn group(title: &'static str, cx: &App) -> Div {
     )
 }
 
+/// Settings that belong to the one above them, set in from the left.
+fn indented() -> Div {
+    div().flex().flex_col().gap(px(10.)).pl(px(20.))
+}
+
 fn hint(text: impl Into<SharedString>, cx: &App) -> impl IntoElement {
     div()
         .text_size(px(12.))
@@ -621,6 +643,7 @@ impl Render for SettingsDialog {
             Category::Appearance => self.render_appearance(window, cx).into_any_element(),
             Category::Code => self.render_code(window, cx).into_any_element(),
             Category::System => self.render_system(cx).into_any_element(),
+            Category::Log => self.render_log(cx).into_any_element(),
             Category::Git => self.render_git(cx).into_any_element(),
         };
         let changed = self.is_changed(cx);
