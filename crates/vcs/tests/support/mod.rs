@@ -80,6 +80,21 @@ impl TestRepo {
         self.git(&["rev-parse", "HEAD"])
     }
 
+    /// Runs git where it stops partway, as a merge with conflicts does.
+    pub fn git_stopping(&self, args: &[&str]) {
+        let date = format!("{} +0800", self.clock.get());
+        let output = Command::new("git")
+            .args(args)
+            .current_dir(self.dir.path())
+            .env("GIT_AUTHOR_DATE", &date)
+            .env("GIT_COMMITTER_DATE", &date)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("HOME", self.dir.path())
+            .output()
+            .expect("git can be started");
+        assert!(!output.status.success(), "git {args:?} went through");
+    }
+
     pub fn commit_file(&self, relative: &str, content: &str, message: &str) -> String {
         self.write(relative, content);
         self.commit(message)

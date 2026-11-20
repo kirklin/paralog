@@ -40,6 +40,25 @@ pub fn blob_in_commit(
         .map(|entry| entry.object_id()))
 }
 
+/// `stored`, a file as Git stores it, the way Git writes it to the working tree at `path`:
+/// with the repository's filters, such as line ending conversion, applied.
+pub fn worktree_form(repo: &gix::Repository, path: &str, stored: &[u8]) -> Result<Vec<u8>> {
+    let (mut pipeline, _) = repo
+        .filter_pipeline(None)
+        .context("the filters of the repository can be read")?;
+    let mut converted = pipeline
+        .convert_to_worktree(
+            stored,
+            gix::bstr::BStr::new(path.as_bytes()),
+            Default::default(),
+        )
+        .with_context(|| format!("{path} can be converted for the working tree"))?;
+    let mut bytes = Vec::new();
+    std::io::Read::read_to_end(&mut converted, &mut bytes)
+        .with_context(|| format!("{path} can be converted for the working tree"))?;
+    Ok(bytes)
+}
+
 /// The bytes of `path` in the working tree at `root`, or `None` when the file is gone.
 pub fn worktree_file(root: &Path, path: &str) -> Result<Option<Vec<u8>>> {
     let full = root.join(path);

@@ -46,14 +46,8 @@ pub fn messages_matching(
 pub fn commits_touching(repo: &Repo, commits: &[ObjectId], paths: &[String]) -> Result<Vec<bool>> {
     let paths: Vec<Vec<String>> = paths
         .iter()
-        .map(|path| {
-            path.trim_matches('/')
-                .split('/')
-                .filter(|part| !part.is_empty())
-                .map(str::to_owned)
-                .collect()
-        })
-        .filter(|parts: &Vec<String>| !parts.is_empty())
+        .map(|path| path_parts(path))
+        .filter(|parts| !parts.is_empty())
         .collect();
     if paths.is_empty() {
         return Ok(vec![true; commits.len()]);
@@ -62,10 +56,7 @@ pub fn commits_touching(repo: &Repo, commits: &[ObjectId], paths: &[String]) -> 
         .par_chunks(CHUNK)
         .map(|chunk| -> Result<Vec<bool>> {
             let gix = repo.gix();
-            let mut walker = PathWalker {
-                repo: &gix,
-                children: FxHashMap::default(),
-            };
+            let mut walker = PathWalker::new(&gix);
             chunk
                 .iter()
                 .map(|id| {
@@ -106,13 +97,30 @@ pub fn commits_touching(repo: &Repo, commits: &[ObjectId], paths: &[String]) -> 
 
 /// Looks up entries below trees, remembering every lookup: consecutive commits share most of
 /// their trees, so most lookups are answered from memory.
-struct PathWalker<'a> {
+pub(crate) struct PathWalker<'a> {
     repo: &'a gix::Repository,
     children: FxHashMap<(ObjectId, String), Option<ObjectId>>,
 }
 
-impl PathWalker<'_> {
-    fn entry(&mut self, tree: ObjectId, path: &[String]) -> Result<Option<ObjectId>> {
+/// The parts of a path from the root of the working tree.
+pub(crate) fn path_parts(path: &str) -> Vec<String> {
+    path.trim_matches('/')
+        .split('/')
+        .filter(|part| !part.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+impl<'a> PathWalker<'a> {
+    pub(crate) fn new(repo: &'a gix::Repository) -> Self {
+        Self {
+            repo,
+            children: FxHashMap::default(),
+        }
+    }
+
+    /// What sits at `path` below `tree`: a blob, a tree or a submodule's commit.
+    pub(crate) fn entry(&mut self, tree: ObjectId, path: &[String]) -> Result<Option<ObjectId>> {
         let mut current = tree;
         for part in path {
             let key = (current, part.clone());

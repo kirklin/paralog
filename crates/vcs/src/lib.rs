@@ -1,8 +1,10 @@
+pub mod blame;
 pub mod changes;
 pub mod command;
 pub mod commit;
 pub mod content;
 pub mod diff;
+pub mod file_history;
 pub mod graph;
 pub mod history;
 pub mod merge;
