@@ -1,6 +1,5 @@
 use std::ops::Range;
 
-use chrono::{DateTime, Local};
 use gpui::{
     AnyElement, App, Context, Entity, EventEmitter, FocusHandle, Focusable, FontWeight,
     IntoElement, KeyContext, MouseButton, MouseDownEvent, Pixels, Point, Render, ScrollStrategy,
@@ -17,7 +16,7 @@ use super::StashCommand;
 use crate::commands::Command;
 use crate::diff::{DiffRequest, Source};
 use crate::file_icon::{change_color, file_icon};
-use crate::format::{relative_time, short_hash};
+use crate::format::{Times, short_hash};
 use crate::i18n::t;
 use crate::project::{Project, ProjectEvent};
 use crate::settings::StashDiff;
@@ -65,7 +64,6 @@ pub struct StashPanel {
     selected: Option<usize>,
     scroll: UniformListScrollHandle,
     popup: Option<Popup>,
-    now: DateTime<Local>,
     focus_handle: FocusHandle,
     _subscription: Subscription,
 }
@@ -94,7 +92,6 @@ impl StashPanel {
             selected: None,
             scroll: UniformListScrollHandle::new(),
             popup: None,
-            now: Local::now(),
             focus_handle: cx.focus_handle(),
             _subscription: subscription,
         };
@@ -163,7 +160,6 @@ impl StashPanel {
         self.items = items;
         self.expanded
             .retain(|commit| self.items.iter().any(|item| item.entry.commit == *commit));
-        self.now = Local::now();
         self.rebuild_rows(cx);
         self.selected = chosen.and_then(|commit| {
             self.rows.iter().position(
@@ -428,13 +424,20 @@ impl StashPanel {
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
         let theme = cx.theme().clone();
+        let times = Times::current(cx);
         range
             .filter(|row| *row < self.rows.len())
-            .map(|row| self.render_row(row, &theme, cx))
+            .map(|row| self.render_row(row, &times, &theme, cx))
             .collect()
     }
 
-    fn render_row(&self, row: usize, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+    fn render_row(
+        &self,
+        row: usize,
+        times: &Times,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let selected = self.selected == Some(row);
         let base = div()
             .id(("stash-row", row))
@@ -498,10 +501,13 @@ impl StashPanel {
                 })
                 .child(
                     div()
+                        .id(("stash-date", row))
+                        .debug_selector(move || format!("stash-date-{row}"))
                         .flex_none()
                         .text_size(px(12.))
                         .text_color(theme.text_muted)
-                        .child(relative_time(stash.entry.time, self.now)),
+                        .tooltip(times.tooltip_view(stash.entry.time))
+                        .child(times.relative(stash.entry.time)),
                 )
                 .into_any_element()
             }

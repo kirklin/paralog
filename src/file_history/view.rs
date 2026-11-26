@@ -2,7 +2,6 @@ use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use chrono::{DateTime, Local};
 use gpui::{
     AnyElement, App, AppContext as _, ClickEvent, ClipboardItem, Context, Entity, EventEmitter,
     FocusHandle, Focusable, FontWeight, IntoElement, KeyContext, MouseButton, MouseDownEvent,
@@ -19,15 +18,16 @@ use super::FileCommand;
 use crate::commands::Command;
 use crate::diff::view::DiffViewEvent;
 use crate::diff::{DiffRequest, DiffView, Source};
-use crate::format::{relative_time, short_hash};
+use crate::format::{Times, short_hash};
 use crate::i18n::{fill, t};
 use crate::log::details::{DetailsEvent, DetailsPanel};
 use crate::log::signatures::{self, Signatures};
 use crate::log::view::{
-    AUTHOR_WIDTH, CommitKey, DATE_WIDTH, HASH_WIDTH, LogView, SIGNATURE_WIDTH, fitting_columns,
+    AUTHOR_WIDTH, CommitKey, DATE_WIDTH, HASH_WIDTH, LogView, SECONDARY_DATE_WIDTH,
+    SIGNATURE_WIDTH, Shown, fitting_columns,
 };
 use crate::project::{Project, ProjectEvent};
-use crate::settings::{Columns, PreviewPlace};
+use crate::settings::PreviewPlace;
 
 const ROW_HEIGHT: Pixels = px(26.);
 const MIN_LIST_HEIGHT: Pixels = px(96.);
@@ -88,7 +88,6 @@ pub struct FileHistoryView {
     /// How tall the details below the list are.
     details_height: Pixels,
     resize_from: Pixels,
-    now: DateTime<Local>,
     cancel: Arc<AtomicBool>,
     popup: Option<Popup>,
     focus_handle: FocusHandle,
@@ -151,7 +150,6 @@ impl FileHistoryView {
             preview_width: px(480.),
             details_height: px(220.),
             resize_from: px(260.),
-            now: Local::now(),
             cancel: Arc::new(AtomicBool::new(false)),
             popup: None,
             focus_handle: cx.focus_handle(),
@@ -233,7 +231,6 @@ impl FileHistoryView {
                                 rows.iter().position(|row| row.revision.commit == commit)
                             })
                             .or((!rows.is_empty()).then_some(0));
-                        this.now = Local::now();
                         this.state = State::Ready(rows);
                         this.show_preview(cx);
                         this.show_details(cx);
@@ -502,8 +499,9 @@ impl FileHistoryView {
         };
         let width = self.scroll.0.borrow().base_handle.bounds().size.width;
         let room = width - name_width.unwrap_or(px(0.));
-        let columns = fitting_columns(settings.columns, room);
-        if columns.signature {
+        let times = Times::current(cx);
+        let shown = fitting_columns(settings.columns, times.secondary_zone().is_some(), room);
+        if shown.columns.signature {
             let count = self.rows().len();
             let around = range.start.saturating_sub(signatures::AROUND)
                 ..(range.end + signatures::AROUND).min(count);
@@ -523,7 +521,8 @@ impl FileHistoryView {
                 .want(commits, &repos, |this: &mut Self| &mut this.signatures, cx);
         }
         let shape = RowShape {
-            columns,
+            shown,
+            times,
             paths,
             name_width,
             commit_time,
@@ -605,7 +604,12 @@ impl FileHistoryView {
         } else {
             item.author_time
         };
-        let columns = shape.columns;
+        let columns = shape.shown.columns;
+        let secondary_date = shape
+            .shown
+            .secondary_date
+            .then(|| shape.times.secondary(time))
+            .flatten();
         let signature = columns.signature.then(|| {
             self.signatures
                 .get(self.repo, &item.revision.commit)
@@ -695,13 +699,29 @@ impl FileHistoryView {
                     .when(columns.date, |this| {
                         this.child(
                             div()
+                                .id(("history-date", row))
                                 .debug_selector(move || format!("history-date-{row}"))
                                 .flex_none()
                                 .w(DATE_WIDTH)
                                 .pr(px(12.))
                                 .truncate()
                                 .text_color(theme.text_muted)
-                                .child(relative_time(time, self.now)),
+                                .tooltip(shape.times.tooltip_view(time))
+                                .child(shape.times.relative(time)),
+                        )
+                    })
+                    .when_some(secondary_date, |this, secondary_date| {
+                        this.child(
+                            div()
+                                .id(("history-secondary-date", row))
+                                .debug_selector(move || format!("history-secondary-date-{row}"))
+                                .flex_none()
+                                .w(SECONDARY_DATE_WIDTH)
+                                .pr(px(12.))
+                                .truncate()
+                                .text_color(theme.text_muted)
+                                .tooltip(shape.times.tooltip_view(time))
+                                .child(secondary_date),
                         )
                     })
                     .when_some(signature, |this, signature| {
@@ -732,10 +752,11 @@ impl FileHistoryView {
     }
 }
 
-/// What the rows in view share: the columns that fit, the paths the file had and how wide
-/// their names are, and which time dates the commits.
+/// What the rows in view share: the columns that fit, what their times are read against,
+/// the paths the file had and how wide their names are, and which time dates the commits.
 struct RowShape {
-    columns: Columns,
+    shown: Shown,
+    times: Times,
     paths: Vec<String>,
     /// The width of the column of file names, while it shows.
     name_width: Option<Pixels>,

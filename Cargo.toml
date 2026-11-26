@@ -11,12 +11,14 @@ publish = false
 anyhow = "1.0.104"
 bstr = "1.14.0"
 chrono = "0.4.45"
+chrono-tz = { version = "0.10.4", features = ["serde"] }
 csv = "1.4.0"
 directories = "6.0.0"
 getrandom = "0.4.3"
 gix = { version = "0.90.0", features = ["blame"] }
 gpui = { package = "gpui-pre", version = "=0.3.13" }
 gpui_platform = { package = "gpui-pre-platform", version = "=0.3.13", features = ["font-kit", "runtime_shaders", "wayland", "x11"] }
+iana-time-zone = "0.1.65"
 image = { version = "0.25.10", default-features = false, features = ["png"] }
 imara-diff = "0.2.0"
 lucide-icons = "1.76.0"
@@ -48,10 +50,12 @@ publish.workspace = true
 [dependencies]
 anyhow.workspace = true
 chrono.workspace = true
+chrono-tz.workspace = true
 directories.workspace = true
 getrandom.workspace = true
 gpui.workspace = true
 gpui_platform.workspace = true
+iana-time-zone.workspace = true
 notify.workspace = true
 regex.workspace = true
 rustc-hash.workspace = true

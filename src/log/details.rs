@@ -1,7 +1,6 @@
 use std::ops::Range;
 use std::sync::Arc;
 
-use chrono::Local;
 use gpui::{
     AnyElement, App, ClipboardItem, Context, Entity, EventEmitter, FocusHandle, Focusable,
     FontWeight, IntoElement, KeyContext, Length, MouseButton, MouseDownEvent, Pixels, Point,
@@ -21,7 +20,7 @@ use crate::commands::Command;
 use crate::diff::{DiffRequest, Source};
 use crate::file_history::FileCommand;
 use crate::file_icon::{change_color, file_icon};
-use crate::format::{absolute_time, short_hash};
+use crate::format::{Times, short_hash};
 use crate::i18n::{fill, t};
 use crate::path_tree::{self, PathRow};
 use crate::project::Project;
@@ -683,9 +682,8 @@ impl DetailsPanel {
             .into_any_element()
     }
 
-    fn render_message(&self, info: &CommitInfo, theme: &Theme) -> AnyElement {
+    fn render_message(&self, info: &CommitInfo, times: &Times, theme: &Theme) -> AnyElement {
         let details = &info.details;
-        let now = Local::now();
         let hash = details.id.to_hex().to_string();
         let author = fill(
             t().details_by,
@@ -694,7 +692,7 @@ impl DetailsPanel {
                     "name",
                     &format!("{} <{}>", details.author.name, details.author.email),
                 ),
-                ("date", &absolute_time(details.author.time, now)),
+                ("date", &times.absolute(details.author.time)),
             ],
         );
         let committer = (details.committer.name != details.author.name
@@ -705,7 +703,7 @@ impl DetailsPanel {
                     t().details_committed_by,
                     &[
                         ("name", &details.committer.name),
-                        ("date", &absolute_time(details.committer.time, now)),
+                        ("date", &times.absolute(details.committer.time)),
                     ],
                 )
             });
@@ -821,8 +819,18 @@ impl DetailsPanel {
                                 },
                             ),
                     )
-                    .child(author)
-                    .when_some(committer, |this, committer| this.child(committer))
+                    .child(
+                        div()
+                            .debug_selector(|| "details-author".to_owned())
+                            .child(author),
+                    )
+                    .when_some(committer, |this, committer| {
+                        this.child(
+                            div()
+                                .debug_selector(|| "details-committer".to_owned())
+                                .child(committer),
+                        )
+                    })
                     .child(branches),
             )
             .into_any_element()
@@ -1025,7 +1033,7 @@ impl Render for DetailsPanel {
             State::Loading if self.files.is_empty() => return placeholder(t().loading.to_owned()),
             State::Failed(error) => return placeholder(error.clone()),
             State::Loading => None,
-            State::Single(info) => Some(self.render_message(info, &theme)),
+            State::Single(info) => Some(self.render_message(info, &Times::current(cx), &theme)),
             State::Multiple(count) => Some(
                 div()
                     .p(px(14.))

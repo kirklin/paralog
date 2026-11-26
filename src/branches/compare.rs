@@ -4,7 +4,6 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use anyhow::Result;
-use chrono::{DateTime, Local};
 use gpui::{
     AnyElement, App, AppContext as _, Context, Entity, EventEmitter, FocusHandle, Focusable,
     FontWeight, IntoElement, KeyContext, Pixels, Render, ScrollStrategy, SharedString,
@@ -18,7 +17,7 @@ use vcs::status::Status;
 use super::RefTarget;
 use crate::commands::Command;
 use crate::diff::{DiffRequest, Source};
-use crate::format::{relative_time, short_hash};
+use crate::format::{Times, short_hash};
 use crate::i18n::{fill, t};
 use crate::log::details::{DetailsEvent, DetailsPanel};
 use crate::log::model::{LogData, RefKind};
@@ -73,7 +72,6 @@ pub struct CompareView {
     details: Entity<DetailsPanel>,
     scroll: UniformListScrollHandle,
     focus_handle: FocusHandle,
-    now: DateTime<Local>,
     _subscription: Subscription,
 }
 
@@ -119,7 +117,6 @@ impl CompareView {
             details,
             scroll: UniformListScrollHandle::new(),
             focus_handle: cx.focus_handle(),
-            now: Local::now(),
             _subscription: subscription,
         };
         if let Some(first) = view
@@ -194,13 +191,20 @@ impl CompareView {
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
         let theme = cx.theme().clone();
+        let times = Times::current(cx);
         range
             .filter(|row| *row < self.rows.len())
-            .map(|row| self.render_row(row, &theme, cx))
+            .map(|row| self.render_row(row, &times, &theme, cx))
             .collect()
     }
 
-    fn render_row(&self, row: usize, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+    fn render_row(
+        &self,
+        row: usize,
+        times: &Times,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let base = div()
             .id(("compare-row", row))
             .debug_selector(move || format!("compare-row-{row}"))
@@ -265,12 +269,27 @@ impl CompareView {
                     )
                     .child(
                         div()
+                            .id(("compare-date", row))
                             .flex_none()
                             .w(px(120.))
                             .truncate()
                             .text_color(theme.text_muted)
-                            .child(relative_time(commit.author_time, self.now)),
+                            .tooltip(times.tooltip_view(commit.author_time))
+                            .child(times.relative(commit.author_time)),
                     )
+                    .when_some(times.secondary(commit.author_time), |this, secondary| {
+                        this.child(
+                            div()
+                                .id(("compare-secondary-date", row))
+                                .debug_selector(move || format!("compare-secondary-date-{row}"))
+                                .flex_none()
+                                .w(px(160.))
+                                .truncate()
+                                .text_color(theme.text_muted)
+                                .tooltip(times.tooltip_view(commit.author_time))
+                                .child(secondary),
+                        )
+                    })
                     .on_click(cx.listener(move |this, _, window, cx| {
                         window.focus(&this.focus_handle, cx);
                         this.select(row, cx)

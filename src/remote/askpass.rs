@@ -167,10 +167,11 @@ pub fn is_secret(prompt: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::i18n::{Locale, set_locale};
+    use crate::i18n::{LANGUAGE_LOCK, Locale, set_locale};
 
     #[test]
     fn prompts_read_in_the_interface_language() {
+        let _language = LANGUAGE_LOCK.lock().unwrap();
         set_locale(Locale::ZhCn);
         assert_eq!(
             describe("Username for 'https://github.com': "),

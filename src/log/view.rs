@@ -7,7 +7,6 @@ use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use chrono::{DateTime, Local};
 use gpui::{
     AnyElement, App, Bounds, ClickEvent, ClipboardItem, Context, Entity, EventEmitter, FocusHandle,
     Focusable, FontWeight, IntoElement, KeyBinding, KeyContext, MouseButton, MouseDownEvent,
@@ -26,7 +25,7 @@ use super::model::{LabelGroup, LogData, LogOptions, LogSnapshot, RefKind, group_
 use super::signatures::{self, Signatures};
 use crate::branches::menu::CommandHandler;
 use crate::diff::{DiffRequest, DiffView};
-use crate::format::{relative_time, short_hash};
+use crate::format::{Times, short_hash};
 use crate::history::menu::{LogActions, Selection, commit_menu};
 use crate::i18n::{fill, t};
 use crate::project::{Project, ProjectEvent};
@@ -50,6 +49,8 @@ const MIN_SUBJECT_WIDTH: Pixels = px(180.);
 const MIN_PANEL_WIDTH: Pixels = px(160.);
 pub const AUTHOR_WIDTH: Pixels = px(132.);
 pub const DATE_WIDTH: Pixels = px(156.);
+/// The date in the secondary time zone, after the city it is named by.
+pub const SECONDARY_DATE_WIDTH: Pixels = px(176.);
 pub const HASH_WIDTH: Pixels = px(80.);
 pub const SIGNATURE_WIDTH: Pixels = px(26.);
 /// How many labels a commit shows before the rest are counted.
@@ -62,41 +63,57 @@ pub struct CommitKey {
     pub id: ObjectId,
 }
 
-/// Of the columns the settings ask for, those that fit beside the subject in `room`: the
-/// hash gives way first, then the date, then the author.
-pub fn fitting_columns(wanted: Columns, room: Pixels) -> Columns {
-    let mut columns = wanted;
-    let width = |columns: &Columns| {
+/// The columns that show beside the subject.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Shown {
+    pub columns: Columns,
+    /// The date in the secondary time zone, after the date on the device.
+    pub secondary_date: bool,
+}
+
+/// Of the columns the settings ask for, those that fit beside the subject in `room`, with
+/// the date in the secondary time zone after the date while that zone shows: the hash
+/// gives way first, then the secondary date, then the date, then the author.
+pub fn fitting_columns(wanted: Columns, secondary: bool, room: Pixels) -> Shown {
+    let mut shown = Shown {
+        columns: wanted,
+        secondary_date: secondary && wanted.date,
+    };
+    let width = |shown: &Shown| {
         let mut width = MIN_SUBJECT_WIDTH;
-        if columns.author {
+        if shown.columns.author {
             width += AUTHOR_WIDTH;
         }
-        if columns.date {
+        if shown.columns.date {
             width += DATE_WIDTH;
         }
-        if columns.hash {
+        if shown.secondary_date {
+            width += SECONDARY_DATE_WIDTH;
+        }
+        if shown.columns.hash {
             width += HASH_WIDTH;
         }
-        if columns.signature {
+        if shown.columns.signature {
             width += SIGNATURE_WIDTH;
         }
         width
     };
     // Before the first frame the width is unknown, and every column shows.
     if room <= px(0.) {
-        return columns;
+        return shown;
     }
     for drop in [
-        |columns: &mut Columns| columns.hash = false,
-        |columns: &mut Columns| columns.date = false,
-        |columns: &mut Columns| columns.author = false,
+        |shown: &mut Shown| shown.columns.hash = false,
+        |shown: &mut Shown| shown.secondary_date = false,
+        |shown: &mut Shown| shown.columns.date = false,
+        |shown: &mut Shown| shown.columns.author = false,
     ] {
-        if width(&columns) <= room {
+        if width(&shown) <= room {
             break;
         }
-        drop(&mut columns);
+        drop(&mut shown);
     }
-    columns
+    shown
 }
 
 /// The name of the author of `commit`, marked with `*` when someone else committed it.
@@ -152,7 +169,6 @@ pub struct LogView {
     cursor_row: Option<usize>,
     scroll: UniformListScrollHandle,
     focus_handle: FocusHandle,
-    now: DateTime<Local>,
     building: Option<Task<()>>,
     filters: LogFilters,
     text_filter: Entity<TextInput>,
@@ -269,7 +285,6 @@ impl LogView {
             cursor_row: None,
             scroll: UniformListScrollHandle::new(),
             focus_handle: cx.focus_handle(),
-            now: Local::now(),
             building: None,
             filters: LogFilters::default(),
             text_filter,
@@ -436,7 +451,6 @@ impl LogView {
     fn set_snapshot(&mut self, snapshot: Arc<LogSnapshot>, cx: &mut Context<Self>) {
         let first_load = self.snapshot.is_none();
         self.snapshot = Some(snapshot.clone());
-        self.now = Local::now();
         if first_load && self.selected.is_empty() {
             let head_row = snapshot
                 .data
@@ -686,8 +700,9 @@ impl LogView {
         } else {
             width - graph
         };
-        let columns = fitting_columns(settings.columns, room);
-        if columns.signature {
+        let times = Times::current(cx);
+        let shown = fitting_columns(settings.columns, times.secondary_zone().is_some(), room);
+        if shown.columns.signature {
             let around = range.start.saturating_sub(signatures::AROUND)
                 ..(range.end + signatures::AROUND).min(snapshot.len());
             let commits: Vec<(usize, ObjectId)> = around
@@ -707,7 +722,7 @@ impl LogView {
                 .want(commits, &repos, |this: &mut Self| &mut this.signatures, cx);
         }
         range
-            .map(|row| self.render_row(row, &snapshot, graph, columns, settings, &theme, cx))
+            .map(|row| self.render_row(row, &snapshot, graph, shown, settings, &times, &theme, cx))
             .collect()
     }
 
@@ -745,11 +760,13 @@ impl LogView {
         row: usize,
         snapshot: &Arc<LogSnapshot>,
         graph: Pixels,
-        columns: Columns,
+        shown: Shown,
         settings: LogSettings,
+        times: &Times,
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let columns = shown.columns;
         let (repo, commit) = snapshot.commit(row);
         let node = snapshot.node(row);
         let is_head = snapshot.data.heads.get(repo).copied().flatten() == Some(node);
@@ -766,7 +783,11 @@ impl LogView {
         } else {
             commit.author_time
         };
-        let date: SharedString = relative_time(time, self.now).into();
+        let date: SharedString = times.relative(time).into();
+        let secondary_date = shown
+            .secondary_date
+            .then(|| times.secondary(time))
+            .flatten();
         let hash: SharedString = short_hash(&commit.id, 8).into();
         let signature = columns
             .signature
@@ -882,13 +903,29 @@ impl LogView {
             .when(columns.date, |this| {
                 this.child(
                     div()
+                        .id(("log-date", row))
                         .debug_selector(move || format!("log-date-{row}"))
                         .flex_none()
                         .w(DATE_WIDTH)
                         .pr(px(12.))
                         .truncate()
                         .text_color(theme.text_muted)
+                        .tooltip(times.tooltip_view(time))
                         .child(date),
+                )
+            })
+            .when_some(secondary_date, |this, secondary_date| {
+                this.child(
+                    div()
+                        .id(("log-secondary-date", row))
+                        .debug_selector(move || format!("log-secondary-date-{row}"))
+                        .flex_none()
+                        .w(SECONDARY_DATE_WIDTH)
+                        .pr(px(12.))
+                        .truncate()
+                        .text_color(theme.text_muted)
+                        .tooltip(times.tooltip_view(time))
+                        .child(secondary_date),
                 )
             })
             .when_some(signature, |this, signature| {

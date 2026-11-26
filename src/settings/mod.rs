@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context as _, Result};
+use chrono_tz::Tz;
 use gpui::{
     App, BorrowAppContext as _, Bounds, Global, Pixels, Task, Window, WindowBounds, point, px, size,
 };
@@ -41,6 +42,9 @@ pub struct Settings {
     pub code_font_size: f32,
     /// The language of the interface; the system's when unset.
     pub language: Option<Locale>,
+    /// The time zone the user lives by, whose times show beside the device's wherever the
+    /// two read differently.
+    pub secondary_time_zone: Option<Tz>,
     /// The Git program; `git` from the search path when unset.
     pub git: Option<PathBuf>,
     /// Whether the projects open when the app quit open again when it starts.
@@ -332,6 +336,7 @@ impl Default for Settings {
             code_theme: CodeTheme::default(),
             code_font_size: DEFAULT_CODE_FONT_SIZE,
             language: None,
+            secondary_time_zone: None,
             git: None,
             reopen_projects: true,
             reopen_once: false,

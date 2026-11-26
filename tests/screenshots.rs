@@ -174,6 +174,12 @@ fn main() {
                 .iter()
                 .any(|filter| name.starts_with(filter.as_str()))
     };
+    if wanted("time-zones") {
+        // The secondary time zone shows only away from it, so the computer is in New York,
+        // as a traveller from Beijing finds it.
+        // SAFETY: no other thread runs yet to read the environment.
+        unsafe { std::env::set_var("TZ", "America/New_York") };
+    }
     let output = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("screenshots");
     std::fs::create_dir_all(&output).expect("the screenshot folder can be created");
 
@@ -802,6 +808,48 @@ fn main() {
             }
             harness.close(window);
         }
+    }
+
+    if wanted("time-zones") {
+        let beijing: chrono_tz::Tz = "Asia/Shanghai".parse().unwrap();
+        harness.cx.update(|cx| {
+            paralog::settings::update(cx, |settings| settings.secondary_time_zone = Some(beijing))
+        });
+        for variant in &VARIANTS {
+            let fixture = Fixture::project();
+            let window = harness.open(fixture.path(), variant);
+            harness.capture(window, "scratch");
+            harness.capture(window, &format!("time-zones-log-{}", variant.suffix));
+            harness
+                .cx
+                .update(|cx| {
+                    window.update(cx, |workspace, window, cx| {
+                        workspace.open_settings(window, cx);
+                        let dialog = workspace.modal_view::<SettingsDialog>().unwrap();
+                        dialog.update(cx, |dialog, cx| dialog.select(Category::System, cx));
+                    })
+                })
+                .expect("the window is open");
+            harness.cx.run_until_parked();
+            harness.capture(window, "scratch");
+            harness.capture(window, &format!("time-zones-settings-{}", variant.suffix));
+            harness
+                .cx
+                .update(|cx| {
+                    window.update(cx, |workspace, window, cx| {
+                        let dialog = workspace.modal_view::<SettingsDialog>().unwrap();
+                        dialog.update(cx, |dialog, cx| dialog.open_time_zones(window, cx));
+                    })
+                })
+                .expect("the window is open");
+            harness.cx.run_until_parked();
+            harness.capture(window, "scratch");
+            harness.capture(window, &format!("time-zones-picker-{}", variant.suffix));
+            harness.close(window);
+        }
+        harness.cx.update(|cx| {
+            paralog::settings::update(cx, |settings| settings.secondary_time_zone = None)
+        });
     }
 
     if wanted("file-history") {

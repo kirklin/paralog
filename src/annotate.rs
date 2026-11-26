@@ -16,7 +16,7 @@ use crate::commands::Command;
 use crate::diff::{DiffRequest, Source};
 use crate::editor::{CodeEditor, CodeEditorEvent, LineMark, Note, Notes};
 use crate::file_history::FileCommand;
-use crate::format::{absolute_time, short_hash};
+use crate::format::{Times, short_hash};
 use crate::i18n::{fill, t};
 use crate::project::{Project, ProjectEvent};
 
@@ -490,7 +490,7 @@ impl AnnotateView {
                             short_hash(&commit.id, 8),
                             commit.author,
                             commit.email,
-                            absolute_time(commit.time, Local::now()),
+                            Times::current(cx).absolute(commit.time),
                         )),
                 )
                 .when_some(commit.path.clone(), |this, path| {

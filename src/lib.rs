@@ -23,18 +23,21 @@ pub mod revision;
 pub mod settings;
 pub mod stash;
 pub mod text_selection;
+pub mod time_zone;
 pub mod welcome;
 pub mod windows;
 pub mod workspace;
 pub mod worktrees;
 
 use std::path::PathBuf;
+use std::time::Duration;
 
+use chrono::Utc;
 use gpui::App;
 
 /// Reads the settings kept in `settings_file`, then sets up fonts, colors, keys, the
-/// interface language, the tracking of windows and the menu bar. Call once before opening
-/// windows.
+/// interface language, the tracking of windows, the menu bar and the times windows show.
+/// Call once before opening windows.
 pub fn init(cx: &mut App, settings_file: PathBuf) {
     ui::init(cx);
     settings::init(settings_file, cx);
@@ -52,4 +55,21 @@ pub fn init(cx: &mut App, settings_file: PathBuf) {
     i18n::set_locale(language.unwrap_or_else(i18n::system_locale));
     windows::init(cx);
     menus::init(cx);
+    keep_times_current(cx);
+}
+
+/// Draws every window again as each minute begins, so that times such as "5 minutes ago"
+/// move on, and every time follows the system once the computer arrives in another time
+/// zone.
+fn keep_times_current(cx: &mut App) {
+    cx.spawn(async move |cx| {
+        loop {
+            let into_minute = Utc::now().timestamp().rem_euclid(60) as u64;
+            cx.background_executor()
+                .timer(Duration::from_secs(60 - into_minute))
+                .await;
+            cx.update(|cx| cx.refresh_windows());
+        }
+    })
+    .detach();
 }

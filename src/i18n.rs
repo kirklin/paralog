@@ -9,6 +9,10 @@ pub enum Locale {
 
 static LOCALE: AtomicU8 = AtomicU8::new(0);
 
+/// Held by tests that change the language, so that they don't change it under each other.
+#[cfg(test)]
+pub static LANGUAGE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 pub fn set_locale(locale: Locale) {
     LOCALE.store(locale as u8, Ordering::Relaxed);
 }
@@ -501,6 +505,13 @@ pub struct Strings {
     pub chinese: &'static str,
     pub english: &'static str,
     pub language_restart: &'static str,
+    pub time_zone: &'static str,
+    pub device_time_zone: &'static str,
+    pub device_time_zone_hint: &'static str,
+    pub secondary_time_zone: &'static str,
+    pub secondary_time_zone_hint: &'static str,
+    pub no_time_zone: &'static str,
+    pub search_time_zones: &'static str,
     pub reopen_projects: &'static str,
     pub git_path: &'static str,
     pub test_git: &'static str,
@@ -861,6 +872,10 @@ pub struct Strings {
     pub yesterday: &'static str,
     pub date_this_year: &'static str,
     pub date_other_year: &'static str,
+    pub today: &'static str,
+    pub zone_time: &'static str,
+    pub time_with_zone: &'static str,
+    pub time_with_secondary: &'static str,
 }
 
 pub static ZH_CN: Strings = Strings {
@@ -1310,6 +1325,13 @@ pub static ZH_CN: Strings = Strings {
     chinese: "简体中文",
     english: "English",
     language_restart: "更改语言后需要重启",
+    time_zone: "时区",
+    device_time_zone: "当前设备时区",
+    device_time_zone_hint: "跟随系统设置，到了其他时区会自动更新",
+    secondary_time_zone: "辅助时区",
+    secondary_time_zone_hint: "和设备时区不同时，提交时间旁边会同时显示辅助时区的时间",
+    no_time_zone: "无",
+    search_time_zones: "搜索时区...",
     reopen_projects: "启动时打开上次的项目",
     git_path: "Git 程序路径",
     test_git: "测试",
@@ -1670,6 +1692,10 @@ pub static ZH_CN: Strings = Strings {
     yesterday: "昨天 {time}",
     date_this_year: "{month}月{day}日 {time}",
     date_other_year: "{year}年{month}月{day}日 {time}",
+    today: "今天 {time}",
+    zone_time: "{city} {time}",
+    time_with_zone: "{time}（{zone}）",
+    time_with_secondary: "{time}（{secondary}）",
 };
 
 pub static EN: Strings = Strings {
@@ -2119,6 +2145,13 @@ pub static EN: Strings = Strings {
     chinese: "简体中文",
     english: "English",
     language_restart: "A new language shows after a restart",
+    time_zone: "Time zone",
+    device_time_zone: "Device time zone",
+    device_time_zone_hint: "Follows the system setting and changes when you arrive in another time zone",
+    secondary_time_zone: "Secondary time zone",
+    secondary_time_zone_hint: "When it differs from the device time zone, commit times also show in it",
+    no_time_zone: "None",
+    search_time_zones: "Search time zones...",
     reopen_projects: "Reopen projects on startup",
     git_path: "Path to Git",
     test_git: "Test",
@@ -2479,6 +2512,10 @@ pub static EN: Strings = Strings {
     yesterday: "Yesterday {time}",
     date_this_year: "{month_name} {day}, {time}",
     date_other_year: "{month_name} {day}, {year}, {time}",
+    today: "Today {time}",
+    zone_time: "{city} {time}",
+    time_with_zone: "{time} ({zone})",
+    time_with_secondary: "{time} ({secondary})",
 };
 
 #[cfg(test)]

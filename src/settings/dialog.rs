@@ -6,15 +6,17 @@ mod log_page;
 use std::path::PathBuf;
 use std::rc::Rc;
 
+use chrono::Utc;
+use chrono_tz::Tz;
 use gpui::{
-    App, AppContext as _, Context, DismissEvent, Div, Entity, EventEmitter, FocusHandle, Focusable,
-    FontWeight, IntoElement, KeyContext, Render, SharedString, Subscription, Task, Window, div,
-    prelude::*, px,
+    App, AppContext as _, Bounds, Context, DismissEvent, Div, Entity, EventEmitter, FocusHandle,
+    Focusable, FontWeight, IntoElement, KeyContext, Pixels, Render, SharedString, Subscription,
+    Task, Window, canvas, div, prelude::*, px,
 };
 use ui::{
     Accent, ActiveTheme, Appearance, Button, CODE_FONT_SIZES, CheckState, Checkbox, CodeTheme,
-    ColorPicker, ColorPickerEvent, FileStatus, Look, MODAL_PRIORITY, Popup, Radio, TextInput,
-    TextInputEvent, Theme, ThemeMode,
+    ColorPicker, ColorPickerEvent, FileStatus, Icon, IconName, Look, MODAL_PRIORITY, Picker,
+    PickerEvent, PickerOption, Popup, Radio, TextInput, TextInputEvent, Theme, ThemeMode,
 };
 
 use super::gpg::GpgSigning;
@@ -25,6 +27,7 @@ use super::{
 use crate::branches::dialogs::ConfirmDialog;
 use crate::i18n::{Locale, fill, t};
 use crate::project::Project;
+use crate::time_zone;
 
 /// A group of settings, listed on the left of the dialog.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -106,6 +109,9 @@ pub struct SettingsDialog {
     code_theme: CodeTheme,
     code_font_size: f32,
     language: Option<Locale>,
+    secondary_time_zone: Option<Tz>,
+    /// Where the box that picks the secondary time zone is, for the list to open under it.
+    time_zone_bounds: Bounds<Pixels>,
     reopen_projects: bool,
     commit: CommitSettings,
     push: PushSettings,
@@ -240,6 +246,8 @@ impl SettingsDialog {
             code_theme: settings.code_theme,
             code_font_size: settings.code_font_size,
             language: settings.language,
+            secondary_time_zone: settings.secondary_time_zone,
+            time_zone_bounds: Bounds::default(),
             reopen_projects: settings.reopen_projects,
             commit: settings.commit,
             push: settings.push,
@@ -305,6 +313,58 @@ impl SettingsDialog {
 
     pub fn set_language(&mut self, language: Option<Locale>, cx: &mut Context<Self>) {
         self.language = language;
+        cx.notify();
+    }
+
+    pub fn set_secondary_time_zone(&mut self, zone: Option<Tz>, cx: &mut Context<Self>) {
+        self.secondary_time_zone = zone;
+        cx.notify();
+    }
+
+    /// Lists the time zones under their box, to pick the secondary one or none.
+    pub fn open_time_zones(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let now = Utc::now();
+        let options: Vec<PickerOption> = std::iter::once(PickerOption::new("", t().no_time_zone))
+            .chain(time_zone::choices(now).into_iter().map(|zone| {
+                PickerOption::new(zone.name(), time_zone::label(zone, now)).detail(zone.name())
+            }))
+            .collect();
+        let chosen = vec![SharedString::from(
+            self.secondary_time_zone.map_or("", |zone| zone.name()),
+        )];
+        let picker = cx.new(|cx| {
+            Picker::new(
+                options,
+                chosen,
+                false,
+                t().search_time_zones,
+                t().no_search_results,
+                window,
+                cx,
+            )
+            .width(px(460.))
+        });
+        let subscription = cx.subscribe(&picker, |this, _, event: &PickerEvent, cx| {
+            let PickerEvent::Changed(values) = event;
+            if let Some(value) = values.first() {
+                let zone = (!value.is_empty()).then(|| {
+                    value
+                        .parse()
+                        .expect("the time zones listed are in the IANA database")
+                });
+                this.set_secondary_time_zone(zone, cx);
+            }
+        });
+        self.popup = Some(
+            Popup::below(
+                picker,
+                self.time_zone_bounds,
+                |this: &mut SettingsDialog| &mut this.popup,
+                window,
+                cx,
+            )
+            .keep(subscription),
+        );
         cx.notify();
     }
 
@@ -401,6 +461,7 @@ impl SettingsDialog {
             || self.code_theme != settings.code_theme
             || self.code_font_size != settings.code_font_size
             || self.language != settings.language
+            || self.secondary_time_zone != settings.secondary_time_zone
             || self.reopen_projects != settings.reopen_projects
             || global != settings.git
             || commit != settings.commit
@@ -459,6 +520,7 @@ impl SettingsDialog {
         let (accent, code_theme, code_font_size) =
             (self.accent, self.code_theme, self.code_font_size);
         let language = self.language;
+        let secondary_time_zone = self.secondary_time_zone;
         let reopen = self.reopen_projects;
         let (commit, push, remote) = (self.commit, self.push, self.remote);
         let (log, file_history) = (self.log, self.file_history);
@@ -471,6 +533,7 @@ impl SettingsDialog {
             settings.code_theme = code_theme;
             settings.code_font_size = code_font_size;
             settings.language = language;
+            settings.secondary_time_zone = secondary_time_zone;
             settings.reopen_projects = reopen;
             settings.git = program;
             settings.commit = commit;
@@ -652,18 +715,90 @@ impl SettingsDialog {
             .child(hint(t().language_restart, cx))
     }
 
-    fn render_system(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        div().flex().flex_col().gap(px(10.)).child(
-            Checkbox::new(
-                "settings-reopen-projects",
-                CheckState::from_bool(self.reopen_projects),
+    /// The device's time zone, which the system decides, and the box to pick the secondary
+    /// one from.
+    fn render_time_zones(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let theme = cx.theme().clone();
+        let now = Utc::now();
+        let field = || {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .w(px(420.))
+                .h(px(28.))
+                .px(px(8.))
+                .rounded(theme.radius)
+                .border_1()
+                .border_color(theme.border)
+        };
+        let label = |text: &'static str| div().text_color(theme.text_secondary).child(text);
+        let secondary = match self.secondary_time_zone {
+            Some(zone) => time_zone::label(zone, now),
+            None => t().no_time_zone.to_owned(),
+        };
+        let view = cx.entity();
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .child(label(t().device_time_zone))
+            .child(
+                field()
+                    .debug_selector(|| "settings-device-time-zone".to_owned())
+                    .bg(theme.hover)
+                    .text_color(theme.text_muted)
+                    .child(
+                        div()
+                            .flex_1()
+                            .truncate()
+                            .child(time_zone::label(time_zone::device(), now)),
+                    ),
             )
-            .label(t().reopen_projects)
-            .on_click(cx.listener(|this, _, _, cx| {
-                let reopen = !this.reopen_projects;
-                this.set_reopen_projects(reopen, cx)
-            })),
-        )
+            .child(hint(t().device_time_zone_hint, cx))
+            .child(div().h(px(4.)))
+            .child(label(t().secondary_time_zone))
+            .child(
+                field()
+                    .id("settings-secondary-time-zone")
+                    .debug_selector(|| "settings-secondary-time-zone".to_owned())
+                    .relative()
+                    .bg(theme.field)
+                    .cursor_pointer()
+                    .child(
+                        canvas(
+                            move |bounds, _, cx| {
+                                view.update(cx, |this, _| this.time_zone_bounds = bounds)
+                            },
+                            |_, _, _, _| {},
+                        )
+                        .absolute()
+                        .size_full(),
+                    )
+                    .child(div().flex_1().truncate().child(secondary))
+                    .child(Icon::new(IconName::ChevronDown).size(px(12.)))
+                    .on_click(cx.listener(|this, _, window, cx| this.open_time_zones(window, cx))),
+            )
+            .child(hint(t().secondary_time_zone_hint, cx))
+    }
+
+    fn render_system(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .child(
+                Checkbox::new(
+                    "settings-reopen-projects",
+                    CheckState::from_bool(self.reopen_projects),
+                )
+                .label(t().reopen_projects)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    let reopen = !this.reopen_projects;
+                    this.set_reopen_projects(reopen, cx)
+                })),
+            )
+            .child(group(t().time_zone, cx).child(self.render_time_zones(cx)))
     }
 
     /// A box that turns a setting on or off with `flip`.
