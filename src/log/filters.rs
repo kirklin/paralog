@@ -143,7 +143,7 @@ pub fn matching_nodes(
 /// The nodes the named branches and tags point at, in every repository that has them.
 fn branch_tips(data: &LogData, names: &[String]) -> Vec<u32> {
     let mut tips = Vec::new();
-    for (repo, history) in data.repos.iter().enumerate() {
+    for (repo, history) in data.histories() {
         let refs = &history.refs;
         for name in names {
             let target = if name == "HEAD" {

@@ -958,7 +958,7 @@ fn load(
         let branches = node
             .map(|node| data.containing_branches(node))
             .unwrap_or_default();
-        let repo_name = if data.repos.len() > 1 {
+        let repo_name = if data.has_several_histories() {
             data.repos[key.repo].name.clone()
         } else {
             SharedString::default()

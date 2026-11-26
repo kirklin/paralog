@@ -1,3 +1,4 @@
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use gpui::SharedString;
@@ -205,6 +206,9 @@ pub struct LogData {
     pub mainline: Vec<bool>,
     /// The node HEAD points at, per repository.
     pub heads: Vec<Option<u32>>,
+    /// For each repository, the one whose history stands for its own: itself, or the
+    /// repository it is another working tree of.
+    history_of: Vec<usize>,
     /// Per repository and store index, the node in the graph, `u32::MAX` for none.
     node_index: Vec<Vec<u32>>,
     /// Commits ahead of and behind the upstream, per repository and local branch name.
@@ -222,8 +226,21 @@ impl LogData {
         let mut heads = Vec::with_capacity(repos.len());
         let mut node_index = Vec::with_capacity(repos.len());
         let mut upstream_pairs = Vec::new();
+        let history_of = shared_histories(repos);
 
         for (repo_index, state) in repos.iter().enumerate() {
+            if history_of[repo_index] != repo_index {
+                // A working tree of a repository the graph holds already: what it has
+                // checked out is found once that repository is in.
+                histories.push(RepoHistory {
+                    name: state.repo.name().to_owned().into(),
+                    store: state.store.clone(),
+                    refs: state.refs.clone(),
+                });
+                node_index.push(Vec::new());
+                heads.push(None);
+                continue;
+            }
             let offset = nodes.len() as u32;
             let tips = state.refs.tips();
             let (local, local_nodes) = state.store.dag(&tips);
@@ -320,6 +337,15 @@ impl LogData {
             });
             node_index.push(node_of_index);
         }
+        for (repo_index, state) in repos.iter().enumerate() {
+            let shared = history_of[repo_index];
+            if shared != repo_index {
+                heads[repo_index] = state.refs.head.target().and_then(|target| {
+                    let index = repos[shared].store.index_of(&target)?;
+                    Some(node_index[shared][index as usize]).filter(|node| *node != u32::MAX)
+                });
+            }
+        }
         for list in labels.values_mut() {
             list.sort_by(|a, b| (!a.current, a.kind, &a.name).cmp(&(!b.current, b.kind, &b.name)));
         }
@@ -343,10 +369,25 @@ impl LogData {
             labels,
             mainline,
             heads,
+            history_of,
             node_index,
             tracking,
             children,
         }
+    }
+
+    /// The repositories whose history is in the graph, by their place in the project: every
+    /// one but the working trees of a repository that is in it already.
+    pub fn histories(&self) -> impl Iterator<Item = (usize, &RepoHistory)> {
+        self.repos
+            .iter()
+            .enumerate()
+            .filter(|(repo, _)| self.history_of[*repo] == *repo)
+    }
+
+    /// Whether the graph holds the history of more than one repository.
+    pub fn has_several_histories(&self) -> bool {
+        self.histories().nth(1).is_some()
     }
 
     /// The local and remote branches that contain `node`, current branch first.
@@ -370,14 +411,51 @@ impl LogData {
         (repo as usize, self.repos[repo as usize].store.row(index))
     }
 
-    /// The node of commit `id` in repository `repo`.
+    /// The node of commit `id` in repository `repo`, or in the repository `repo` is a
+    /// working tree of.
     pub fn node_of(&self, repo: usize, id: &vcs::ObjectId) -> Option<u32> {
-        let index = self.repos.get(repo)?.store.index_of(id)?;
+        let repo = *self.history_of.get(repo)?;
+        let index = self.repos[repo].store.index_of(id)?;
         self.node_index[repo]
             .get(index as usize)
             .copied()
             .filter(|node| *node != u32::MAX)
     }
+}
+
+/// For each repository, the one whose history stands for its own in the graph: itself, or
+/// the repository it shares its objects and branches with as another working tree. The main
+/// working tree stands for the others when the project holds it, the first of them
+/// otherwise. A working tree with a commit checked out that no branch or tag of the other
+/// reaches keeps its own history, so that the commit shows.
+fn shared_histories(repos: &[RepoState]) -> Vec<usize> {
+    let resolved = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let common: Vec<PathBuf> = repos
+        .iter()
+        .map(|state| resolved(state.repo.common_dir()))
+        .collect();
+    let mut first: FxHashMap<&Path, usize> = FxHashMap::default();
+    for (index, state) in repos.iter().enumerate() {
+        let is_main = resolved(state.repo.git_dir()) == common[index];
+        let entry = first.entry(common[index].as_path()).or_insert(index);
+        let main_already = resolved(repos[*entry].repo.git_dir()) == common[*entry];
+        if is_main && !main_already {
+            *entry = index;
+        }
+    }
+    repos
+        .iter()
+        .enumerate()
+        .map(|(index, state)| {
+            let shared = first[common[index].as_path()];
+            let holds_all = state
+                .refs
+                .tips()
+                .iter()
+                .all(|tip| repos[shared].store.index_of(tip).is_some());
+            if holds_all { shared } else { index }
+        })
+        .collect()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -417,7 +495,8 @@ impl LogSnapshot {
         };
         match keep {
             None => {
-                let order = graph::sort(&data.dag, options.sort);
+                let repos: Vec<u32> = data.nodes.iter().map(|(repo, _)| *repo as u32).collect();
+                let order = graph::sort_grouped(&data.dag, options.sort, Some(&repos));
                 let layout = graph::layout(
                     &data.dag,
                     order,
@@ -438,7 +517,12 @@ impl LogSnapshot {
                     .iter()
                     .map(|node| data.mainline[*node as usize])
                     .collect();
-                let order = graph::sort(&dag, options.sort);
+                // Each repository's history stays together: none runs through another's.
+                let repos: Vec<u32> = kept
+                    .iter()
+                    .map(|node| data.nodes[*node as usize].0 as u32)
+                    .collect();
+                let order = graph::sort_grouped(&dag, options.sort, Some(&repos));
                 let layout = graph::layout(&dag, order, &mainline, layout_options, LANE_COLORS);
                 let mut index = vec![u32::MAX; data.nodes.len()];
                 for (position, node) in kept.iter().enumerate() {

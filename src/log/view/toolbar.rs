@@ -571,9 +571,8 @@ impl LogView {
         let name = if me.as_deref() == Some(first.as_str()) {
             t().me.to_owned()
         } else {
-            data.repos
-                .iter()
-                .flat_map(|history| history.store.people())
+            data.histories()
+                .flat_map(|(_, history)| history.store.people())
                 .find(|person| person.email.to_lowercase() == *first)
                 .map(|person| person.name.clone())
                 .unwrap_or_else(|| first.clone())

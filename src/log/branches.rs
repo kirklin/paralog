@@ -97,7 +97,7 @@ pub fn collect_items(data: &LogData, project: &Project) -> Vec<BranchItem> {
             }),
         }
     };
-    for (repo, history) in data.repos.iter().enumerate() {
+    for (repo, history) in data.histories() {
         let refs = &history.refs;
         let current = refs.head.branch();
         for branch in &refs.branches {
@@ -258,11 +258,9 @@ impl BranchesPanel {
     pub fn set_data(&mut self, data: &Arc<LogData>, cx: &mut Context<Self>) {
         self.data = Some(data.clone());
         self.items = collect_items(data, self.project.read(cx));
-        self.multi_repo = data.repos.len() > 1;
+        self.multi_repo = data.has_several_histories();
         self.head = data
-            .repos
-            .iter()
-            .enumerate()
+            .histories()
             .filter_map(|(repo, history)| {
                 history
                     .refs
