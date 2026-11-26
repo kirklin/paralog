@@ -199,6 +199,7 @@ pub struct Strings {
     pub copy_path: &'static str,
     pub open_file: &'static str,
     pub include_change: &'static str,
+    pub exclude_change: &'static str,
     pub revert_change: &'static str,
 
     pub branch_popup_search: &'static str,
@@ -1016,6 +1017,7 @@ pub static ZH_CN: Strings = Strings {
     copy_path: "复制路径",
     open_file: "打开",
     include_change: "提交此更改",
+    exclude_change: "不提交此更改",
     revert_change: "回滚此更改",
 
     branch_popup_search: "搜索分支和操作",
@@ -1836,6 +1838,7 @@ pub static EN: Strings = Strings {
     copy_path: "Copy path",
     open_file: "Open",
     include_change: "Commit this change",
+    exclude_change: "Leave this change out of the commit",
     revert_change: "Revert this change",
 
     branch_popup_search: "Search branches and actions",

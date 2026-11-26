@@ -4,12 +4,15 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use gpui::{AnyWindowHandle, AppContext as _, HeadlessAppContext, WindowHandle, point, px, size};
+use gpui::{
+    AnyWindowHandle, AppContext as _, HeadlessAppContext, Modifiers, MouseMoveEvent, Pixels,
+    PlatformInput, Point, WindowHandle, point, px, size,
+};
 use paralog::about::{About, GitVersion};
 use paralog::branches::dialogs::{BlockedDialog, NewBranchDialog};
 use paralog::branches::{BranchCommand, Mode, RefTarget};
 use paralog::diff::model::{UnifiedRow, unified_rows};
-use paralog::diff::paint::SelectEvent;
+use paralog::diff::paint::{SelectEvent, Target};
 use paralog::diff::selection::Pane;
 use paralog::file_history::FileCommand;
 use paralog::history::dialogs::{MessageDialog, ResetDialog};
@@ -119,6 +122,44 @@ impl Harness {
             .save(self.output.join(format!("{name}.png")))
             .expect("the screenshot can be written");
         self.written += 1;
+    }
+
+    /// Moves the pointer to `position` in `window`.
+    fn move_pointer(&mut self, window: impl Into<AnyWindowHandle>, position: Point<Pixels>) {
+        self.cx
+            .update_window(window.into(), |_, window, cx| {
+                window.dispatch_event(
+                    PlatformInput::MouseMove(MouseMoveEvent {
+                        position,
+                        pressed_button: None,
+                        modifiers: Modifiers::none(),
+                    }),
+                    cx,
+                );
+            })
+            .expect("the window is open");
+        self.cx.run_until_parked();
+    }
+
+    /// Rests the pointer on `control` of the comparison beside the local changes, long
+    /// enough for its tooltip to show.
+    fn hover_control(&mut self, window: WindowHandle<Workspace>, control: Target) {
+        let area = self
+            .cx
+            .update(|cx| {
+                let preview = window
+                    .read(cx)
+                    .expect("the window is open")
+                    .commit_panel()
+                    .read(cx)
+                    .preview()
+                    .clone();
+                preview.read(cx).control_bounds(control)
+            })
+            .expect("the control is in view");
+        self.move_pointer(window, area.center());
+        self.cx.advance_clock(Duration::from_millis(600));
+        self.cx.run_until_parked();
     }
 
     fn close(&mut self, window: impl Into<AnyWindowHandle>) {
@@ -373,6 +414,16 @@ fn main() {
             });
             harness.capture(window, "scratch");
             harness.capture(window, &format!("changes-{}", variant.suffix));
+            harness.hover_control(window, Target::Revert(0));
+            harness.capture(window, "scratch");
+            harness.capture(window, &format!("changes-control-tip-{}", variant.suffix));
+            harness.hover_control(window, Target::Include(1));
+            harness.capture(window, "scratch");
+            harness.capture(
+                window,
+                &format!("changes-control-include-{}", variant.suffix),
+            );
+            harness.move_pointer(window, point(px(4.), px(4.)));
             harness
                 .cx
                 .update(|cx| {
@@ -390,6 +441,13 @@ fn main() {
                 window,
                 &format!("changes-preview-unified-{}", variant.suffix),
             );
+            harness.hover_control(window, Target::Revert(0));
+            harness.capture(window, "scratch");
+            harness.capture(
+                window,
+                &format!("changes-control-tip-unified-{}", variant.suffix),
+            );
+            harness.move_pointer(window, point(px(4.), px(4.)));
 
             harness
                 .cx

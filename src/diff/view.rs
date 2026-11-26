@@ -1,10 +1,11 @@
 use std::rc::Rc;
 use std::sync::Arc;
+use std::time::Duration;
 
 use gpui::{
-    App, AppContext as _, ClipboardItem, Context, Entity, EventEmitter, FocusHandle, Focusable,
-    IntoElement, KeyBinding, KeyContext, Render, ScrollHandle, SharedString, Subscription, Task,
-    Window, actions, canvas, div, point, prelude::*, px,
+    App, AppContext as _, Bounds, ClipboardItem, Context, Entity, EventEmitter, FocusHandle,
+    Focusable, IntoElement, KeyBinding, KeyContext, Pixels, Render, ScrollHandle, SharedString,
+    Subscription, Task, Window, actions, anchored, canvas, deferred, div, point, prelude::*, px,
 };
 use rustc_hash::FxHashSet;
 use ui::{ActiveTheme, Button, IconName, Menu, Popup};
@@ -12,10 +13,12 @@ use vcs::ObjectId;
 use vcs::diff::{DiffOptions, Whitespace};
 
 use super::model::{
-    self, DiffContent, DiffLayout, DiffRequest, Segment, Source, TextDiff, UnifiedRow, unified_rows,
+    self, DiffContent, DiffLayout, DiffRequest, RowContent, Segment, Source, TextDiff, UnifiedRow,
+    unified_rows,
 };
 use super::paint::{
-    self, CONTROLS_WIDTH, DiffMode, HunkChoice, HunkControls, PaintInput, SelectEvent,
+    self, CONTROLS_WIDTH, DiffMode, HunkChoice, HunkControls, PaintInput, PlacedControls,
+    SelectEvent, Target,
 };
 use super::selection::{DiffSelection, Pane, Rows};
 use crate::changes::model::{FileKey, Inclusion, LocalChanges, LocalChangesEvent};
@@ -25,12 +28,25 @@ use crate::text_selection::{Place, TextSelection, word_at};
 
 actions!(
     diff,
-    [NextDifference, PreviousDifference, NextFile, PreviousFile]
+    [
+        NextDifference,
+        PreviousDifference,
+        NextFile,
+        PreviousFile,
+        /// Rolls back the change the text cursor is in, or the one last moved to.
+        RevertChange
+    ]
 );
+
+/// The keys that roll a change back, as its control's tooltip writes them.
+const REVERT_KEYS: &str = "⌃⌘→";
+/// How long the pointer rests on a control of a change before its tooltip shows.
+const CONTROL_TIP_DELAY: Duration = Duration::from_millis(500);
 
 pub fn bind_keys(cx: &mut App) {
     let context = Some("DiffView");
     cx.bind_keys([
+        KeyBinding::new("ctrl-cmd-right", RevertChange, context),
         KeyBinding::new("f7", NextDifference, context),
         KeyBinding::new("shift-f7", PreviousDifference, context),
         KeyBinding::new("alt-down", NextDifference, context),
@@ -91,9 +107,17 @@ pub struct DiffView {
     selecting: bool,
     /// The column the mouse last selected in, which selecting everything takes.
     pane: Pane,
+    /// The control of a change under the pointer, and whether its tooltip shows yet.
+    hovered_control: Option<Target>,
+    control_tip: bool,
+    /// The control the mouse button went down on and hasn't come up from yet.
+    pressed_control: Option<Target>,
+    /// Where the controls in view were laid out last.
+    placed_controls: PlacedControls,
     focus_handle: FocusHandle,
     loading: Option<Task<()>>,
     popup: Option<Popup>,
+    _control_tip_delay: Option<Task<()>>,
     _subscription: Subscription,
 }
 
@@ -136,9 +160,14 @@ impl DiffView {
             selection: None,
             selecting: false,
             pane: Pane::New,
+            hovered_control: None,
+            control_tip: false,
+            pressed_control: None,
+            placed_controls: Rc::default(),
             focus_handle: cx.focus_handle(),
             loading: None,
             popup: None,
+            _control_tip_delay: None,
             _subscription: subscription,
         }
     }
@@ -278,6 +307,13 @@ impl DiffView {
                     Err(error) => State::Failed(format!("{error:#}")),
                 };
                 this.rebuild_layout();
+                // A press doesn't carry over to hunks read again; the pointer stays on its
+                // control while the file is the same, and is told again once it moves.
+                this.pressed_control = None;
+                if !keep_position {
+                    this.hovered_control = None;
+                    this.control_tip = false;
+                }
                 if keep_position {
                     let count = this.hunk_count();
                     this.current = this.current.map(|hunk| hunk.min(count.saturating_sub(1)));
@@ -651,23 +687,160 @@ impl DiffView {
             HunkUse::Stage => HunkChoice::Stage,
             HunkUse::Unstage => HunkChoice::Unstage,
         };
-        let toggle = cx.entity().downgrade();
-        let revert = toggle.clone();
+        let hover = cx.entity().downgrade();
+        let press = hover.clone();
+        let release = hover.clone();
         Some(HunkControls {
             choice,
-            on_toggle: Rc::new(move |hunk, _, cx| {
-                toggle
-                    .update(cx, |this, cx| this.toggle_hunk(hunk, cx))
+            can_revert: using != HunkUse::Unstage,
+            hovered: self.hovered_control,
+            pressed: self.pressed_control,
+            on_hover: Rc::new(move |control, _, cx| {
+                hover
+                    .update(cx, |this, cx| this.hover_control(control, cx))
                     .ok();
             }),
-            on_revert: (using != HunkUse::Unstage).then(|| {
-                Rc::new(move |hunk, _: &mut Window, cx: &mut App| {
-                    revert
-                        .update(cx, |this, cx| this.revert_hunk(hunk, cx))
-                        .ok();
-                }) as paint::FoldHandler
+            on_press: Rc::new(move |control, _, cx| {
+                press
+                    .update(cx, |this, cx| this.press_control(control, cx))
+                    .ok();
             }),
+            on_release: Rc::new(move |control, _, cx| {
+                release
+                    .update(cx, |this, cx| this.release_control(control, cx))
+                    .ok();
+            }),
+            placed: self.placed_controls.clone(),
         })
+    }
+
+    /// Lights up `control` under the pointer, and shows its tooltip once the pointer rests
+    /// there.
+    fn hover_control(&mut self, control: Option<Target>, cx: &mut Context<Self>) {
+        if self.hovered_control == control {
+            return;
+        }
+        self.hovered_control = control;
+        self.control_tip = false;
+        self._control_tip_delay = control.map(|_| {
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(CONTROL_TIP_DELAY).await;
+                this.update(cx, |this, cx| {
+                    this.control_tip = this.pressed_control.is_none();
+                    cx.notify();
+                })
+                .ok();
+            })
+        });
+        cx.notify();
+    }
+
+    /// Holds `control` down until the button comes up; pressing hides the tooltip.
+    fn press_control(&mut self, control: Option<Target>, cx: &mut Context<Self>) {
+        self.pressed_control = control;
+        self.control_tip = false;
+        self._control_tip_delay = None;
+        cx.notify();
+    }
+
+    /// Lets go of the control held down: it acts when the button comes up on it, over
+    /// `under_pointer`, and does nothing once the pointer slid off it.
+    fn release_control(&mut self, under_pointer: Option<Target>, cx: &mut Context<Self>) {
+        let Some(pressed) = self.pressed_control.take() else {
+            return;
+        };
+        cx.notify();
+        if under_pointer != Some(pressed) {
+            return;
+        }
+        match pressed {
+            Target::Include(hunk) => self.toggle_hunk(hunk, cx),
+            Target::Revert(hunk) => self.revert_hunk(hunk, cx),
+            Target::Fold(_) => {}
+        }
+    }
+
+    /// The control of a change under the pointer.
+    pub fn hovered_control(&self) -> Option<Target> {
+        self.hovered_control
+    }
+
+    /// Where `control` was laid out last, while it is in view.
+    pub fn control_bounds(&self, control: Target) -> Option<Bounds<Pixels>> {
+        self.placed_controls
+            .borrow()
+            .iter()
+            .find(|(placed, _)| *placed == control)
+            .map(|(_, bounds)| *bounds)
+    }
+
+    /// What the tooltip of `control` says, and the keys that do the same.
+    fn control_tip_text(
+        &self,
+        control: Target,
+        cx: &App,
+    ) -> Option<(SharedString, Option<SharedString>)> {
+        let (using, _) = self.splittable_change(cx)?;
+        let text = match (control, using) {
+            (Target::Revert(_), _) => {
+                return Some((t().revert_change.into(), Some(REVERT_KEYS.into())));
+            }
+            (Target::Include(hunk), HunkUse::Commit { .. }) => {
+                if self.included_hunks(cx)?.get(hunk as usize).copied()? {
+                    t().exclude_change
+                } else {
+                    t().include_change
+                }
+            }
+            (Target::Include(_), HunkUse::Stage) => t().stage_hunk,
+            (Target::Include(_), HunkUse::Unstage) => t().unstage_hunk,
+            (Target::Fold(_), _) => return None,
+        };
+        Some((text.into(), None))
+    }
+
+    /// The tooltip of the control under the pointer, once it shows, under the control.
+    fn render_control_tip(&self, cx: &App) -> Option<impl IntoElement + use<>> {
+        let control = self.hovered_control.filter(|_| self.control_tip)?;
+        let bounds = self.control_bounds(control)?;
+        let (text, keys) = self.control_tip_text(control, cx)?;
+        Some(deferred(
+            anchored()
+                .position(point(bounds.left(), bounds.bottom() + px(4.)))
+                .snap_to_window()
+                .child(
+                    ui::tooltip_label(text, keys, cx)
+                        .debug_selector(|| "diff-control-tip".to_owned()),
+                ),
+        ))
+    }
+
+    /// The change the text cursor is in, or the one last moved to.
+    fn change_at_cursor(&self) -> Option<u32> {
+        let at_cursor = self.selection.and_then(|selection| {
+            let row = selection.range.head.row;
+            match selection.pane {
+                Pane::Old | Pane::New => {
+                    match self.layout.row_content(selection.pane.is_old(), row) {
+                        Some(RowContent::Line { changed, .. }) => changed,
+                        _ => None,
+                    }
+                }
+                Pane::Unified => match self.unified.get(row as usize) {
+                    Some(UnifiedRow::Removed { hunk, .. } | UnifiedRow::Added { hunk, .. }) => {
+                        Some(*hunk)
+                    }
+                    _ => None,
+                },
+            }
+        });
+        at_cursor.or(self.current)
+    }
+
+    fn revert_change(&mut self, _: &RevertChange, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(hunk) = self.change_at_cursor() {
+            self.revert_hunk(hunk, cx);
+        }
     }
 
     pub fn next_difference(&mut self, _: &NextDifference, _: &mut Window, cx: &mut Context<Self>) {
@@ -1060,6 +1233,7 @@ impl Render for DiffView {
         div()
             .key_context(context)
             .track_focus(&self.focus_handle)
+            .on_action(cx.listener(Self::revert_change))
             .on_action(cx.listener(Self::next_difference))
             .on_action(cx.listener(Self::previous_difference))
             .on_action(cx.listener(|this, _: &NextFile, _, cx| this.step_file(1, cx)))
@@ -1080,6 +1254,7 @@ impl Render for DiffView {
             .child(toolbar)
             .child(header)
             .child(body)
+            .children(self.render_control_tip(cx))
             .children(self.popup.as_ref().map(|popup| popup.render()))
     }
 }

@@ -1,7 +1,12 @@
 mod support;
 
-use gpui::{Entity, TestAppContext, VisualTestContext};
+use std::time::Duration;
+
+use gpui::{
+    Entity, Focusable as _, Modifiers, MouseButton, TestAppContext, VisualTestContext, point, px,
+};
 use paralog::diff::DiffView;
+use paralog::diff::paint::Target;
 use paralog::workspace::{Tab, Workspace};
 use support::{Fixture, GO_SERVICE_PATH, click, open_changes, settle, toast_titles, wait};
 
@@ -420,4 +425,74 @@ fn the_arrow_of_a_hunk_rolls_back_just_that_hunk(cx: &mut TestAppContext) {
     let content = std::fs::read_to_string(fixture.path().join(GO_SERVICE_PATH)).unwrap();
     assert!(content.contains("// GoService runs the service against fake dependencies.\n"));
     assert!(content.contains("t.Fatalf(\"parse port %q: %v\", port, err)"));
+}
+
+#[gpui::test]
+fn the_controls_of_a_hunk_answer_the_pointer_like_buttons(cx: &mut TestAppContext) {
+    let fixture = Fixture::project();
+    fixture.edit_working_tree();
+    let (workspace, cx) = open_changes(&fixture, cx);
+    click(
+        format!("change-row-{}", row_of(&workspace, "goservice.go", cx)),
+        cx,
+    );
+    let diff = preview(&workspace, cx);
+    let hunks = |cx: &mut VisualTestContext| {
+        diff.read_with(cx, |diff, _| diff.text_diff().map(|text| text.hunks.len()))
+    };
+    wait(cx, |cx| hunks(cx) == Some(2));
+    let file = fixture.path().join(GO_SERVICE_PATH);
+    let edited = std::fs::read_to_string(&file).unwrap();
+    let shows_tip = |cx: &mut VisualTestContext| {
+        cx.run_until_parked();
+        cx.debug_bounds("diff-control-tip").is_some()
+    };
+    let revert = Target::Revert(0);
+    let area = diff
+        .read_with(cx, |diff, _| diff.control_bounds(revert))
+        .expect("the arrow of the first change is in view");
+    assert!(area.size.width >= px(20.) && area.size.height >= px(20.));
+
+    cx.simulate_mouse_move(area.center(), None, Modifiers::none());
+    assert_eq!(
+        diff.read_with(cx, |diff, _| diff.hovered_control()),
+        Some(revert)
+    );
+    assert!(!shows_tip(cx), "the tooltip waits for the pointer to rest");
+    cx.executor().advance_clock(Duration::from_millis(600));
+    assert!(shows_tip(cx));
+
+    let away = point(area.center().x - px(300.), area.center().y);
+    cx.simulate_mouse_down(area.center(), MouseButton::Left, Modifiers::none());
+    assert!(!shows_tip(cx), "pressing hides the tooltip");
+    cx.simulate_mouse_move(away, MouseButton::Left, Modifiers::none());
+    cx.simulate_mouse_up(away, MouseButton::Left, Modifiers::none());
+    cx.run_until_parked();
+    assert_eq!(
+        diff.read_with(cx, |diff, _| diff.hovered_control()),
+        None,
+        "the pointer left the arrow"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&file).unwrap(),
+        edited,
+        "sliding off before letting go rolls nothing back"
+    );
+    assert_eq!(hunks(cx), Some(2));
+
+    cx.simulate_click(area.center(), Modifiers::none());
+    wait(cx, |cx| hunks(cx) == Some(1));
+    let content = std::fs::read_to_string(&file).unwrap();
+    assert!(content.contains("// GoService runs the service against fake dependencies.\n"));
+    assert!(content.contains("t.Fatalf(\"parse port %q: %v\", port, err)"));
+
+    diff.update_in(cx, |diff, window, cx| {
+        window.focus(&diff.focus_handle(cx), cx)
+    });
+    cx.simulate_keystrokes("ctrl-cmd-right");
+    wait(cx, |_| {
+        fixture
+            .git(&["status", "--porcelain", "--", GO_SERVICE_PATH])
+            .is_empty()
+    });
 }

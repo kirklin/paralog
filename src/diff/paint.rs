@@ -1,11 +1,12 @@
+use std::cell::RefCell;
 use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui::{
     App, Bounds, ContentMask, DispatchPhase, Font, Hitbox, HitboxBehavior, Hsla, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathBuilder, Pixels, Point, SharedString,
-    TextAlign, TextRun, Window, fill, point, px, size,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathBuilder, Pixels, Point, ScrollEvent,
+    SharedString, TextAlign, TextRun, Window, fill, point, px, size,
 };
 use syntax::{Highlight, Span};
 use ui::Theme;
@@ -15,10 +16,15 @@ use super::selection::{DiffSelection, Pane, Rows};
 use crate::i18n::{fill as fill_text, t};
 use crate::text_selection::Place;
 
-pub const DIVIDER_WIDTH: Pixels = px(36.);
+pub const DIVIDER_WIDTH: Pixels = px(48.);
 /// The strip left of a single-column comparison that holds the controls of each hunk.
-pub const CONTROLS_WIDTH: Pixels = px(42.);
+pub const CONTROLS_WIDTH: Pixels = px(48.);
+/// The drawing of a hunk's box or arrow.
 const CONTROL_SIZE: Pixels = px(14.);
+/// The square around the drawing that answers the pointer.
+const CONTROL_AREA: Pixels = px(20.);
+/// Between a control and the edge of the strip it sits in.
+const CONTROL_MARGIN: Pixels = px(3.);
 const TAB_WIDTH: usize = 4;
 const MAX_LINE_BYTES: usize = 2000;
 const TEXT_PADDING: Pixels = px(10.);
@@ -59,14 +65,34 @@ pub enum HunkChoice {
     Unstage,
 }
 
+/// Told the control of a hunk the pointer is on, or that it is on none.
+pub type ControlHandler = Rc<dyn Fn(Option<Target>, &mut Window, &mut App)>;
+
+/// Where each control of a hunk in view was laid out, filled as the comparison is laid out.
+pub type PlacedControls = Rc<RefCell<Vec<(Target, Bounds<Pixels>)>>>;
+
 /// The controls beside each hunk of a comparison that can be committed, staged or rolled back
-/// in parts: the box or button `choice` names, and the arrow that rolls a hunk back.
+/// in parts: the box or button `choice` names, and the arrow that rolls a hunk back. Like
+/// buttons, they light up under the pointer and act when the button comes up on the control
+/// it went down on.
 #[derive(Clone)]
 pub struct HunkControls {
     pub choice: HunkChoice,
-    pub on_toggle: FoldHandler,
-    /// Rolls a hunk back; comparisons whose hunks can't be rolled back have none.
-    pub on_revert: Option<FoldHandler>,
+    /// Whether the hunks can be rolled back, each with an arrow of its own.
+    pub can_revert: bool,
+    /// The control under the pointer, as the view last heard.
+    pub hovered: Option<Target>,
+    /// The control the button went down on and hasn't come up from yet.
+    pub pressed: Option<Target>,
+    /// Hears when the pointer moves onto another control or off them all.
+    pub on_hover: ControlHandler,
+    /// Hears the control the button goes down on.
+    pub on_press: ControlHandler,
+    /// Hears the control under the pointer as the button comes up; the control pressed acts
+    /// when it is that one.
+    pub on_release: ControlHandler,
+    /// Where each control in view was laid out last, for what is shown beside one.
+    pub placed: PlacedControls,
 }
 
 /// What a clickable area of the comparison does.
@@ -723,7 +749,16 @@ fn paint_fold(
 }
 
 fn control(origin: Point<Pixels>) -> Bounds<Pixels> {
-    Bounds::new(origin, size(CONTROL_SIZE, CONTROL_SIZE))
+    Bounds::new(origin, size(CONTROL_AREA, CONTROL_AREA))
+}
+
+/// The drawing of the control whose area is `area`, in its middle.
+fn drawing(area: Bounds<Pixels>) -> Bounds<Pixels> {
+    let inset = (CONTROL_AREA - CONTROL_SIZE) / 2.;
+    Bounds::new(
+        point(area.origin.x + inset, area.origin.y + inset),
+        size(CONTROL_SIZE, CONTROL_SIZE),
+    )
 }
 
 /// The clickable areas of the comparison: folded rows, and the controls of each hunk when
@@ -736,7 +771,7 @@ pub fn hitboxes(
     let mut areas: Vec<(Bounds<Pixels>, Target)> = Vec::new();
     let height = bounds.size.height;
     let line = input.metrics().line_height;
-    let inset = (line - CONTROL_SIZE) / 2.;
+    let inset = (line - CONTROL_AREA) / 2.;
     match input.mode {
         DiffMode::SideBySide => {
             let layout = &input.layout;
@@ -769,15 +804,15 @@ pub fn hitboxes(
                     let (left_row, right_row, _) = layout.segment_rows(index);
                     let left_y = bounds.origin.y + line * left_row as f32 - left_top;
                     let right_y = bounds.origin.y + line * right_row as f32 - right_top;
-                    if controls.on_revert.is_some() {
+                    if controls.can_revert {
                         areas.push((
-                            control(point(divider_x + px(3.), left_y + inset)),
+                            control(point(divider_x + CONTROL_MARGIN, left_y + inset)),
                             Target::Revert(hunk),
                         ));
                     }
                     areas.push((
                         control(point(
-                            divider_x + DIVIDER_WIDTH - CONTROL_SIZE - px(3.),
+                            divider_x + DIVIDER_WIDTH - CONTROL_AREA - CONTROL_MARGIN,
                             right_y + inset,
                         )),
                         Target::Include(hunk),
@@ -806,18 +841,28 @@ pub fn hitboxes(
                     .filter(|hunk| index == 0 || hunk_of(&input.unified[index - 1]) != Some(*hunk));
                 if let (Some(hunk), Some(controls)) = (starts_hunk, &input.controls) {
                     areas.push((
-                        control(point(bounds.origin.x + px(6.), top + inset)),
+                        control(point(bounds.origin.x + CONTROL_MARGIN, top + inset)),
                         Target::Include(hunk),
                     ));
-                    if controls.on_revert.is_some() {
+                    if controls.can_revert {
                         areas.push((
-                            control(point(bounds.origin.x + px(24.), top + inset)),
+                            control(point(
+                                bounds.origin.x + CONTROLS_WIDTH - CONTROL_AREA - CONTROL_MARGIN,
+                                top + inset,
+                            )),
                             Target::Revert(hunk),
                         ));
                     }
                 }
             }
         }
+    }
+    if let Some(controls) = &input.controls {
+        *controls.placed.borrow_mut() = areas
+            .iter()
+            .filter(|(area, target)| !matches!(target, Target::Fold(_)) && area.intersects(&bounds))
+            .map(|(area, target)| (*target, *area))
+            .collect();
     }
     areas
         .into_iter()
@@ -934,7 +979,20 @@ pub fn paint(
     if let Some(controls) = &input.controls {
         window.with_content_mask(Some(ContentMask { bounds }), |window| {
             for (hitbox, target) in &hitboxes {
+                if matches!(target, Target::Fold(_)) {
+                    continue;
+                }
+                let area = hitbox.bounds;
                 let hovered = hitbox.is_hovered(window);
+                let pressed = hovered && controls.pressed == Some(*target);
+                if pressed || hovered {
+                    let shade = if pressed {
+                        theme.control_hover
+                    } else {
+                        theme.control
+                    };
+                    window.paint_quad(fill(area, shade).corner_radii(px(4.)));
+                }
                 let muted = if hovered {
                     theme.text
                 } else {
@@ -943,36 +1001,26 @@ pub fn paint(
                 match *target {
                     Target::Include(hunk) => match &controls.choice {
                         HunkChoice::Include(included) => paint_checkbox(
-                            hitbox.bounds,
+                            drawing(area),
                             included.get(hunk as usize).copied().unwrap_or(false),
                             hovered,
                             theme,
                             window,
                             cx,
                         ),
-                        HunkChoice::Stage => paint_icon(
-                            ui::IconName::Plus,
-                            hitbox.bounds,
-                            px(13.),
-                            muted,
-                            window,
-                            cx,
-                        ),
-                        HunkChoice::Unstage => paint_icon(
-                            ui::IconName::Minus,
-                            hitbox.bounds,
-                            px(13.),
-                            muted,
-                            window,
-                            cx,
-                        ),
+                        HunkChoice::Stage => {
+                            paint_icon(ui::IconName::Plus, area, px(13.), muted, window, cx)
+                        }
+                        HunkChoice::Unstage => {
+                            paint_icon(ui::IconName::Minus, area, px(13.), muted, window, cx)
+                        }
                     },
                     Target::Revert(_) => paint_icon(
                         match input.mode {
                             DiffMode::SideBySide => ui::IconName::ChevronsRight,
                             DiffMode::Unified => ui::IconName::Undo2,
                         },
-                        hitbox.bounds,
+                        area,
                         px(13.),
                         muted,
                         window,
@@ -993,6 +1041,44 @@ pub fn paint(
     for (hitbox, _) in &hitboxes {
         window.set_cursor_style(gpui::CursorStyle::PointingHand, hitbox);
     }
+    let hitboxes = Rc::new(hitboxes);
+    let control_under_pointer = {
+        let hitboxes = hitboxes.clone();
+        move |window: &Window| {
+            hitboxes
+                .iter()
+                .rev()
+                .find(|(hitbox, target)| {
+                    !matches!(target, Target::Fold(_)) && hitbox.is_hovered(window)
+                })
+                .map(|(_, target)| *target)
+        }
+    };
+    if let Some(controls) = input.controls.clone() {
+        let under_pointer = control_under_pointer.clone();
+        let hover = controls.clone();
+        window.on_mouse_event(move |_: &MouseMoveEvent, phase, window, cx| {
+            if phase != DispatchPhase::Capture {
+                return;
+            }
+            let now = under_pointer(window);
+            if now != hover.hovered {
+                (hover.on_hover)(now, window, cx);
+            }
+        });
+        let scrolled = controls.clone();
+        window.on_mouse_event(move |_: &ScrollEvent, phase, window, cx| {
+            if phase == DispatchPhase::Capture && scrolled.hovered.is_some() {
+                (scrolled.on_hover)(None, window, cx);
+            }
+        });
+        let under_pointer = control_under_pointer.clone();
+        window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
+            if phase == DispatchPhase::Bubble && event.button == MouseButton::Left {
+                (controls.on_release)(under_pointer(window), window, cx);
+            }
+        });
+    }
     let on_fold = input.on_fold.clone();
     let controls = input.controls.clone();
     window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
@@ -1008,11 +1094,9 @@ pub fn paint(
         };
         match (*target, &controls) {
             (Target::Fold(segment), _) => on_fold(segment, window, cx),
-            (Target::Include(hunk), Some(controls)) => (controls.on_toggle)(hunk, window, cx),
-            (Target::Revert(hunk), Some(controls)) => match &controls.on_revert {
-                Some(on_revert) => on_revert(hunk, window, cx),
-                None => return,
-            },
+            (Target::Include(_) | Target::Revert(_), Some(controls)) => {
+                (controls.on_press)(Some(*target), window, cx)
+            }
             _ => return,
         }
         cx.stop_propagation();
