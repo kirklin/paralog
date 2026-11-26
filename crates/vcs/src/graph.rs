@@ -281,6 +281,14 @@ pub enum SortMode {
 
 /// Orders every node of `dag` so that children come before their parents.
 pub fn sort(dag: &Dag, mode: SortMode) -> Vec<u32> {
+    sort_grouped(dag, mode, None)
+}
+
+/// Orders every node of `dag` like [`sort`]. With `groups`, the group of every node, where
+/// no node has a parent in another group, the standard order keeps each group together:
+/// the group with the newest commit first, whole, then the next. Histories that share
+/// nothing, as those of several repositories, then never run through each other.
+pub fn sort_grouped(dag: &Dag, mode: SortMode, groups: Option<&[u32]>) -> Vec<u32> {
     let mut pending_children = dag.child_counts();
     let mut order = Vec::with_capacity(dag.len());
     let mut tips: Vec<u32> = (0..dag.len() as u32)
@@ -307,7 +315,21 @@ pub fn sort(dag: &Dag, mode: SortMode) -> Vec<u32> {
             // Oldest tips at the bottom of the stack, so the newest line of history comes
             // first; a merge pushes its first parent before the merged ones, which then
             // come out directly below it.
-            tips.sort_by_key(|node| (dag.time(*node), Reverse(*node)));
+            match groups {
+                Some(groups) => {
+                    let mut newest: rustc_hash::FxHashMap<u32, i64> =
+                        rustc_hash::FxHashMap::default();
+                    for &tip in &tips {
+                        let time = newest.entry(groups[tip as usize]).or_insert(i64::MIN);
+                        *time = (*time).max(dag.time(tip));
+                    }
+                    tips.sort_by_key(|node| {
+                        let group = groups[*node as usize];
+                        (newest[&group], group, dag.time(*node), Reverse(*node))
+                    });
+                }
+                None => tips.sort_by_key(|node| (dag.time(*node), Reverse(*node))),
+            }
             let mut stack = tips;
             while let Some(node) = stack.pop() {
                 order.push(node);
@@ -688,6 +710,32 @@ mod tests {
         // Two branches from a common root: 0 (old tip) and 1 (new tip).
         let dag = dag(&[(10, &[2]), (30, &[2]), (5, &[])]);
         assert_eq!(sort(&dag, SortMode::Standard), vec![1, 0, 2]);
+    }
+
+    #[test]
+    fn standard_order_keeps_each_group_together() {
+        // Two histories that share nothing: 0 → 1 → 2 → 3, and the tips 4 and 5 over 6.
+        // The newest tip is 4, then 0, then 5.
+        let dag = dag(&[
+            (90, &[1]),
+            (40, &[2]),
+            (30, &[3]),
+            (10, &[]),
+            (100, &[6]),
+            (80, &[6]),
+            (20, &[]),
+        ]);
+        // By time alone the tips of both histories take turns.
+        assert_eq!(sort(&dag, SortMode::Standard), vec![4, 0, 1, 2, 3, 5, 6]);
+        let groups = [0, 0, 0, 0, 1, 1, 1];
+        let order = sort_grouped(&dag, SortMode::Standard, Some(&groups));
+        assert_eq!(order, vec![4, 5, 6, 0, 1, 2, 3]);
+        assert_topological(&dag, &order);
+        // The order by date stays one list by time.
+        assert_eq!(
+            sort_grouped(&dag, SortMode::Date, Some(&groups)),
+            sort(&dag, SortMode::Date)
+        );
     }
 
     #[test]
