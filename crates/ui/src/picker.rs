@@ -242,6 +242,7 @@ impl Render for Picker {
                                         div()
                                             .id(("picker-option", row))
                                             .debug_selector(move || format!("picker-option-{row}"))
+                                            .w_full()
                                             .h(ROW_HEIGHT)
                                             .px(px(8.))
                                             .rounded(px(4.))
