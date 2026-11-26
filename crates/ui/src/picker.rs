@@ -112,7 +112,25 @@ impl Picker {
             _subscriptions: subscriptions,
         };
         picker.refilter(cx);
+        picker.highlight_chosen();
         picker
+    }
+
+    /// Where a single choice is already made, starts on it, scrolled into view, as a list
+    /// that picks one thing opens at the thing picked.
+    fn highlight_chosen(&mut self) {
+        if self.multiple {
+            return;
+        }
+        let Some(row) = self.visible.iter().position(|option| {
+            self.chosen
+                .first()
+                .is_some_and(|chosen| self.options[*option].value == *chosen)
+        }) else {
+            return;
+        };
+        self.highlighted = Some(row);
+        self.scroll.scroll_to_item(row, ScrollStrategy::Center);
     }
 
     pub fn width(mut self, width: Pixels) -> Self {
