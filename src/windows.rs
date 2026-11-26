@@ -11,7 +11,7 @@ use crate::about::About;
 use crate::i18n::t;
 use crate::project::Project;
 use crate::settings;
-use crate::welcome::Welcome;
+use crate::welcome::{Listed, Welcome};
 use crate::workspace::Workspace;
 
 gpui::actions!(
@@ -27,10 +27,17 @@ gpui::actions!(
 /// project is open.
 #[derive(Default)]
 pub struct Windows {
-    projects: Vec<(PathBuf, WindowHandle<Workspace>)>,
+    projects: Vec<ProjectWindow>,
     welcome: Option<WindowHandle<Welcome>>,
     about: Option<WindowHandle<About>>,
     quitting: bool,
+}
+
+/// The window of a project, and what the system lists it as.
+struct ProjectWindow {
+    root: PathBuf,
+    handle: WindowHandle<Workspace>,
+    title: String,
 }
 
 impl Global for Windows {}
@@ -38,14 +45,26 @@ impl Global for Windows {}
 impl Windows {
     /// The folders of the open projects, in the order their windows opened.
     pub fn projects(&self) -> Vec<PathBuf> {
-        self.projects.iter().map(|(path, _)| path.clone()).collect()
+        self.projects
+            .iter()
+            .map(|project| project.root.clone())
+            .collect()
     }
 
     pub fn project_window(&self, root: &Path) -> Option<WindowHandle<Workspace>> {
         self.projects
             .iter()
-            .find(|(path, _)| path == root)
-            .map(|(_, handle)| *handle)
+            .find(|project| project.root == root)
+            .map(|project| project.handle)
+    }
+
+    /// What the window of the project in `root` is called, in the Window menu and wherever
+    /// else the system lists windows.
+    pub fn project_title(&self, root: &Path) -> Option<&str> {
+        self.projects
+            .iter()
+            .find(|project| project.root == root)
+            .map(|project| project.title.as_str())
     }
 
     pub fn welcome(&self) -> Option<WindowHandle<Welcome>> {
@@ -121,11 +140,12 @@ pub fn open_project(folder: &Path, cx: &mut App) -> Result<WindowHandle<Workspac
         Some(saved) if is_on_screen(saved.area(), cx) => saved.bounds(),
         _ => WindowBounds::Windowed(default_bounds(cx)),
     };
+    let title = project.read(cx).name().to_owned();
     let handle = cx.open_window(
         WindowOptions {
             window_bounds: Some(bounds),
             titlebar: Some(TitlebarOptions {
-                title: Some(SharedString::from(t().app_name)),
+                title: Some(SharedString::from(title.clone())),
                 appears_transparent: true,
                 traffic_light_position: Some(point(px(14.), px(13.))),
             }),
@@ -134,9 +154,66 @@ pub fn open_project(folder: &Path, cx: &mut App) -> Result<WindowHandle<Workspac
         },
         |window, cx| cx.new(|cx| Workspace::new(project, window, cx)),
     )?;
-    cx.update_global(|windows: &mut Windows, _| windows.projects.push((root, handle)));
+    cx.update_global(|windows: &mut Windows, _| {
+        windows.projects.push(ProjectWindow {
+            root,
+            handle,
+            title,
+        })
+    });
+    name_project_windows(cx);
     close_welcome(cx);
     Ok(handle)
+}
+
+/// What the projects in `paths` are called where they are listed together: the name of each
+/// one's folder, followed by where the folder is when another of them has the same name.
+pub fn project_names(paths: &[PathBuf], home: Option<&Path>) -> Vec<String> {
+    let listed: Vec<Listed> = paths.iter().map(|path| Listed::new(path, home)).collect();
+    listed
+        .iter()
+        .map(|project| {
+            let shared = listed
+                .iter()
+                .filter(|other| other.name == project.name)
+                .count()
+                > 1;
+            if shared {
+                format!("{} — {}", project.name, project.location)
+            } else {
+                project.name.to_string()
+            }
+        })
+        .collect()
+}
+
+/// Names every project window by [`project_names`] of the open projects, once the window
+/// that asked is done, as opening or closing a project may add or remove a name another
+/// open project shares.
+fn name_project_windows(cx: &mut App) {
+    cx.defer(|cx| {
+        let roots = cx.global::<Windows>().projects();
+        let home = directories::BaseDirs::new().map(|dirs| dirs.home_dir().to_path_buf());
+        let titles = project_names(&roots, home.as_deref());
+        let projects: Vec<(WindowHandle<Workspace>, String)> =
+            cx.update_global(|windows: &mut Windows, _| {
+                windows
+                    .projects
+                    .iter_mut()
+                    .zip(titles)
+                    .filter(|(project, title)| project.title != *title)
+                    .map(|(project, title)| {
+                        project.title = title.clone();
+                        (project.handle, title)
+                    })
+                    .collect()
+            });
+        for (handle, title) in projects {
+            handle
+                .update(cx, |_, window, _| window.set_window_title(&title))
+                .expect("the project window is open");
+        }
+    });
 }
 
 /// Asks the system for a folder and opens its project. When it can't be opened, the welcome
@@ -279,7 +356,7 @@ fn closed(cx: &mut App, id: WindowId) {
             let before = windows.projects.len();
             windows
                 .projects
-                .retain(|(_, handle)| handle.window_id() != id);
+                .retain(|project| project.handle.window_id() != id);
             let welcome_closed = windows
                 .welcome
                 .is_some_and(|handle| handle.window_id() == id);
@@ -296,6 +373,9 @@ fn closed(cx: &mut App, id: WindowId) {
             )
         });
     if !none_left {
+        if project_closed {
+            name_project_windows(cx);
+        }
         return;
     }
     if project_closed {

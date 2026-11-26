@@ -4,7 +4,6 @@ use gpui::{App, Global, KeyBinding, Menu, MenuItem, OsAction, SystemMenuType, Wi
 
 use crate::i18n::t;
 use crate::settings::{self, SettingsStore};
-use crate::welcome::Listed;
 use crate::windows::{self, OpenFolder, OpenSettings};
 use crate::workspace::{
     CheckoutRevision, CloseTab, Fetch, FocusCommitMessage, ManageRemotes, NewBranch, NewTag, Pull,
@@ -183,30 +182,10 @@ fn menus(recent: &[PathBuf]) -> Vec<Menu> {
 /// project has the same name; then a way to see them all.
 fn recent_items(recent: &[PathBuf]) -> Vec<MenuItem> {
     let home = directories::BaseDirs::new().map(|dirs| dirs.home_dir().to_path_buf());
-    let listed: Vec<Listed> = recent
-        .iter()
-        .map(|path| Listed::new(path, home.as_deref()))
-        .collect();
-    let mut items: Vec<MenuItem> = listed
-        .iter()
-        .map(|project| {
-            let shared = listed
-                .iter()
-                .filter(|other| other.name == project.name)
-                .count()
-                > 1;
-            let name = if shared {
-                format!("{} — {}", project.name, project.location)
-            } else {
-                project.name.to_string()
-            };
-            MenuItem::action(
-                name,
-                OpenRecent {
-                    path: project.path.clone(),
-                },
-            )
-        })
+    let mut items: Vec<MenuItem> = windows::project_names(recent, home.as_deref())
+        .into_iter()
+        .zip(recent)
+        .map(|(name, path)| MenuItem::action(name, OpenRecent { path: path.clone() }))
         .collect();
     if !items.is_empty() {
         items.push(MenuItem::separator());

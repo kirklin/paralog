@@ -234,6 +234,57 @@ fn names_recent_projects_by_folder_and_place_when_they_share_a_name(cx: &mut Tes
 }
 
 #[gpui::test]
+fn project_windows_are_named_after_their_projects(cx: &mut TestAppContext) {
+    let fixture = Fixture::empty();
+    start(&fixture, cx);
+    let parent = tempfile::tempdir().unwrap();
+    let projects = named_projects(parent.path());
+    let (payments, mobile) = (&projects[0], &projects[1]);
+    let elsewhere = parent.path().join("work");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    let other_payments = &named_projects(&elsewhere)[0];
+    let title = |path: &Path, cx: &mut TestAppContext| {
+        cx.read(|cx| {
+            cx.global::<Windows>()
+                .project_title(path)
+                .map(str::to_owned)
+        })
+        .expect("the project is open")
+    };
+
+    cx.update(|cx| windows::open_project(payments, cx)).unwrap();
+    cx.update(|cx| windows::open_project(mobile, cx)).unwrap();
+    cx.run_until_parked();
+    assert_eq!(title(payments, cx), "payments-service");
+    assert_eq!(title(mobile, cx), "mobile-app");
+
+    cx.update(|cx| windows::open_project(other_payments, cx))
+        .unwrap();
+    cx.run_until_parked();
+    assert_eq!(
+        title(payments, cx),
+        format!("payments-service — {}", payments.display()),
+        "names alike tell where they are"
+    );
+    assert_eq!(
+        title(other_payments, cx),
+        format!("payments-service — {}", other_payments.display())
+    );
+    assert_eq!(title(mobile, cx), "mobile-app");
+
+    let other_window = cx
+        .read(|cx| cx.global::<Windows>().project_window(other_payments))
+        .unwrap();
+    bring_to_front(other_window, cx);
+    choose(CloseWindow, cx);
+    assert_eq!(
+        title(payments, cx),
+        "payments-service",
+        "the name is its own again"
+    );
+}
+
+#[gpui::test]
 fn menu_commands_reach_the_project_in_front(cx: &mut TestAppContext) {
     let fixture = Fixture::empty();
     fixture.commit("notes.txt", "first", "docs: start the notes");
