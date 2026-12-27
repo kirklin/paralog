@@ -42,7 +42,7 @@ vcs = { path = "crates/vcs" }
 
 [package]
 name = "paralog"
-version = "0.1.0"
+version = "0.1.1"
 description = "A fast Git client for the desktop"
 edition.workspace = true
 license.workspace = true
