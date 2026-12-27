@@ -37,6 +37,7 @@ tempfile = "3.27.0"
 trash = "5.4.0"
 ui = { path = "crates/ui" }
 unicode-segmentation = "1.13.3"
+unicode-width = "0.2.3"
 vcs = { path = "crates/vcs" }
 
 [package]
@@ -67,6 +68,7 @@ syntax.workspace = true
 trash.workspace = true
 ui.workspace = true
 unicode-segmentation.workspace = true
+unicode-width.workspace = true
 vcs.workspace = true
 
 [dev-dependencies]

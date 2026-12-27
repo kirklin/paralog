@@ -1,6 +1,6 @@
 mod support;
 
-use gpui::{Entity, TestAppContext, VisualTestContext};
+use gpui::{Entity, ScrollDelta, ScrollEvent, TestAppContext, VisualTestContext, point, px};
 use paralog::branches::dialogs::ConfirmDialog;
 use paralog::history::HistoryCommand;
 use paralog::merge::conflicts::{ConflictFile, ConflictsDialog, FileSide};
@@ -241,4 +241,45 @@ fn the_branch_popup_offers_to_resolve_and_the_panel_opens_the_merge(cx: &mut Tes
             .read_with(cx, |workspace, _| workspace.active_merge().cloned())
             .is_some()
     );
+}
+
+#[gpui::test]
+fn the_sides_scroll_sideways_with_the_result(cx: &mut TestAppContext) {
+    let fixture = Fixture::empty();
+    let long = format!("// {}\n", "x".repeat(300));
+    fixture.commit("src/lib.rs", "// base", "docs: start");
+    fixture.git(&["switch", "-q", "-c", "topic"]);
+    fixture.write("src/lib.rs", &long);
+    fixture.git(&["commit", "-q", "-am", "docs: say more"]);
+    fixture.git(&["switch", "-q", "main"]);
+    fixture.write("src/lib.rs", "// main\n");
+    fixture.git(&["commit", "-q", "-am", "docs: say it differently"]);
+    fixture.git_stopping(&["merge", "topic"]);
+
+    let (workspace, cx) = open_workspace(&fixture, cx);
+    let view = open_merge(&workspace, cx);
+    cx.run_until_parked();
+    let handle = view.read_with(cx, |view, cx| {
+        view.editor().unwrap().read(cx).scroll_handle().clone()
+    });
+    let result = handle.bounds();
+    assert!(
+        handle.max_offset().x > result.size.width,
+        "there is room to scroll to the end of their line, which the result lacks"
+    );
+    let scroll = |x, delta, cx: &mut VisualTestContext| {
+        cx.simulate_event(ScrollEvent {
+            position: point(x, result.top() + px(30.)),
+            delta: ScrollDelta::Pixels(point(delta, px(0.))),
+            ..Default::default()
+        });
+        cx.run_until_parked();
+        handle.offset().x
+    };
+    let ours = result.left() - result.size.width / 2.;
+    let theirs = result.right() + result.size.width / 2.;
+    assert_eq!(scroll(theirs, px(-120.), cx), px(-120.));
+    assert_eq!(scroll(ours, px(-30.), cx), px(-150.));
+    assert_eq!(scroll(theirs, px(-100_000.), cx), -handle.max_offset().x);
+    assert_eq!(scroll(ours, px(100_000.), cx), px(0.));
 }

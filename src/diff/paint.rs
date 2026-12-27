@@ -10,6 +10,7 @@ use gpui::{
 };
 use syntax::{Highlight, Span};
 use ui::Theme;
+use unicode_width::UnicodeWidthStr as _;
 
 use super::model::{DiffLayout, RowContent, Segment, Side, TextDiff, UnifiedRow};
 use super::selection::{DiffSelection, Pane, Rows};
@@ -27,6 +28,7 @@ const CONTROL_AREA: Pixels = px(20.);
 const CONTROL_MARGIN: Pixels = px(3.);
 const TAB_WIDTH: usize = 4;
 const MAX_LINE_BYTES: usize = 2000;
+/// Around the text of a line, between the line numbers and the edge.
 const TEXT_PADDING: Pixels = px(10.);
 
 /// The size of code text and the height of its lines, as the theme sets them.
@@ -350,6 +352,25 @@ pub fn expand_tabs(text: &str) -> Expanded {
     }
 }
 
+/// How many characters of the code font `text` is as wide as when drawn: a tab reaches the
+/// next multiple of four, and a wide character, as in Chinese, counts as two.
+pub fn columns(text: &str) -> usize {
+    if text.contains('\t') {
+        expand_tabs(text).display.width()
+    } else {
+        text.width()
+    }
+}
+
+/// How many columns the longest line of either side of `diff` takes, as far as it is drawn.
+pub fn longest_line(diff: &TextDiff) -> usize {
+    [&diff.old, &diff.new]
+        .into_iter()
+        .flat_map(|side| (0..side.len()).map(|line| columns(drawn_part(side.line(line)))))
+        .max()
+        .unwrap_or(0)
+}
+
 /// The text of a line as drawn, tabs expanded, with the runs that color it. `words` are the
 /// changed byte ranges of the line, painted with `word_background`.
 pub fn line_runs(
@@ -551,13 +572,17 @@ fn number_width(diff: &TextDiff, window: &mut Window, font: &Font, metrics: Metr
         .to_string()
         .len()
         .max(2);
+    character_width(font, metrics, window) * digits as f32 + px(16.)
+}
+
+/// How wide each character of the code font is.
+fn character_width(font: &Font, metrics: Metrics, window: &Window) -> Pixels {
     let font_id = window.text_system().resolve_font(font);
-    let advance = window
+    window
         .text_system()
         .advance(font_id, metrics.font_size, '0')
         .expect("the code font has digits")
-        .width;
-    advance * digits as f32 + px(16.)
+        .width
 }
 
 fn paint_text(
@@ -1547,16 +1572,41 @@ fn paint_unified(
     }
 }
 
-/// How tall and wide the comparison is when nothing is folded away by scrolling, for the
-/// scrollable area behind it. Each character of the code font is 0.6 of its size wide.
+/// The scrollable area behind a comparison.
+pub struct ContentSize {
+    /// The part of the view the area takes, on top of `width`.
+    pub share: f32,
+    pub width: Pixels,
+    pub height: Pixels,
+}
+
+/// The area `rows` rows of a comparison scroll in, wide enough to reach the end of a line of
+/// `longest` columns. Side by side, each side shows its lines in half of what the divider
+/// leaves of the view, so the area is half the view and what a side takes to show the line
+/// whole.
 pub fn content_size(
-    input_rows: u32,
-    longest_line: usize,
-    viewport_width: Pixels,
-    metrics: Metrics,
-) -> gpui::Size<Pixels> {
-    let width = (metrics.font_size * 0.6 * longest_line as f32 + px(160.)).max(viewport_width);
-    size(width, metrics.line_height * (input_rows as f32 + 3.))
+    diff: &TextDiff,
+    rows: u32,
+    longest: usize,
+    mode: DiffMode,
+    controls: bool,
+    theme: &Theme,
+    window: &mut Window,
+) -> ContentSize {
+    let metrics = Metrics::of(theme);
+    let font = gpui::font(theme.mono_font.clone());
+    let gutter = number_width(diff, window, &font, metrics);
+    let line = character_width(&font, metrics, window) * longest as f32 + TEXT_PADDING * 2.;
+    let (share, width) = match mode {
+        DiffMode::SideBySide => (0.5, DIVIDER_WIDTH / 2. + gutter + line),
+        DiffMode::Unified if controls => (0., CONTROLS_WIDTH + gutter * 2. + line),
+        DiffMode::Unified => (0., gutter * 2. + line),
+    };
+    ContentSize {
+        share,
+        width,
+        height: metrics.line_height * (rows as f32 + 3.),
+    }
 }
 
 #[cfg(test)]
@@ -1590,5 +1640,12 @@ mod tests {
         assert_eq!(runs[2].background_color, None);
         assert_eq!(runs[4].background_color, Some(theme.diff_added_word));
         assert_eq!(runs[0].background_color, None);
+    }
+
+    #[test]
+    fn counts_columns_as_drawn() {
+        assert_eq!(columns("let x"), 5);
+        assert_eq!(columns("\tx\ty"), 9);
+        assert_eq!(columns("// 中文"), 7);
     }
 }

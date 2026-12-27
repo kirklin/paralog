@@ -1,8 +1,8 @@
 mod support;
 
 use gpui::{
-    Entity, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, Pixels, Point, TestAppContext,
-    TextRun, VisualTestContext, point, px,
+    Entity, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, Pixels, Point, ScrollDelta,
+    ScrollEvent, TestAppContext, TextRun, VisualTestContext, point, px,
 };
 use paralog::diff::paint::DiffMode;
 use paralog::diff::selection::Pane;
@@ -300,4 +300,70 @@ fn selects_text_with_the_mouse_and_copies_it(cx: &mut TestAppContext) {
     assert!(diff.read_with(cx, |diff, _| diff.selection().is_none()));
     cx.dispatch_action(ui::SelectAll);
     assert_eq!(copied(cx), "first\nsecond\nsecond changed\nthird");
+}
+
+/// Turns the wheel over `position` until the lines can't move further left (`end`) or right.
+fn scroll_sideways(position: Point<Pixels>, end: bool, cx: &mut VisualTestContext) {
+    let distance = if end { px(-100_000.) } else { px(100_000.) };
+    cx.simulate_event(ScrollEvent {
+        position,
+        delta: ScrollDelta::Pixels(point(distance, px(0.))),
+        ..Default::default()
+    });
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+fn scrolls_sideways_to_the_end_of_the_longest_line(cx: &mut TestAppContext) {
+    let fixture = notes();
+    let (workspace, cx) = open_workspace(&fixture, cx);
+    let diff = open_notes_diff(&workspace, cx);
+    let width = character_width(cx);
+    let bounds = diff.read_with(cx, |diff, _| diff.body_bounds());
+    let left_of = |pane: Pane, cx: &mut VisualTestContext| {
+        diff.update_in(cx, |diff, window, cx| diff.text_left(pane, window, cx))
+            .unwrap()
+    };
+    let old_left = left_of(Pane::Old, cx);
+    let new_left = left_of(Pane::New, cx);
+    let fitting = ((bounds.right() - new_left) / width) as usize;
+
+    // Too long for its side, though the whole view is wide enough for it. The tabs take four
+    // columns each.
+    let columns = fitting + 20;
+    let long = format!("\t\t{}", "x".repeat(columns - 8));
+    fixture.write("notes.txt", &format!("first\n{long}\n"));
+    diff.update(cx, |diff, cx| diff.reload(cx));
+    wait(cx, |cx| {
+        diff.read_with(cx, |diff, _| {
+            diff.text_diff()
+                .is_some_and(|text| text.new.text.contains(&long))
+        })
+    });
+    cx.run_until_parked();
+
+    let over = |x: Pixels| point(x + px(30.), bounds.top() + px(30.));
+    for hovered in [old_left, new_left] {
+        scroll_sideways(over(hovered), true, cx);
+        let end = left_of(Pane::New, cx) + width * columns as f32;
+        assert!(
+            end <= bounds.right() && end > bounds.right() - px(40.),
+            "the line ends at {end:?}, the view at {:?}",
+            bounds.right()
+        );
+        assert_eq!(
+            old_left - left_of(Pane::Old, cx),
+            new_left - left_of(Pane::New, cx),
+            "both sides move together"
+        );
+        scroll_sideways(over(hovered), false, cx);
+        assert_eq!(left_of(Pane::New, cx), new_left);
+    }
+
+    // In one column the same line fits, and nothing moves.
+    diff.update(cx, |diff, cx| diff.set_mode(DiffMode::Unified, cx));
+    cx.run_until_parked();
+    let unified_left = left_of(Pane::Unified, cx);
+    scroll_sideways(over(unified_left), true, cx);
+    assert_eq!(left_of(Pane::Unified, cx), unified_left);
 }

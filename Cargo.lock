@@ -5310,6 +5310,7 @@ dependencies = [
  "trash",
  "ui",
  "unicode-segmentation",
+ "unicode-width",
  "vcs",
 ]
 

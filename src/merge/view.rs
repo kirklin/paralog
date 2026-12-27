@@ -3,8 +3,8 @@ use std::ops::Range;
 use gpui::{
     App, AppContext as _, Bounds, Context, DispatchPhase, Entity, EventEmitter, FocusHandle,
     Focusable, Font, Hitbox, HitboxBehavior, Hsla, IntoElement, MouseButton, MouseDownEvent,
-    Pixels, Render, ScrollEvent, ShapedLine, SharedString, Subscription, Task, TextAlign, TextRun,
-    WeakEntity, Window, canvas, div, fill, point, prelude::*, px, size,
+    Pixels, Point, Render, ScrollEvent, ShapedLine, SharedString, Subscription, Task, TextAlign,
+    TextRun, WeakEntity, Window, canvas, div, fill, point, prelude::*, px, size,
 };
 use syntax::{Language, Span};
 use ui::{ActiveTheme, Button, IconName, Theme};
@@ -12,7 +12,7 @@ use ui::{ActiveTheme, Button, IconName, Theme};
 use super::{
     MergeChange, SideState, Versions, applied_text, follow_edit, settle, start, take_whole,
 };
-use crate::diff::paint::{band, expand_tabs, paint_icon, styled_runs};
+use crate::diff::paint::{band, columns, expand_tabs, paint_icon, styled_runs};
 use crate::editor::{CodeEditor, CodeEditorEvent, LineMark};
 use crate::format::short_hash;
 use crate::i18n::{fill as fill_text, t};
@@ -20,6 +20,10 @@ use crate::project::Project;
 
 const DIVIDER_WIDTH: Pixels = px(44.);
 const BUTTON_SIZE: Pixels = px(16.);
+/// The line numbers of a side.
+const SIDE_GUTTER: Pixels = px(44.);
+/// Between the line numbers of a side and its text.
+const SIDE_TEXT_PADDING: Pixels = px(6.);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MergeViewEvent {
@@ -47,6 +51,15 @@ impl SideText {
                 .map(|language| syntax::highlight_lines(language, text))
                 .unwrap_or_default(),
         }
+    }
+
+    /// The most columns any line takes.
+    fn widest(&self) -> usize {
+        self.lines
+            .iter()
+            .map(|line| columns(&self.text[line.clone()]))
+            .max()
+            .unwrap_or(0)
     }
 }
 
@@ -216,9 +229,15 @@ impl MergeView {
         let current = changes
             .iter()
             .position(|change| change.is_conflict() && !change.is_resolved());
+        let ours = SideText::new(&versions.ours, language);
+        let theirs = SideText::new(&versions.theirs, language);
+        let widest = ours.widest().max(theirs.widest());
+        editor.update(cx, |editor, cx| {
+            editor.scroll_with(SIDE_GUTTER + SIDE_TEXT_PADDING, widest, cx)
+        });
         self.state = State::Ready(Box::new(Ready {
-            ours: SideText::new(&versions.ours, language),
-            theirs: SideText::new(&versions.theirs, language),
+            ours,
+            theirs,
             versions,
             changes,
             editor: editor.clone(),
@@ -527,9 +546,10 @@ impl Alignment {
     }
 }
 
-/// How far the result is scrolled down.
-fn result_scroll(ready: &Ready, cx: &App) -> Pixels {
-    -ready.editor.read(cx).scroll_handle().offset().y
+/// How far the result is scrolled across and down.
+fn result_scroll(ready: &Ready, cx: &App) -> Point<Pixels> {
+    let offset = ready.editor.read(cx).scroll_handle().offset();
+    point(-offset.x, -offset.y)
 }
 
 /// How far a side is scrolled down so that its lines sit beside the result's: the side's
@@ -540,6 +560,8 @@ fn side_scroll(alignment: &Alignment, ours: bool, scroll: Pixels, line_height: P
 
 struct SideLayout {
     lines: Vec<(Pixels, Option<Hsla>, ShapedLine, ShapedLine)>,
+    /// How far the lines are scrolled across, as the result is.
+    scroll_x: Pixels,
     hitbox: Hitbox,
     view: WeakEntity<MergeView>,
     background: Hsla,
@@ -584,7 +606,8 @@ fn prepaint_side(
     let line_height = theme.code_line_height;
     let side = if ours { &ready.ours } else { &ready.theirs };
     let alignment = Alignment::of(ready, cx);
-    let top = side_scroll(&alignment, ours, result_scroll(ready, cx), line_height);
+    let scroll = result_scroll(ready, cx);
+    let top = side_scroll(&alignment, ours, scroll.y, line_height);
     let first = (top / line_height).floor().max(0.) as usize;
     let last =
         (((top + bounds.size.height) / line_height).ceil().max(0.) as usize).min(side.lines.len());
@@ -633,6 +656,7 @@ fn prepaint_side(
     let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
     Some(SideLayout {
         lines,
+        scroll_x: scroll.x,
         hitbox,
         view: view.clone(),
         background: theme.code_background,
@@ -649,7 +673,8 @@ fn paint_side(
     let Some(layout) = layout else {
         return;
     };
-    let gutter = px(44.);
+    let text_left = bounds.origin.x + SIDE_GUTTER;
+    let text_area = Bounds::from_corners(point(text_left, bounds.origin.y), bounds.bottom_right());
     window.with_content_mask(Some(gpui::ContentMask { bounds }), |window| {
         window.paint_quad(fill(bounds, layout.background));
         for (y, background, shaped, number) in &layout.lines {
@@ -665,7 +690,7 @@ fn paint_side(
             }
             number
                 .paint(
-                    point(bounds.origin.x + gutter - px(10.) - number.width(), top),
+                    point(text_left - px(10.) - number.width(), top),
                     layout.line_height,
                     TextAlign::Left,
                     None,
@@ -673,16 +698,18 @@ fn paint_side(
                     cx,
                 )
                 .ok();
-            shaped
-                .paint(
-                    point(bounds.origin.x + gutter + px(6.), top),
-                    layout.line_height,
-                    TextAlign::Left,
-                    None,
-                    window,
-                    cx,
-                )
-                .ok();
+            window.with_content_mask(Some(gpui::ContentMask { bounds: text_area }), |window| {
+                shaped
+                    .paint(
+                        point(text_left + SIDE_TEXT_PADDING - layout.scroll_x, top),
+                        layout.line_height,
+                        TextAlign::Left,
+                        None,
+                        window,
+                        cx,
+                    )
+                    .ok();
+            });
         }
     });
     let hitbox = layout.hitbox.clone();
@@ -694,7 +721,8 @@ fn paint_side(
     });
 }
 
-/// Scrolls the result, which the sides follow, by a wheel turned over a side.
+/// Scrolls the result, which the sides follow, by a wheel turned over a side: down or
+/// across, whichever it turned further, as over the result itself.
 fn scroll_result(
     view: &WeakEntity<MergeView>,
     event: &ScrollEvent,
@@ -714,8 +742,13 @@ fn scroll_result(
         let scroll = editor.scroll_handle();
         let offset = scroll.offset();
         let max = line_height * editor.line_count() as f32;
-        let y = (offset.y + delta.y).clamp(-max, px(0.));
-        scroll.set_offset(point(offset.x, y));
+        let to = if delta.x.abs() > delta.y.abs() {
+            let x = (offset.x + delta.x).clamp(-scroll.max_offset().x, px(0.));
+            point(x, offset.y)
+        } else {
+            point(offset.x, (offset.y + delta.y).clamp(-max, px(0.)))
+        };
+        scroll.set_offset(to);
         cx.notify();
     });
     window.refresh();
@@ -755,7 +788,7 @@ fn prepaint_divider(
     let theme = cx.theme().clone();
     let line_height = theme.code_line_height;
     let alignment = Alignment::of(ready, cx);
-    let scroll = result_scroll(ready, cx);
+    let scroll = result_scroll(ready, cx).y;
     let side_top = side_scroll(&alignment, ours, scroll, line_height);
     let top = bounds.origin.y;
     let mut bands = Vec::new();

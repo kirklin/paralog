@@ -6,6 +6,7 @@ use gpui::{
     App, AppContext as _, Bounds, ClipboardItem, Context, Entity, EventEmitter, FocusHandle,
     Focusable, IntoElement, KeyBinding, KeyContext, Pixels, Render, ScrollHandle, SharedString,
     Subscription, Task, Window, actions, anchored, canvas, deferred, div, point, prelude::*, px,
+    relative,
 };
 use rustc_hash::FxHashSet;
 use ui::{ActiveTheme, Button, IconName, Menu, Popup};
@@ -17,8 +18,7 @@ use super::model::{
     unified_rows,
 };
 use super::paint::{
-    self, CONTROLS_WIDTH, DiffMode, HunkChoice, HunkControls, PaintInput, PlacedControls,
-    SelectEvent, Target,
+    self, DiffMode, HunkChoice, HunkControls, PaintInput, PlacedControls, SelectEvent, Target,
 };
 use super::selection::{DiffSelection, Pane, Rows};
 use crate::changes::model::{FileKey, Inclusion, LocalChanges, LocalChangesEvent};
@@ -291,14 +291,7 @@ impl DiffView {
             this.update(cx, |this, cx| {
                 this.state = match result {
                     Ok(DiffContent::Text(diff)) => {
-                        let longest = diff
-                            .old
-                            .lines
-                            .iter()
-                            .chain(diff.new.lines.iter())
-                            .map(|range| range.len())
-                            .max()
-                            .unwrap_or(0);
+                        let longest = paint::longest_line(&diff);
                         State::Text { diff, longest }
                     }
                     Ok(DiffContent::Binary { old_size, new_size }) => {
@@ -1151,12 +1144,15 @@ impl DiffView {
             DiffMode::Unified => self.unified.len() as u32,
         };
         let controls = self.controls(cx);
-        let viewport_width = self.scroll.bounds().size.width;
-        let mut content =
-            paint::content_size(rows, longest, viewport_width, paint::Metrics::of(&theme));
-        if controls.is_some() && self.mode == DiffMode::Unified {
-            content.width += CONTROLS_WIDTH;
-        }
+        let content = paint::content_size(
+            &diff,
+            rows,
+            longest,
+            self.mode,
+            controls.is_some(),
+            &theme,
+            window,
+        );
         let layout = self.layout.clone();
         let unified = self.unified.clone();
         let mode = self.mode;
@@ -1174,6 +1170,7 @@ impl DiffView {
         let selection = self.selection;
         let selecting = self.selecting;
         let scrollbar = ui::vertical_scrollbar("diff-scrollbar", &self.scroll, window, cx);
+        let horizontal = ui::horizontal_scrollbar("diff-scrollbar-x", &self.scroll, window, cx);
         div()
             .relative()
             .flex_1()
@@ -1182,9 +1179,16 @@ impl DiffView {
                 div()
                     .id("diff-scroll")
                     .size_full()
+                    .flex()
                     .overflow_scroll()
                     .track_scroll(&self.scroll)
-                    .child(div().w(content.width).h(content.height)),
+                    .child(
+                        div()
+                            .flex_none()
+                            .w(relative(content.share))
+                            .h(content.height),
+                    )
+                    .child(div().flex_none().w(content.width).h(content.height)),
             )
             .child(
                 canvas(
@@ -1218,6 +1222,7 @@ impl DiffView {
                 .size_full(),
             )
             .child(scrollbar)
+            .child(horizontal)
             .into_any_element()
     }
 }

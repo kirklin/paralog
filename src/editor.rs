@@ -18,7 +18,7 @@ use ui::{
 };
 use unicode_segmentation::UnicodeSegmentation as _;
 
-use crate::diff::paint::{Expanded, expand_tabs, styled_runs};
+use crate::diff::paint::{Expanded, columns, expand_tabs, styled_runs};
 
 const BLINK_INTERVAL: Duration = Duration::from_millis(500);
 const MAX_UNDO: usize = 200;
@@ -111,6 +111,9 @@ pub struct CodeEditor {
     spans: Vec<Vec<Span>>,
     /// The most columns any line takes once tabs are expanded.
     widest: usize,
+    /// Text beside this one that scrolls sideways with it: where its lines start across, and
+    /// the most columns any of them takes.
+    beside: Option<(Pixels, usize)>,
     selection: Range<usize>,
     reversed: bool,
     marked: Option<Range<usize>>,
@@ -173,6 +176,7 @@ impl CodeEditor {
             language,
             spans: Vec::new(),
             widest: 0,
+            beside: None,
             selection: 0..0,
             reversed: false,
             marked: None,
@@ -256,6 +260,13 @@ impl CodeEditor {
         &self.scroll
     }
 
+    /// Lets the text scroll sideways as far as text shown beside it in the same width needs,
+    /// whose lines start `left` across and take up to `columns` columns.
+    pub fn scroll_with(&mut self, left: Pixels, columns: usize, cx: &mut Context<Self>) {
+        self.beside = Some((left, columns));
+        cx.notify();
+    }
+
     /// Colors whole lines, replacing the marks given before.
     pub fn set_marks(&mut self, marks: Vec<LineMark>, cx: &mut Context<Self>) {
         self.marks = marks;
@@ -291,15 +302,7 @@ impl CodeEditor {
             None => Vec::new(),
         };
         self.widest = (0..self.line_starts.len())
-            .map(|line| {
-                let range = self.line_range(line);
-                let text = &self.text[range];
-                if text.contains('\t') {
-                    expand_tabs(text).display.chars().count()
-                } else {
-                    text.chars().count()
-                }
-            })
+            .map(|line| columns(&self.text[self.line_range(line)]))
             .max()
             .unwrap_or(0);
     }
@@ -1186,8 +1189,13 @@ impl Render for CodeEditor {
             .width;
         let gutter = self.gutter_width(advance, &font, theme.code_font_size, window);
         let notes_width = self.notes_width(&font, theme.code_font_size, window);
+        let line_end = |left: Pixels, columns: usize| left + advance * columns as f32;
+        let own = line_end(gutter + TEXT_PADDING, self.widest);
+        let widest = self
+            .beside
+            .map_or(own, |(left, columns)| own.max(line_end(left, columns)));
         let content = size(
-            gutter + TEXT_PADDING * 2. + advance * self.widest as f32,
+            widest + TEXT_PADDING,
             theme.code_line_height * (self.line_count() as f32 + OVERSCROLL_LINES),
         );
         let mut context = KeyContext::default();
