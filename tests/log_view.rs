@@ -343,3 +343,90 @@ fn clicking_selects_and_modifiers_extend_or_toggle(cx: &mut TestAppContext) {
         ]
     );
 }
+
+/// The subject of every commit in the log, with the column and the color it is drawn in.
+fn drawn(
+    workspace: &gpui::Entity<Workspace>,
+    cx: &mut VisualTestContext,
+) -> Vec<(String, u16, u16)> {
+    workspace.read_with(cx, |workspace, cx| {
+        let snapshot = workspace.log().read(cx).snapshot().unwrap().clone();
+        (0..snapshot.len())
+            .map(|row| {
+                let place = snapshot.layout.row(row);
+                let subject = snapshot.commit(row).1.subject.to_owned();
+                (subject, place.lane, place.color)
+            })
+            .collect()
+    })
+}
+
+#[gpui::test]
+fn the_main_branch_stays_first_while_another_is_checked_out(cx: &mut TestAppContext) {
+    let (fixture, _origin) = Fixture::with_origin();
+    fixture.git(&["switch", "-q", "-c", "topic"]);
+    fixture.commit("topic.txt", "one", "topic one");
+    fixture.git(&["switch", "-q", "main"]);
+    fixture.commit("README.md", "more", "main ahead");
+    fixture.git(&["switch", "-q", "topic"]);
+    fixture.commit("topic.txt", "two", "topic two");
+    let (workspace, cx) = open(&fixture, cx);
+    let rows = drawn(&workspace, cx);
+    let topic = rows[0].2;
+    assert_ne!(topic, 0);
+    let expected = [
+        ("topic two", 1, topic),
+        ("topic one", 1, topic),
+        ("main ahead", 0, 0),
+        ("feat: add the command line entry", 0, 0),
+        ("chore: initialize the project", 0, 0),
+    ];
+    assert_eq!(
+        rows,
+        expected.map(|(subject, lane, color)| (subject.to_owned(), lane, color))
+    );
+}
+
+#[gpui::test]
+fn commits_to_pull_continue_the_main_branch(cx: &mut TestAppContext) {
+    let (fixture, _origin) = Fixture::with_origin();
+    fixture.commit("README.md", "more", "to pull");
+    fixture.git(&["push", "-q"]);
+    fixture.git(&["reset", "-q", "--hard", "HEAD~1"]);
+    let (workspace, cx) = open(&fixture, cx);
+    let rows = drawn(&workspace, cx);
+    assert_eq!(rows[0].0, "to pull");
+    assert!(
+        rows.iter()
+            .all(|(_, lane, color)| (*lane, *color) == (0, 0))
+    );
+}
+
+#[gpui::test]
+fn a_main_branch_that_parted_from_its_remote_goes_first(cx: &mut TestAppContext) {
+    let (fixture, _origin) = Fixture::with_origin();
+    fixture.commit("README.md", "theirs", "theirs");
+    fixture.git(&["push", "-q"]);
+    fixture.git(&["reset", "-q", "--hard", "HEAD~1"]);
+    fixture.commit("README.md", "ours", "ours");
+    let (workspace, cx) = open(&fixture, cx);
+    let rows = drawn(&workspace, cx);
+    let lane_of = |subject: &str| rows.iter().find(|row| row.0 == subject).unwrap().1;
+    assert_eq!((lane_of("ours"), lane_of("theirs")), (0, 1));
+}
+
+#[gpui::test]
+fn the_branch_checked_out_goes_first_without_a_main_branch(cx: &mut TestAppContext) {
+    let fixture = Fixture::empty();
+    fixture.commit("README.md", "hello", "start");
+    fixture.git(&["branch", "-m", "main", "trunk"]);
+    fixture.git(&["switch", "-q", "-c", "topic"]);
+    fixture.commit("topic.txt", "one", "topic");
+    fixture.git(&["switch", "-q", "trunk"]);
+    fixture.commit("README.md", "more", "trunk");
+    fixture.git(&["switch", "-q", "topic"]);
+    let (workspace, cx) = open(&fixture, cx);
+    let rows = drawn(&workspace, cx);
+    let lane_of = |subject: &str| rows.iter().find(|row| row.0 == subject).unwrap().1;
+    assert_eq!((lane_of("topic"), lane_of("trunk")), (0, 1));
+}

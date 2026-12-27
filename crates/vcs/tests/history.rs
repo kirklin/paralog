@@ -208,8 +208,8 @@ fn builds_a_sorted_graph_of_the_history() {
     );
     let head = store.index_of(&id(&commits[6])).unwrap();
     let head_node = nodes.iter().position(|index| *index == head).unwrap() as u32;
-    let mainline = dag.first_parent_chains(&[head_node]);
-    let layout = graph::layout(&dag, order, &mainline, LayoutOptions::default(), 8);
+    let roles = dag.roles(&[head_node], &[]);
+    let layout = graph::layout(&dag, order, &roles, LayoutOptions::default(), 8);
     // The merged feature runs in the second column next to main.
     assert_eq!(layout.row(2).lane, 1);
     assert_eq!(layout.row(3).lane, 1);

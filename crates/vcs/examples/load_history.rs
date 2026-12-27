@@ -45,8 +45,8 @@ fn main() {
             .and_then(|target| store.index_of(&target))
             .and_then(|index| nodes.iter().position(|node| *node == index))
             .map(|node| node as u32);
-        let mainline = dag.first_parent_chains(&head.into_iter().collect::<Vec<_>>());
-        let layout = graph::layout(&dag, order, &mainline, LayoutOptions::default(), 8);
+        let roles = dag.roles(&head.into_iter().collect::<Vec<_>>(), &[]);
+        let layout = graph::layout(&dag, order, &roles, LayoutOptions::default(), 8);
         println!(
             "layout {mode:?}: {:?}, widest row {} columns",
             step.elapsed(),

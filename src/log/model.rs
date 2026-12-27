@@ -4,7 +4,7 @@ use std::sync::Arc;
 use gpui::SharedString;
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
-use vcs::graph::{self, Children, Dag, Layout, LayoutOptions, SortMode};
+use vcs::graph::{self, Children, Dag, Layout, LayoutOptions, Role, SortMode};
 use vcs::history::{CommitRow, CommitStore};
 use vcs::refs::{Head, Refs};
 
@@ -203,7 +203,8 @@ pub struct LogData {
     pub nodes: Vec<(u16, u32)>,
     pub dag: Dag,
     pub labels: FxHashMap<u32, SmallVec<[RefLabel; 2]>>,
-    pub mainline: Vec<bool>,
+    /// The part each node plays in the graph.
+    pub roles: Vec<Role>,
     /// The node HEAD points at, per repository.
     pub heads: Vec<Option<u32>>,
     /// For each repository, the one whose history stands for its own: itself, or the
@@ -222,7 +223,7 @@ impl LogData {
         let mut nodes: Vec<(u16, u32)> = Vec::new();
         let mut dag = Dag::with_capacity(repos.iter().map(|repo| repo.store.len()).sum());
         let mut labels: FxHashMap<u32, SmallVec<[RefLabel; 2]>> = FxHashMap::default();
-        let mut primary_tips = Vec::new();
+        let mut trunks = Vec::new();
         let mut heads = Vec::with_capacity(repos.len());
         let mut node_index = Vec::with_capacity(repos.len());
         let mut upstream_pairs = Vec::new();
@@ -309,14 +310,7 @@ impl LogData {
 
             let head = refs.head.target().and_then(|target| node_of(&target));
             heads.push(head);
-            primary_tips.extend(head);
-            if let Some(default) = refs.default_branch() {
-                let target = refs
-                    .branch(&default)
-                    .map(|branch| branch.target)
-                    .or_else(|| refs.remote_branch(&default).map(|branch| branch.target));
-                primary_tips.extend(target.and_then(|target| node_of(&target)));
-            }
+            trunks.extend(main_branch_tip(refs, &dag, node_of).or(head));
             for branch in &refs.branches {
                 let upstream = branch
                     .upstream
@@ -346,10 +340,11 @@ impl LogData {
                 });
             }
         }
+        let checked_out: Vec<u32> = heads.iter().flatten().copied().collect();
+        let roles = dag.roles(&trunks, &checked_out);
         for list in labels.values_mut() {
             list.sort_by(|a, b| (!a.current, a.kind, &a.name).cmp(&(!b.current, b.kind, &b.name)));
         }
-        let mainline = dag.first_parent_chains(&primary_tips);
         let tracking = if upstream_pairs.is_empty() {
             FxHashMap::default()
         } else {
@@ -367,7 +362,7 @@ impl LogData {
             nodes,
             dag,
             labels,
-            mainline,
+            roles,
             heads,
             history_of,
             node_index,
@@ -420,6 +415,31 @@ impl LogData {
             .get(index as usize)
             .copied()
             .filter(|node| *node != u32::MAX)
+    }
+}
+
+/// The commit the main branch of a repository ends at, if it has one: of the branch here and
+/// the one it follows on the remote, the one that is further along, and the one here where
+/// they have parted.
+fn main_branch_tip(
+    refs: &Refs,
+    dag: &Dag,
+    node_of: impl Fn(&vcs::ObjectId) -> Option<u32>,
+) -> Option<u32> {
+    let default = refs.default_branch()?;
+    let local = refs.branch(default.strip_prefix("origin/").unwrap_or(&default));
+    let remote = refs.remote_branch(&default).or_else(|| {
+        let upstream = local?.upstream.as_deref()?;
+        refs.remote_branch(upstream)
+    });
+    let local = local.and_then(|branch| node_of(&branch.target));
+    let remote = remote.and_then(|branch| node_of(&branch.target));
+    match (local, remote) {
+        (Some(local), Some(remote)) => {
+            let behind = dag.first_parent_chains(&[remote])[local as usize];
+            Some(if behind { remote } else { local })
+        }
+        (local, remote) => local.or(remote),
     }
 }
 
@@ -497,13 +517,8 @@ impl LogSnapshot {
             None => {
                 let repos: Vec<u32> = data.nodes.iter().map(|(repo, _)| *repo as u32).collect();
                 let order = graph::sort_grouped(&data.dag, options.sort, Some(&repos));
-                let layout = graph::layout(
-                    &data.dag,
-                    order,
-                    &data.mainline,
-                    layout_options,
-                    LANE_COLORS,
-                );
+                let layout =
+                    graph::layout(&data.dag, order, &data.roles, layout_options, LANE_COLORS);
                 Self {
                     data,
                     layout,
@@ -513,17 +528,14 @@ impl LogSnapshot {
             }
             Some(keep) => {
                 let (dag, kept) = data.dag.simplify(&keep);
-                let mainline: Vec<bool> = kept
-                    .iter()
-                    .map(|node| data.mainline[*node as usize])
-                    .collect();
+                let roles: Vec<Role> = kept.iter().map(|node| data.roles[*node as usize]).collect();
                 // Each repository's history stays together: none runs through another's.
                 let repos: Vec<u32> = kept
                     .iter()
                     .map(|node| data.nodes[*node as usize].0 as u32)
                     .collect();
                 let order = graph::sort_grouped(&dag, options.sort, Some(&repos));
-                let layout = graph::layout(&dag, order, &mainline, layout_options, LANE_COLORS);
+                let layout = graph::layout(&dag, order, &roles, layout_options, LANE_COLORS);
                 let mut index = vec![u32::MAX; data.nodes.len()];
                 for (position, node) in kept.iter().enumerate() {
                     index[*node as usize] = position as u32;

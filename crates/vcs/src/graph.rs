@@ -87,6 +87,22 @@ impl Dag {
         marked
     }
 
+    /// What part each node plays in the graph: the first-parent chains from `trunks` are the
+    /// main branch, those from `heads` the branches checked out.
+    pub fn roles(&self, trunks: &[u32], heads: &[u32]) -> Vec<Role> {
+        let trunk = self.first_parent_chains(trunks);
+        let current = self.first_parent_chains(heads);
+        trunk
+            .into_iter()
+            .zip(current)
+            .map(|(trunk, current)| match (trunk, current) {
+                (true, _) => Role::Trunk,
+                (false, true) => Role::Current,
+                (false, false) => Role::Side,
+            })
+            .collect()
+    }
+
     /// Every node reachable from `tips`, tips included.
     pub fn reachable(&self, tips: &[u32]) -> Vec<bool> {
         let mut marked = vec![false; self.len()];
@@ -347,10 +363,22 @@ pub fn sort_grouped(dag: &Dag, mode: SortMode, groups: Option<&[u32]>) -> Vec<u3
     order
 }
 
+/// The part a commit plays in the graph, which decides where it is drawn.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Role {
+    /// On no branch that stands out.
+    #[default]
+    Side,
+    /// On a branch that is checked out: the edge to its first parent is never cut.
+    Current,
+    /// On the main branch: never cut either, in the first column and the first color.
+    Trunk,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum ElementKind {
-    /// A lane passing the row, from `top` at the upper edge to `bottom` at the lower edge.
+    /// A lane passing the row in column `top`, which `bottom` equals.
     Through,
     /// An edge from `top` at the upper edge into the commit of the row.
     IntoNode,
@@ -388,7 +416,7 @@ pub struct Row {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LayoutOptions {
     /// Edges spanning more rows than this are cut into two short arrows, except the first
-    /// parent edges of mainline commits. Zero keeps every edge whole.
+    /// parent edges of the main branch and the ones checked out. Zero keeps every edge whole.
     pub long_edge: u32,
     /// How many rows each half of a cut edge keeps.
     pub stub: u32,
@@ -462,23 +490,173 @@ impl Layout {
     }
 }
 
+/// No line, row or color.
+const NONE: u32 = u32::MAX;
+const NO_COLOR: u16 = u16::MAX;
+
+/// The commits of a graph split into lines, each a run of first parents that is drawn in one
+/// column and one color from its newest commit to its oldest.
+struct Lines {
+    /// The line of every node.
+    of: Vec<u32>,
+    /// The newest node of every line.
+    tops: Vec<u32>,
+    /// What picks the color of every line: the seed of its oldest node, which stays the same
+    /// as the branch grows.
+    seeds: Vec<u32>,
+    /// Whether the line is part of a main branch.
+    trunk: Vec<bool>,
+}
+
+impl Lines {
+    /// Commits on several branches go to the main one, then to the one checked out, then to
+    /// the branch that comes first in `order`.
+    fn new(dag: &Dag, order: &[u32], role_of: impl Fn(u32) -> Role) -> Self {
+        let mut lines = Self {
+            of: vec![NONE; dag.len()],
+            tops: Vec::new(),
+            seeds: Vec::new(),
+            trunk: Vec::new(),
+        };
+        for role in [Role::Trunk, Role::Current, Role::Side] {
+            for &top in order {
+                if lines.of[top as usize] != NONE || role_of(top) != role {
+                    continue;
+                }
+                let line = lines.tops.len() as u32;
+                let mut node = top;
+                loop {
+                    lines.of[node as usize] = line;
+                    match dag.parents(node).first() {
+                        Some(&parent)
+                            if lines.of[parent as usize] == NONE && role_of(parent) == role =>
+                        {
+                            node = parent
+                        }
+                        _ => break,
+                    }
+                }
+                lines.tops.push(top);
+                lines.seeds.push(dag.seed(node));
+                lines.trunk.push(role == Role::Trunk);
+            }
+        }
+        lines
+    }
+}
+
+/// An edge on its way down, in a column of its own.
 #[derive(Clone, Copy)]
 struct Lane {
+    /// The row of the commit it leads to, [`NONE`] for the upper half of a cut edge.
     target: u32,
+    /// The line it is part of, [`NONE`] for an edge from one line to another.
+    line: u32,
     color: u16,
-    /// Row in which a cut edge ends with an arrow, `u32::MAX` for whole edges.
+    /// Row in which a cut edge ends with an arrow, [`NONE`] for whole edges.
     ends_at: u32,
     /// Row of the commit at the other end of a cut edge.
     far_end: u32,
 }
 
-/// Assigns columns to the commits of `order` and the edges between them.
-/// `mainline` marks commits whose first parent edge is never cut and whose lanes take the
-/// first color; other lanes take one of the remaining `palette - 1` colors by their seed.
+/// The lower half of a cut edge, which resumes a few rows above its parent. Ordered by the
+/// row it resumes in.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct Resuming {
+    row: u32,
+    parent_row: u32,
+    child_row: u32,
+    column: u32,
+    line: u32,
+    color: u16,
+}
+
+/// The columns of the graph between two rows.
+struct Columns {
+    /// Lanes crossing the upper edge of the row.
+    above: Vec<Option<Lane>>,
+    /// Lanes crossing its lower edge.
+    below: Vec<Option<Lane>>,
+    /// The color each column was last drawn in.
+    colors: Vec<u16>,
+}
+
+impl Columns {
+    /// Whether a lane can start in the middle of row `row` in `column`.
+    fn is_free(&self, column: usize, row: u32) -> bool {
+        let arrow_ends = |lane: &Option<Lane>| lane.is_some_and(|lane| lane.ends_at == row);
+        !matches!(self.below.get(column), Some(Some(_)))
+            && !self.above.get(column).is_some_and(arrow_ends)
+    }
+
+    /// The first column from `start` on where a lane can start in row `row`, `except` left
+    /// out.
+    fn first_free(&self, start: usize, row: u32, except: Option<usize>) -> usize {
+        (start..)
+            .find(|column| Some(*column) != except && self.is_free(*column, row))
+            .expect("there are more columns than lanes")
+    }
+
+    fn open(&mut self, column: usize, lane: Lane) {
+        if self.below.len() <= column {
+            self.below.resize(column + 1, None);
+        }
+        self.below[column] = Some(lane);
+        self.paint(column, lane.color);
+    }
+
+    fn paint(&mut self, column: usize, color: u16) {
+        if self.colors.len() <= column {
+            self.colors.resize(column + 1, NO_COLOR);
+        }
+        self.colors[column] = color;
+    }
+
+    /// The column of the lane below the row that leads to the commit of row `target`, the
+    /// one of `line` if there are several.
+    fn leading_to(&self, target: u32, line: u32) -> Option<usize> {
+        let leads = |lane: &Option<Lane>| lane.is_some_and(|lane| lane.target == target);
+        self.below
+            .iter()
+            .position(|lane| leads(lane) && lane.is_some_and(|lane| lane.line == line))
+            .or_else(|| self.below.iter().position(leads))
+    }
+
+    /// A color for a line that starts in `column`: the one `seed` picks, or the next that
+    /// neither a lane beside it nor the last line in the same column has. The first color of
+    /// the palette is left to main branches.
+    fn color(&self, seed: u32, column: usize, palette: u16) -> u16 {
+        let choices = palette - 1;
+        if choices == 0 {
+            return 0;
+        }
+        let beside = |color: u16| {
+            self.above
+                .iter()
+                .chain(&self.below)
+                .flatten()
+                .any(|lane| lane.color == color)
+        };
+        let first = (seed % choices as u32) as u16;
+        let candidates = || (0..choices).map(|step| 1 + (first + step) % choices);
+        candidates()
+            .find(|color| self.colors.get(column) != Some(color) && !beside(*color))
+            .or_else(|| candidates().find(|color| !beside(*color)))
+            .unwrap_or(1 + first)
+    }
+}
+
+/// Assigns columns to the commits of `order` and the edges between them. `roles` tells what
+/// part each commit plays; commits it leaves out are [`Role::Side`].
+///
+/// Every line of first parents keeps one column and one color. The main branch takes the
+/// first column, which stays empty beside newer commits of other branches, and the first
+/// color; other lines take the leftmost free column and one of the remaining `palette - 1`
+/// colors. An edge that leaves its line joins a lane that already leads to the same commit.
 pub fn layout(
     dag: &Dag,
     order: Vec<u32>,
-    mainline: &[bool],
+    roles: &[Role],
     options: LayoutOptions,
     palette: u16,
 ) -> Layout {
@@ -491,13 +669,12 @@ pub fn layout(
     for (row, &node) in order.iter().enumerate() {
         row_of[node as usize] = row as u32;
     }
-    let color_of = |node: u32| {
-        if palette == 1 || mainline.get(node as usize).copied().unwrap_or(false) {
-            0
-        } else {
-            1 + (dag.seed(node) % (palette as u32 - 1)) as u16
-        }
-    };
+    let role_of = |node: u32| roles.get(node as usize).copied().unwrap_or_default();
+    let lines = Lines::new(dag, &order, role_of);
+    let trunk_ends = order
+        .iter()
+        .rposition(|node| role_of(*node) == Role::Trunk)
+        .map_or(0, |row| row as u32 + 1);
     let cut_threshold = if options.long_edge == 0 {
         u32::MAX
     } else {
@@ -506,72 +683,55 @@ pub fn layout(
 
     let mut rows = Vec::with_capacity(order.len());
     let mut elements: Vec<Element> = Vec::with_capacity(order.len() * 3);
-    let mut lanes: Vec<Lane> = Vec::new();
-    let mut next: Vec<Lane> = Vec::new();
-    // Cut edges resume `stub` rows above their parent: (start row, parent row, color, child row).
-    let mut resuming: BinaryHeap<Reverse<(u32, u32, u16, u32)>> = BinaryHeap::new();
-    let mut moves: Vec<(u16, u16, Lane)> = Vec::new();
+    let mut columns = Columns {
+        above: Vec::new(),
+        below: Vec::new(),
+        colors: Vec::new(),
+    };
+    let mut line_colors = vec![NO_COLOR; lines.tops.len()];
+    for (color, trunk) in line_colors.iter_mut().zip(&lines.trunk) {
+        if *trunk {
+            *color = 0;
+        }
+    }
+    let mut resuming: BinaryHeap<Reverse<Resuming>> = BinaryHeap::new();
 
     for (row, &node) in order.iter().enumerate() {
         let row = row as u32;
         let start = elements.len() as u32;
-        let incoming = lanes.iter().position(|lane| lane.target == row);
-        let node_color = match incoming {
-            Some(position) => lanes[position].color,
-            None => color_of(node),
-        };
+        let line = lines.of[node as usize];
+        // The first column is kept for the main branch for as long as it goes on.
+        let first_column = usize::from(row < trunk_ends);
 
-        // Outgoing edges of the commit, in parent order.
-        let mut outgoing: SmallVec<[Lane; 2]> = SmallVec::new();
-        for (index, &parent) in dag.parents(node).iter().enumerate() {
-            let parent_row = row_of[parent as usize];
-            if parent_row == u32::MAX
-                || outgoing
-                    .iter()
-                    .any(|lane| lane.far_end == parent_row || lane.target == parent_row)
-            {
-                continue;
-            }
-            let color = if index == 0 {
-                node_color
-            } else {
-                color_of(parent)
-            };
-            let length = parent_row - row;
-            let keep_whole = index == 0 && mainline.get(node as usize).copied().unwrap_or(false);
-            if length > cut_threshold && !keep_whole {
-                outgoing.push(Lane {
-                    target: u32::MAX,
-                    color,
-                    ends_at: row + options.stub,
-                    far_end: parent_row,
-                });
-                resuming.push(Reverse((parent_row - options.stub, parent_row, color, row)));
-            } else {
-                outgoing.push(Lane {
-                    target: parent_row,
-                    color,
-                    ends_at: u32::MAX,
-                    far_end: u32::MAX,
-                });
-            }
+        // Lanes that lead here or are cut here end, the others go on where they are.
+        columns.below.clear();
+        for lane in &columns.above {
+            let goes_on = lane.is_some_and(|lane| lane.target != row && lane.ends_at != row);
+            columns.below.push(lane.filter(|_| goes_on));
         }
+        let leads_here = |lane: &Option<Lane>| lane.is_some_and(|lane| lane.target == row);
+        let column = columns
+            .above
+            .iter()
+            .position(|lane| leads_here(lane) && lane.is_some_and(|lane| lane.line == line))
+            .or_else(|| (lines.trunk[line as usize] && columns.is_free(0, row)).then_some(0))
+            .or_else(|| columns.above.iter().position(leads_here))
+            .unwrap_or_else(|| columns.first_free(first_column, row, None));
+        if line_colors[line as usize] == NO_COLOR {
+            line_colors[line as usize] = columns.color(lines.seeds[line as usize], column, palette);
+        }
+        let color = line_colors[line as usize];
+        columns.paint(column, color);
 
-        // Lay out the lower edge: continuing lanes keep their order, the commit's own lanes
-        // take the place of its first incoming lane, or go last for a commit nothing points at.
-        next.clear();
-        moves.clear();
-        let mut own_start = None;
-        for (position, lane) in lanes.iter().enumerate() {
+        for (position, lane) in columns.above.iter().enumerate() {
+            let Some(lane) = lane else {
+                continue;
+            };
             if lane.target == row {
-                if Some(position) == incoming {
-                    own_start = Some(next.len());
-                    next.extend(outgoing.iter().copied());
-                }
                 elements.push(Element {
                     kind: ElementKind::IntoNode,
                     top: position as u16,
-                    bottom: incoming.unwrap_or(position) as u16,
+                    bottom: column as u16,
                     color: lane.color,
                     target: u32::MAX,
                 });
@@ -583,68 +743,151 @@ pub fn layout(
                     color: lane.color,
                     target: lane.far_end,
                 });
+            }
+        }
+        for (position, lane) in columns.below.iter().enumerate() {
+            if let Some(lane) = lane {
+                elements.push(Element {
+                    kind: ElementKind::Through,
+                    top: position as u16,
+                    bottom: position as u16,
+                    color: lane.color,
+                    target: u32::MAX,
+                });
+            }
+        }
+
+        // The edges out of the commit, in parent order.
+        let mut linked: SmallVec<[u32; 2]> = SmallVec::new();
+        for (index, &parent) in dag.parents(node).iter().enumerate() {
+            let parent_row = row_of[parent as usize];
+            if parent_row == u32::MAX || linked.contains(&parent_row) {
+                continue;
+            }
+            linked.push(parent_row);
+            let first = index == 0;
+            let parent_line = lines.of[parent as usize];
+            let goes_on = first && parent_line == line;
+            let joined = if goes_on {
+                None
             } else {
-                moves.push((position as u16, next.len() as u16, *lane));
-                next.push(*lane);
-            }
-        }
-        let (node_lane, own_start) = match (incoming, own_start) {
-            (Some(position), Some(own_start)) => (position as u16, own_start),
-            _ => {
-                let own_start = next.len();
-                next.extend(outgoing.iter().copied());
-                (own_start as u16, own_start)
-            }
-        };
-        for &(top, bottom, lane) in &moves {
-            elements.push(Element {
-                kind: ElementKind::Through,
-                top,
-                bottom,
-                color: lane.color,
-                target: u32::MAX,
+                columns.leading_to(parent_row, parent_line)
+            };
+            // The line itself goes straight down; so does its last edge, to the commit it
+            // started from. A merged line starts in a column of its own.
+            let starts_line = !first && lines.tops[parent_line as usize] == parent;
+            let to = joined.unwrap_or_else(|| {
+                if first {
+                    column
+                } else if starts_line
+                    && lines.trunk[parent_line as usize]
+                    && columns.is_free(0, row)
+                {
+                    0
+                } else {
+                    columns.first_free(first_column, row, None)
+                }
             });
-        }
-        for (offset, lane) in outgoing.iter().enumerate() {
+            let edge_color = if first {
+                color
+            } else {
+                if line_colors[parent_line as usize] == NO_COLOR {
+                    line_colors[parent_line as usize] =
+                        columns.color(lines.seeds[parent_line as usize], to, palette);
+                }
+                line_colors[parent_line as usize]
+            };
             elements.push(Element {
                 kind: ElementKind::OutOfNode,
-                top: node_lane,
-                bottom: (own_start + offset) as u16,
-                color: lane.color,
+                top: column as u16,
+                bottom: to as u16,
+                color: edge_color,
                 target: u32::MAX,
             });
+            if joined.is_some() {
+                continue;
+            }
+            let lane_line = if goes_on || starts_line {
+                parent_line
+            } else {
+                NONE
+            };
+            let keep_whole = first && role_of(node) != Role::Side;
+            if parent_row - row > cut_threshold && !keep_whole {
+                columns.open(
+                    to,
+                    Lane {
+                        target: NONE,
+                        line: lane_line,
+                        color: edge_color,
+                        ends_at: row + options.stub,
+                        far_end: parent_row,
+                    },
+                );
+                resuming.push(Reverse(Resuming {
+                    row: parent_row - options.stub,
+                    parent_row,
+                    child_row: row,
+                    column: to as u32,
+                    line: lane_line,
+                    color: edge_color,
+                }));
+            } else {
+                columns.open(
+                    to,
+                    Lane {
+                        target: parent_row,
+                        line: lane_line,
+                        color: edge_color,
+                        ends_at: NONE,
+                        far_end: NONE,
+                    },
+                );
+            }
         }
-        while let Some(Reverse((start_row, parent_row, color, child_row))) =
-            resuming.peek().copied()
-        {
-            if start_row != row {
-                debug_assert!(start_row > row, "a cut edge resumes below its child");
+        while let Some(Reverse(edge)) = resuming.peek().copied() {
+            if edge.row != row {
+                debug_assert!(edge.row > row, "a cut edge resumes below its child");
                 break;
             }
             resuming.pop();
+            // Where it left off when that column is free again.
+            let before = edge.column as usize;
+            let to = if before != column && columns.is_free(before, row) {
+                before
+            } else {
+                columns.first_free(first_column, row, Some(column))
+            };
             elements.push(Element {
                 kind: ElementKind::ArrowUp,
-                top: next.len() as u16,
-                bottom: next.len() as u16,
-                color,
-                target: child_row,
+                top: to as u16,
+                bottom: to as u16,
+                color: edge.color,
+                target: edge.child_row,
             });
-            next.push(Lane {
-                target: parent_row,
-                color,
-                ends_at: u32::MAX,
-                far_end: child_row,
-            });
+            columns.open(
+                to,
+                Lane {
+                    target: edge.parent_row,
+                    line: edge.line,
+                    color: edge.color,
+                    ends_at: NONE,
+                    far_end: edge.child_row,
+                },
+            );
         }
 
-        let width = lanes.len().max(next.len()).max(node_lane as usize + 1) as u16;
+        while columns.below.last().is_some_and(Option::is_none) {
+            columns.below.pop();
+        }
+        let width = columns.above.len().max(columns.below.len()).max(column + 1) as u16;
         rows.push(Row {
-            lane: node_lane,
-            color: node_color,
+            lane: column as u16,
+            color,
             width,
             start,
         });
-        std::mem::swap(&mut lanes, &mut next);
+        std::mem::swap(&mut columns.above, &mut columns.below);
     }
 
     Layout {
@@ -742,7 +985,7 @@ mod tests {
     fn linear_history_uses_one_lane() {
         let dag = dag(&[(3, &[1]), (2, &[2]), (1, &[])]);
         let order = sort(&dag, SortMode::Standard);
-        let layout = layout(&dag, order, &[false; 3], LayoutOptions::default(), 8);
+        let layout = layout(&dag, order, &[], LayoutOptions::default(), 8);
         for row in 0..3 {
             assert_eq!(layout.row(row).lane, 0);
             assert_eq!(layout.row(row).width, 1);
@@ -766,7 +1009,7 @@ mod tests {
     fn merge_opens_a_lane_to_the_right_and_closes_it_at_the_fork() {
         let dag = dag(&[(50, &[1, 2]), (49, &[4]), (30, &[3]), (20, &[4]), (10, &[])]);
         let order = sort(&dag, SortMode::Standard);
-        let layout = layout(&dag, order, &[false; 5], LayoutOptions::default(), 8);
+        let layout = layout(&dag, order, &[], LayoutOptions::default(), 8);
         // Row 0: the merge with two outgoing edges.
         assert_eq!(layout.row(0).lane, 0);
         assert_eq!(layout.row(0).width, 2);
@@ -798,8 +1041,8 @@ mod tests {
     }
 
     #[test]
-    fn long_edges_are_cut_into_arrows_unless_on_the_mainline() {
-        // A side branch commit (0) whose parent is the last of a 40 commit mainline.
+    fn long_edges_are_cut_into_arrows_unless_on_the_main_branch() {
+        // A side branch commit (0) whose parent is the last of a main branch of 40 commits.
         let mut nodes: Vec<(i64, Vec<u32>)> = Vec::new();
         nodes.push((1000, vec![41]));
         for index in 1..=40 {
@@ -812,8 +1055,8 @@ mod tests {
         }
         let order = sort(&dag, SortMode::Date);
         assert_eq!(order[0], 0);
-        let mainline = dag.first_parent_chains(&[1]);
-        let layout = layout(&dag, order, &mainline, LayoutOptions::default(), 8);
+        let roles = dag.roles(&[1], &[]);
+        let layout = layout(&dag, order, &roles, LayoutOptions::default(), 8);
         let arrows: Vec<_> = (0..layout.len())
             .flat_map(|row| {
                 layout
@@ -849,25 +1092,238 @@ mod tests {
             (10, &[]),
         ]);
         let order = sort(&dag, SortMode::Standard);
-        let layout = layout(&dag, order, &[false; 5], LayoutOptions::default(), 8);
+        let layout = layout(&dag, order, &[], LayoutOptions::default(), 8);
         assert_eq!(layout.row(0).width, 3);
         assert_eq!(layout.width(0..layout.len()), 3);
         assert_eq!(layout.row(4).lane, 0);
     }
 
     #[test]
-    fn mainline_lanes_take_the_first_color_and_others_never_do() {
+    fn the_main_branch_takes_the_first_color_and_others_never_do() {
         let dag = dag(&[(50, &[1, 2]), (49, &[4]), (30, &[3]), (20, &[4]), (10, &[])]);
-        let mainline = dag.first_parent_chains(&[0]);
+        let roles = dag.roles(&[0], &[]);
         let order = sort(&dag, SortMode::Standard);
-        let layout = layout(&dag, order, &mainline, LayoutOptions::default(), 8);
+        let layout = layout(&dag, order, &roles, LayoutOptions::default(), 8);
         for row in 0..layout.len() {
             let node = layout.node(row);
             let color = layout.row(row).color;
-            if mainline[node as usize] {
-                assert_eq!(color, 0, "mainline commit {node}");
+            if roles[node as usize] == Role::Trunk {
+                assert_eq!(color, 0, "commit {node} of the main branch");
             } else {
                 assert_ne!(color, 0, "side commit {node}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_main_branch_keeps_the_first_column_below_newer_branches() {
+        // 0 → 1 a feature on 4, newer than the main branch 2 → 3 → 4 → 5.
+        let dag = dag(&[
+            (90, &[1]),
+            (80, &[4]),
+            (70, &[3]),
+            (60, &[4]),
+            (50, &[5]),
+            (40, &[]),
+        ]);
+        let order = sort(&dag, SortMode::Standard);
+        assert_eq!(order, vec![0, 1, 2, 3, 4, 5]);
+        let layout = layout(
+            &dag,
+            order,
+            &dag.roles(&[2], &[0]),
+            LayoutOptions::default(),
+            8,
+        );
+        let lanes: Vec<u16> = (0..6).map(|row| layout.row(row).lane).collect();
+        assert_eq!(lanes, [1, 1, 0, 0, 0, 0]);
+        let feature = layout.row(0).color;
+        let colors: Vec<u16> = (0..6).map(|row| layout.row(row).color).collect();
+        assert_eq!(colors, [feature, feature, 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn merging_the_main_branch_draws_a_line_straight_to_it() {
+        // The main branch 0 → 2 → 4, and 1 → 3 beside it, where 1 merges 2 of the main
+        // branch.
+        let dag = dag(&[(90, &[2]), (80, &[3, 2]), (70, &[4]), (60, &[4]), (50, &[])]);
+        let order = sort(&dag, SortMode::Date);
+        assert_eq!(order, vec![0, 1, 2, 3, 4]);
+        let layout = layout(
+            &dag,
+            order,
+            &dag.roles(&[0], &[]),
+            LayoutOptions::default(),
+            8,
+        );
+        let out: Vec<_> = layout
+            .elements(1)
+            .iter()
+            .filter(|element| element.kind == ElementKind::OutOfNode)
+            .map(|element| (element.top, element.bottom))
+            .collect();
+        assert_eq!(out, [(1, 1), (1, 0)]);
+        assert_eq!(layout.width(0..layout.len()), 2);
+    }
+
+    #[test]
+    fn branches_from_one_commit_share_the_line_to_it() {
+        // Twenty branches of one commit each, all from the tip of the main branch.
+        let nodes: Vec<(i64, &[u32])> = (0..20)
+            .map(|index| (100 - index, &[20u32] as &[u32]))
+            .chain([(0, &[] as &[u32])])
+            .collect();
+        let dag = dag(&nodes);
+        let order = sort(&dag, SortMode::Standard);
+        let layout = layout(
+            &dag,
+            order,
+            &dag.roles(&[20], &[]),
+            LayoutOptions::default(),
+            8,
+        );
+        assert_eq!(layout.width(0..layout.len()), 3);
+        for row in 1..20 {
+            assert_ne!(layout.row(row).color, layout.row(row - 1).color);
+        }
+    }
+
+    #[test]
+    fn a_branch_keeps_its_color_as_it_grows() {
+        let color_of_tip = |commits: u32| {
+            // A main branch of two commits, and `commits` commits from the first of them.
+            let mut dag = Dag::with_capacity(commits as usize + 2);
+            dag.push(1, 0, []);
+            dag.push(2, 1, [0]);
+            for index in 0..commits {
+                let parent = if index == 0 { 0 } else { index + 1 };
+                dag.push(10 + index as i64, 40 + index * 3, [parent]);
+            }
+            let order = sort(&dag, SortMode::Standard);
+            let roles = dag.roles(&[1], &[]);
+            layout(&dag, order, &roles, LayoutOptions::default(), 8)
+                .row(0)
+                .color
+        };
+        assert_eq!(color_of_tip(1), color_of_tip(2));
+        assert_eq!(color_of_tip(1), color_of_tip(9));
+    }
+
+    /// Follows every edge of `layout` down from its commit and checks that it ends at the
+    /// parent it stands for, and that nothing is drawn over anything else.
+    fn assert_edges_lead_to_parents(dag: &Dag, layout: &Layout) {
+        use ElementKind::*;
+        for row in 0..layout.len() {
+            let node_lane = layout.row(row).lane;
+            let mut tops = Vec::new();
+            for element in layout.elements(row) {
+                assert!(element.top < layout.row(row).width);
+                assert!(element.bottom < layout.row(row).width);
+                match element.kind {
+                    Through => {
+                        assert_eq!(element.top, element.bottom, "lanes run straight down");
+                        assert_ne!(element.top, node_lane, "row {row}: through the commit");
+                    }
+                    ArrowUp | ArrowDown => assert_ne!(element.top, node_lane),
+                    IntoNode | OutOfNode => {}
+                }
+                if matches!(element.kind, Through | IntoNode | ArrowDown) {
+                    assert!(!tops.contains(&element.top), "row {row}: lanes overlap");
+                    tops.push(element.top);
+                }
+            }
+            let mut reached: Vec<u32> = layout
+                .elements(row)
+                .iter()
+                .filter(|element| element.kind == OutOfNode)
+                .map(|element| {
+                    let column = element.bottom;
+                    let mut below = row + 1;
+                    loop {
+                        let next = layout
+                            .elements(below)
+                            .iter()
+                            .find(|next| {
+                                next.top == column
+                                    && matches!(next.kind, Through | IntoNode | ArrowDown)
+                            })
+                            .unwrap_or_else(|| panic!("the lane from row {row} breaks off"));
+                        match next.kind {
+                            IntoNode => return layout.node(below),
+                            ArrowDown => return layout.node(next.target as usize),
+                            _ => below += 1,
+                        }
+                    }
+                })
+                .collect();
+            reached.sort_unstable();
+            let mut parents = dag.parents(layout.node(row)).to_vec();
+            parents.sort_unstable();
+            parents.dedup();
+            assert_eq!(reached, parents, "row {row}");
+        }
+    }
+
+    #[test]
+    fn edges_lead_to_their_parents_in_any_history() {
+        // A small generator of its own keeps every run the same.
+        let mut state = 0x2545_f491_u32;
+        let mut random = move |below: u32| {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            state % below
+        };
+        for _ in 0..400 {
+            let count = 2 + random(90);
+            let mut dag = Dag::with_capacity(count as usize);
+            for node in 0..count {
+                let older = count - node - 1;
+                let mut parents: Vec<u32> = Vec::new();
+                let wanted = match random(10) {
+                    0 => 0,
+                    1..=6 => 1,
+                    7 | 8 => 2,
+                    _ => 3,
+                };
+                for _ in 0..wanted.min(older) {
+                    let reach = if random(4) == 0 { older } else { older.min(5) };
+                    let parent = node + 1 + random(reach);
+                    if !parents.contains(&parent) {
+                        parents.push(parent);
+                    }
+                }
+                dag.push(
+                    (count - node) as i64 * 10 + random(40) as i64,
+                    random(1000),
+                    parents,
+                );
+            }
+            let roles = dag.roles(&[random(count)], &[random(count)]);
+            for mode in [SortMode::Standard, SortMode::Date] {
+                for (long_edge, stub) in [(0, 1), (4, 1), (7, 2), (30, 1)] {
+                    let options = LayoutOptions { long_edge, stub };
+                    let layout = layout(&dag, sort(&dag, mode), &roles, options, 8);
+                    assert_edges_lead_to_parents(&dag, &layout);
+                    let lines = Lines::new(&dag, layout.order(), |node| roles[node as usize]);
+                    let mut seen: Vec<Option<Row>> = vec![None; lines.tops.len()];
+                    for row in 0..layout.len() {
+                        let node = layout.node(row) as usize;
+                        let drawn = layout.row(row);
+                        match roles[node] {
+                            Role::Trunk => assert_eq!((drawn.lane, drawn.color), (0, 0)),
+                            _ => assert_ne!(drawn.color, 0),
+                        }
+                        let line = &mut seen[lines.of[node] as usize];
+                        if let Some(above) = line {
+                            assert_eq!(above.color, drawn.color);
+                            if long_edge == 0 {
+                                assert_eq!(above.lane, drawn.lane, "row {row}");
+                            }
+                        }
+                        *line = Some(drawn);
+                    }
+                }
             }
         }
     }
